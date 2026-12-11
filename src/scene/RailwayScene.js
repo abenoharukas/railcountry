@@ -1070,17 +1070,17 @@ export class RailwayScene {
       this.urbanGroup.add(treeInst);
     }
 
-    // 2. 3D Terrain-Draped Neighborhood Streets (路地・生活道路)
+    // 2. 3D Terrain-Draped Neighborhood Streets (路地・生活道路 — realistic 6.4m asphalt width)
     if (urbanData.localStreets.length > 0) {
-      const casingMesh = this._buildDraped3DSegmentQuads(urbanData.localStreets, 0.050, 0.014, 0xc2baa9, 4, -1);
-      const fillMesh = this._buildDraped3DSegmentQuads(urbanData.localStreets, 0.035, 0.018, 0xfaf7f0, 5, -2);
+      const casingMesh = this._buildDraped3DSegmentQuads(urbanData.localStreets, 0.034, 0.014, 0xa8aeb3, 4, -1);
+      const fillMesh = this._buildDraped3DSegmentQuads(urbanData.localStreets, 0.026, 0.018, 0x7b8288, 5, -2);
       this.urbanGroup.add(casingMesh, fillMesh);
     }
 
-    // 3. 3D Terrain-Draped Radial Arterial Spokes & Ekimae Rotaries (駅前大通り)
+    // 3. 3D Terrain-Draped Radial Arterial Spokes & Rail-Flanking Twin Roads (11.2m urban asphalt)
     if (urbanData.avenues.length > 0) {
-      const casingMesh = this._buildDraped3DSegmentQuads(urbanData.avenues, 0.096, 0.020, 0xb0a796, 6, -2);
-      const fillMesh = this._buildDraped3DSegmentQuads(urbanData.avenues, 0.070, 0.024, 0xffffff, 7, -3);
+      const casingMesh = this._buildDraped3DSegmentQuads(urbanData.avenues, 0.056, 0.020, 0x9aa2a9, 6, -2);
+      const fillMesh = this._buildDraped3DSegmentQuads(urbanData.avenues, 0.044, 0.024, 0x5c646c, 7, -3);
       this.urbanGroup.add(casingMesh, fillMesh);
     }
 
