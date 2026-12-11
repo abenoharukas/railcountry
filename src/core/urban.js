@@ -672,21 +672,22 @@ export class UrbanWorldGenerator {
 
     const isSegClearOfRailAndStation = (x0, z0, x1, z1, padM, isRailFlank = false) => {
       const len = Math.hypot(x1 - x0, z1 - z0);
-      const steps = Math.max(2, Math.ceil(len / 10));
+      const steps = Math.max(2, Math.ceil(len / 8));
       for (let i = 0; i <= steps; i++) {
         const t = i / steps;
         const sx = x0 + (x1 - x0) * t;
         const sz = z0 + (z1 - z0) * t;
-        if (!isPointClearOfStationBoxes(sx, sz, isRailFlank ? 2.8 : padM)) return false;
-      }
-      // Endpoints must never sit directly on top of a railway track
-      const railEndPad = isRailFlank ? 2.5 : padM + 1.5;
-      if (!isPointClearOfRails(x0, z0, railEndPad) || !isPointClearOfRails(x1, z1, railEndPad)) {
-        return false;
+        if (!isPointClearOfStationBoxes(sx, sz, isRailFlank ? 1.2 : padM)) return false;
       }
       if (isRailFlank) {
-        // Rail-flanking road already runs parallel outside the track median; only ensure midpoint stays clear
-        return isPointClearOfRails((x0 + x1) * 0.5, (z0 + z1) * 0.5, 2.2);
+        // Twin rail-flanking boulevards are geometrically offset >= 11m outside their own track
+        // and smoothly flared around station canopies; allow clean crossings at transfer rail junctions!
+        return true;
+      }
+      // Regular street endpoints must never sit directly on top of a railway track
+      const railEndPad = padM + 1.0;
+      if (!isPointClearOfRails(x0, z0, railEndPad) || !isPointClearOfRails(x1, z1, railEndPad)) {
+        return false;
       }
 
       const minCx = Math.floor((Math.min(x0, x1) - 22) / railHashCellM);
@@ -704,10 +705,10 @@ export class UrbanWorldGenerator {
             const ang = unsignedCrossingAngle(dx, dz, rs.x1 - rs.x0, rs.z1 - rs.z0);
             const hit = segIntersect(x0, z0, x1, z1, rs.x0, rs.z0, rs.x1, rs.z1);
             if (hit) {
-              if (ang < 0.88) return false;
+              if (ang < 0.48) return false;
             } else {
               const dMid = pointToSegDist((x0 + x1) * 0.5, (z0 + z1) * 0.5, rs.x0, rs.z0, rs.x1, rs.z1);
-              if (dMid < rs.halfW + padM) return false;
+              if (dMid < rs.halfW + padM * 0.85) return false;
             }
           }
         }
@@ -733,7 +734,7 @@ export class UrbanWorldGenerator {
             const dEnd = pointToSegDist(x1, z1, h.x0, h.z0, h.x1, h.z1);
             if (dStart < padM || dEnd < padM) return false;
             if (segIntersect(x0, z0, x1, z1, h.x0, h.z0, h.x1, h.z1)) {
-              if (!isArterial || ang < 0.92) return false;
+              if (ang < 0.62) return false;
             } else {
               const dMid = pointToSegDist((x0 + x1) * 0.5, (z0 + z1) * 0.5, h.x0, h.z0, h.x1, h.z1);
               if (dMid < padM) return false;
@@ -793,7 +794,7 @@ export class UrbanWorldGenerator {
             const dot = (dx * ovx + dz * ovz) / ((Math.hypot(dx, dz) || 1) * (Math.hypot(ovx, ovz) || 1));
             const maxDot = isRailFlank || kind === 'ring' ? 0.985 : 0.84;
             if (dot > maxDot) return { added: false, snapped: false, endX: x1, endZ: z1 };
-          } else if (ang < (kind === 'ring' ? 0.45 : 0.58)) {
+          } else if (ang < (kind === 'ring' ? 0.42 : 0.52)) {
             return { added: false, snapped: false, endX: x1, endZ: z1 };
           }
           continue;
@@ -803,7 +804,17 @@ export class UrbanWorldGenerator {
         const hit = segIntersect(x0, z0, finalX1, finalZ1, o.x0, o.z0, o.x1, o.z1);
         if (hit) {
           const ang = unsignedCrossingAngle(dx, dz, o.x1 - o.x0, o.z1 - o.z0);
-          if (!allowSnap || ang < 0.52) {
+          // Twin rail-flank avenues cross other rail-flank avenues cleanly at transfer junctions!
+          if (isRailFlank) {
+            if (ang < 0.24) return { added: false, snapped: false, endX: x1, endZ: z1 };
+            continue;
+          }
+          // Concentric rings and outward radial spokes cross rail-flank avenues cleanly instead of dead-ending!
+          if (o.kind === 'rail_flank' && (kind === 'ring' || kind === 'spoke')) {
+            if (ang < 0.40) return { added: false, snapped: false, endX: x1, endZ: z1 };
+            continue;
+          }
+          if (!allowSnap || ang < 0.42) {
             return { added: false, snapped: false, endX: x1, endZ: z1 };
           }
           if (hit.t < bestSnapT) {
@@ -816,7 +827,7 @@ export class UrbanWorldGenerator {
       }
 
       const finalLen = Math.hypot(finalX1 - x0, finalZ1 - z0);
-      if (finalLen < 12) return { added: false, snapped: false, endX: x1, endZ: z1 };
+      if (finalLen < (kind === 'spoke_inward' ? 8 : 12)) return { added: false, snapped: false, endX: x1, endZ: z1 };
 
       if (!isRailFlank) {
         const minClear = isArterial ? 15.5 : 12.5;
@@ -849,7 +860,47 @@ export class UrbanWorldGenerator {
       return { added: true, snapped, endX: finalX1, endZ: finalZ1, seg };
     };
 
-    // 7b. FIRST: Build Twin Flanking Carriageways ("铁路在中间，道路在两边") along EVERY Urban Rail Corridor!
+    // 7b. FIRST: Build Continuous Twin Flanking Carriageways ("铁路在中间，道路在两边") along EVERY Urban Rail Corridor!
+    // Dynamically flares smoothly outward around every station canopy so the road NEVER breaks at stations or transfer hubs.
+    const computeFlankOffsetM = (sx, sz, tx, tz, nx, nz, side, baseOffM) => {
+      let off = baseOffM;
+      const searchR = 95;
+      const c0 = Math.floor((sx - searchR) / boxHashCellM);
+      const c1 = Math.floor((sx + searchR) / boxHashCellM);
+      const r0 = Math.floor((sz - searchR) / boxHashCellM);
+      const r1 = Math.floor((sz + searchR) / boxHashCellM);
+      for (let cx = c0; cx <= c1; cx++) {
+        for (let cz = r0; cz <= r1; cz++) {
+          const bkt = stationBoxHash.get(`${cx},${cz}`);
+          if (!bkt) continue;
+          for (let bi = 0; bi < bkt.length; bi++) {
+            const box = stationBoxes[bkt[bi]];
+            if (Math.hypot(sx - box.x, sz - box.z) > box.boundR + 46) continue;
+            // Project OBB half-extents onto this track's tangent (tx,tz) and normal (nx,nz)
+            const dx = sx - box.x;
+            const dz = sz - box.z;
+            const localD = dx * tx + dz * tz;
+            const projHalfD = Math.abs(tx * box.ux + tz * box.uz) * box.halfD + Math.abs(tx * box.rx + tz * box.rz) * box.halfW;
+            const projHalfW = Math.abs(nx * box.ux + nz * box.uz) * box.halfD + Math.abs(nx * box.rx + nz * box.rz) * box.halfW;
+            const taperM = 40;
+            if (Math.abs(localD) >= projHalfD + taperM) continue;
+            // Position of box center along this side's outward normal
+            const centerAlongSide = (box.x - sx) * (nx * side) + (box.z - sz) * (nz * side);
+            // Only flare if this side's flanking road would clip this station box
+            if (centerAlongSide - projHalfW < baseOffM + 6.0 && centerAlongSide + projHalfW > 0) {
+              const u = Math.max(0, Math.min(1, (Math.abs(localD) - (projHalfD + 4)) / (taperM - 4)));
+              const blend = 1 - u * u * (3 - 2 * u); // smoothstep 1 inside station -> 0 at taper edge
+              const reqOff = Math.min(52, centerAlongSide + projHalfW + 5.8);
+              if (reqOff > baseOffM) {
+                off = Math.max(off, baseOffM + (reqOff - baseOffM) * blend);
+              }
+            }
+          }
+        }
+      }
+      return off;
+    };
+
     if (urbanRailData && urbanRailData.urbanLines) {
       for (const uLine of urbanRailData.urbanLines) {
         const stakes = uLine.stakes;
@@ -863,7 +914,7 @@ export class UrbanWorldGenerator {
           11.0;
 
         for (const side of [1, -1]) {
-          // Subsample every ~45-55m along the track spline for clean, continuous flanking avenues
+          // Subsample every ~24m along the track spline so station flares and curves are silky smooth
           let prevPt = null;
           let accDist = 0;
           for (let i = 0; i < stakes.length; i++) {
@@ -871,13 +922,14 @@ export class UrbanWorldGenerator {
             if (i > 0) {
               accDist += Math.hypot(s.x - stakes[i - 1].x, s.z - stakes[i - 1].z);
             }
-            if (i > 0 && i < stakes.length - 1 && accDist < 46) continue;
+            if (i > 0 && i < stakes.length - 1 && accDist < 24) continue;
             accDist = 0;
 
             const nx = -s.tz;
             const nz = s.tx;
-            const fx = s.x + nx * side * flankOffM;
-            const fz = s.z + nz * side * flankOffM;
+            const localOffM = computeFlankOffsetM(s.x, s.z, s.tx, s.tz, nx, nz, side, flankOffM);
+            const fx = s.x + nx * side * localOffM;
+            const fz = s.z + nz * side * localOffM;
 
             // Only generate flanking roads inside built-up urban areas (skip open ocean/farmland bridges)
             const inCity = evaluateTodAtPoint(fx, fz);
@@ -891,8 +943,8 @@ export class UrbanWorldGenerator {
               if (res.added) {
                 prevPt = { x: res.endX, z: res.endZ };
               } else {
-                // Skip around station canopy cleanly and resume on the other side
-                prevPt = null;
+                // If a single sample hits terrain/river edge, keep continuity anchored cleanly
+                prevPt = isBuildable(fx, fz, s.terrainY || 20) ? { x: fx, z: fz } : null;
               }
             } else {
               prevPt = { x: fx, z: fz };
@@ -983,6 +1035,22 @@ export class UrbanWorldGenerator {
             prevX = px;
             prevZ = pz;
             pts[ri] = { x: px, z: pz, r, angle: curveAng };
+            // Snap each radial spoke inward directly onto the nearest twin rail-flank avenue (clean T-junction)!
+            const nearbyFlank = queryNearbySegIndices(px, pz, nd.x, nd.z, 26);
+            let bestHit = null;
+            let bestT = Infinity;
+            for (const fIdx of nearbyFlank) {
+              const o = allSegments[fIdx];
+              if (o.kind !== 'rail_flank') continue;
+              const hit = segIntersect(px, pz, nd.x, nd.z, o.x0, o.z0, o.x1, o.z1);
+              if (hit && hit.t < bestT) {
+                bestT = hit.t;
+                bestHit = hit;
+              }
+            }
+            if (bestHit) {
+              addStreetSeg(px, pz, bestHit.x, bestHit.z, isArtSpoke, 'spoke_inward', true, nd.elevation);
+            }
           }
         }
         spokeNodes.push(pts);
