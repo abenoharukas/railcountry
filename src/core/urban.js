@@ -104,31 +104,34 @@ export class UrbanWorldGenerator {
     const todPois = [];    // Functional facility labels inside 400m TOD core (商业/办公/医院/消防站/市役所)
 
     for (const st of stations) {
-      let dirX = 1;
-      let dirZ = 0;
-      let bestLine = null;
-      for (const l of railwayLines) {
-        if (l.fromStation.id === st.id || l.toStation.id === st.id) {
-          if (!bestLine || l.trackSpec.trackCount > bestLine.trackSpec.trackCount) {
-            bestLine = l;
+      let dirX = st.axisDirX;
+      let dirZ = st.axisDirZ;
+      if (dirX === undefined || dirZ === undefined) {
+        dirX = 1;
+        dirZ = 0;
+        let bestLine = null;
+        for (const l of railwayLines) {
+          if (l.fromStation.id === st.id || l.toStation.id === st.id) {
+            if (!bestLine || l.trackSpec.trackCount > bestLine.trackSpec.trackCount) {
+              bestLine = l;
+            }
           }
         }
-      }
-
-      if (bestLine && bestLine.stakes.length >= 4) {
-        if (bestLine.fromStation.id === st.id) {
-          const s0 = bestLine.stakes[0];
-          const s3 = bestLine.stakes[Math.min(4, bestLine.stakes.length - 1)];
-          const len = Math.hypot(s3.x - s0.x, s3.z - s0.z) || 1;
-          dirX = (s3.x - s0.x) / len;
-          dirZ = (s3.z - s0.z) / len;
-        } else {
-          const n = bestLine.stakes.length;
-          const sA = bestLine.stakes[Math.max(0, n - 5)];
-          const sB = bestLine.stakes[n - 1];
-          const len = Math.hypot(sB.x - sA.x, sB.z - sA.z) || 1;
-          dirX = (sB.x - sA.x) / len;
-          dirZ = (sB.z - sA.z) / len;
+        if (bestLine && bestLine.stakes.length >= 4) {
+          if (bestLine.fromStation.id === st.id) {
+            const s0 = bestLine.stakes[0];
+            const s3 = bestLine.stakes[Math.min(4, bestLine.stakes.length - 1)];
+            const len = Math.hypot(s3.x - s0.x, s3.z - s0.z) || 1;
+            dirX = (s3.x - s0.x) / len;
+            dirZ = (s3.z - s0.z) / len;
+          } else {
+            const n = bestLine.stakes.length;
+            const sA = bestLine.stakes[Math.max(0, n - 5)];
+            const sB = bestLine.stakes[n - 1];
+            const len = Math.hypot(sB.x - sA.x, sB.z - sA.z) || 1;
+            dirX = (sB.x - sA.x) / len;
+            dirZ = (sB.z - sA.z) / len;
+          }
         }
       }
 

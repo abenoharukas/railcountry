@@ -398,7 +398,9 @@ class RailCountryApp {
         tunnelPreference: this.state.tunnelPreference,
         corridorIndex: oldLine.corridorIndex,
         flow: oldLine.flow,
-        isBackbone: oldLine.isBackbone
+        isBackbone: oldLine.isBackbone,
+        throatSignA: oldLine.throatSignA,
+        throatSignB: oldLine.throatSignB
       }
     );
 
