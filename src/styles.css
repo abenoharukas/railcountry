@@ -1098,6 +1098,36 @@ input[type="range"] {
   height: 7px;
 }
 
+.sw-tod {
+  border: 1.5px dashed #c9533b;
+  background: rgba(228, 181, 154, 0.45);
+  height: 9px;
+}
+
+/* Zoom-Responsive 400m Station TOD Core POI Chips (商业 / 办公 / ✚医院 / 消防 / 市政) */
+.map-tod-poi {
+  position: absolute;
+  left: 0;
+  top: 0;
+  padding: 1px 4px;
+  border-radius: 2px;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #fff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 11;
+  will-change: transform;
+}
+
+.map-tod-poi.poi-commercial { background: #c96b43; }
+.map-tod-poi.poi-office { background: #3b6d94; }
+.map-tod-poi.poi-hospital { background: #1f8a78; }
+.map-tod-poi.poi-fire { background: #c53030; }
+.map-tod-poi.poi-civic { background: #66588f; }
+
 .zoom-btn-group {
   display: inline-flex;
   gap: 3px;

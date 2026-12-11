@@ -128,26 +128,39 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
       } else {
         rgb = samplePalette(LAND_STOPS, z);
 
-        // Urban built-up zone warm neutral map tint (like OSM / Google Maps city area fill)
-        if (districts.length > 0 && z < 260) {
+        // Urban built-up zone warm neutral map tint + Japanese 400m Ekimae TOD Commercial Zone tint
+        if (districts.length > 0 && z < 280) {
           const worldX = ((px + 0.5) / w - 0.5) * terrain.widthM;
           let maxUrban = 0;
+          let inTodCore = 0;
           for (let di = 0; di < districts.length; di++) {
             const d = districts[di];
             const dx = worldX - d.x;
             const dz = worldZ - d.z;
-            const r2 = d.radiusM * d.radiusM;
             const dist2 = dx * dx + dz * dz;
+            const r2 = d.radiusM * d.radiusM;
             if (dist2 < r2) {
-              const u = 1.0 - Math.sqrt(dist2 / r2);
+              const dist = Math.sqrt(dist2);
+              const u = 1.0 - dist / d.radiusM;
               if (u > maxUrban) maxUrban = u;
+              const todR = d.todRadiusM || 400;
+              if (dist <= todR * 1.08) {
+                inTodCore = Math.max(inTodCore, 1.0 - dist / (todR * 1.08));
+              }
             }
           }
           if (maxUrban > 0) {
-            const uBlend = Math.min(0.82, maxUrban * 1.15);
-            rgb[0] = lerp(rgb[0], 235, uBlend);
-            rgb[1] = lerp(rgb[1], 231, uBlend);
-            rgb[2] = lerp(rgb[2], 223, uBlend);
+            const uBlend = Math.min(0.84, maxUrban * 1.15);
+            rgb[0] = lerp(rgb[0], 237, uBlend);
+            rgb[1] = lerp(rgb[1], 233, uBlend);
+            rgb[2] = lerp(rgb[2], 225, uBlend);
+          }
+          if (inTodCore > 0) {
+            // Soft OSM/Zenrin commercial zone peach-sand tint inside 400m station core
+            const cBlend = Math.min(0.65, 0.25 + inTodCore * 0.55);
+            rgb[0] = lerp(rgb[0], 238, cBlend);
+            rgb[1] = lerp(rgb[1], 221, cBlend);
+            rgb[2] = lerp(rgb[2], 208, cBlend);
           }
         }
 

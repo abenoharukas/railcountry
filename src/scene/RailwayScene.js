@@ -409,17 +409,17 @@ export class RailwayScene {
       this.urbanGroup.add(inst);
     }
 
-    // 2. Vector Local City Streets (cased white 2D streets like Google Maps / OSM!)
+    // 2. Vector Winding Back-Alleys & Neighborhood Streets (路地・生活道路)
     if (urbanData.localStreets.length > 0) {
-      const casingMesh = this._buildBatchedSegmentQuads(urbanData.localStreets, 0.085, 0.06, 0xcac3b6, 4);
-      const fillMesh = this._buildBatchedSegmentQuads(urbanData.localStreets, 0.058, 0.065, 0xffffff, 5);
+      const casingMesh = this._buildBatchedSegmentQuads(urbanData.localStreets, 0.058, 0.06, 0xc9c2b5, 4);
+      const fillMesh = this._buildBatchedSegmentQuads(urbanData.localStreets, 0.038, 0.065, 0xffffff, 5);
       this.urbanGroup.add(casingMesh, fillMesh);
     }
 
-    // 3. Vector Urban Arterial Avenues (wider cased white boulevards)
+    // 3. Vector Radial Arterial Spokes & Ekimae Rotaries (駅前ロータリー・放射線状幹線道路)
     if (urbanData.avenues.length > 0) {
-      const casingMesh = this._buildBatchedSegmentQuads(urbanData.avenues, 0.145, 0.07, 0xbab2a4, 6);
-      const fillMesh = this._buildBatchedSegmentQuads(urbanData.avenues, 0.105, 0.075, 0xffffff, 7);
+      const casingMesh = this._buildBatchedSegmentQuads(urbanData.avenues, 0.112, 0.07, 0xb8b0a1, 6);
+      const fillMesh = this._buildBatchedSegmentQuads(urbanData.avenues, 0.080, 0.075, 0xffffff, 7);
       this.urbanGroup.add(casingMesh, fillMesh);
     }
 
@@ -435,18 +435,44 @@ export class RailwayScene {
         return { x: p.x, z: p.z, tx: dx / len, tz: dz / len };
       });
 
-      const caseGeo = this._create2DRibbonGeometry(roadStakes, 0, roadStakes.length - 1, 0, 0.23, 0.085);
+      const caseGeo = this._create2DRibbonGeometry(roadStakes, 0, roadStakes.length - 1, 0, 0.19, 0.085);
       const caseMesh = new THREE.Mesh(caseGeo, new THREE.MeshBasicMaterial({ color: 0xc78c32, side: THREE.DoubleSide }));
       caseMesh.renderOrder = 8;
 
-      const fillGeo = this._create2DRibbonGeometry(roadStakes, 0, roadStakes.length - 1, 0, 0.165, 0.09);
+      const fillGeo = this._create2DRibbonGeometry(roadStakes, 0, roadStakes.length - 1, 0, 0.135, 0.09);
       const fillMesh = new THREE.Mesh(fillGeo, new THREE.MeshBasicMaterial({ color: 0xfbe09c, side: THREE.DoubleSide }));
       fillMesh.renderOrder = 9;
 
       this.urbanGroup.add(caseMesh, fillMesh);
     }
 
-    // 5. Flat Outlined 2D Architectural Building Footprints (OSM / Apple Maps 2D building polygons!)
+    // 4b. 400m Station TOD Core Catchment Dashed Rings (400m 站前 TOD 核心圈标识线)
+    if (urbanData.todCircles && urbanData.todCircles.length > 0) {
+      for (const tc of urbanData.todCircles) {
+        const rUnits = tc.radiusM * WORLD_SCALE; // 400m = 4.0 units
+        const segs = 64;
+        const dashPts = [];
+        for (let s = 0; s < segs; s += 2) {
+          const a0 = (s / segs) * Math.PI * 2;
+          const a1 = ((s + 1) / segs) * Math.PI * 2;
+          dashPts.push(
+            new THREE.Vector3(tc.x * WORLD_SCALE + Math.cos(a0) * rUnits, 0.15, tc.z * WORLD_SCALE + Math.sin(a0) * rUnits),
+            new THREE.Vector3(tc.x * WORLD_SCALE + Math.cos(a1) * rUnits, 0.15, tc.z * WORLD_SCALE + Math.sin(a1) * rUnits)
+          );
+        }
+        const ringGeo = new THREE.BufferGeometry().setFromPoints(dashPts);
+        const ringMat = new THREE.LineBasicMaterial({
+          color: 0xc9533b,
+          transparent: true,
+          opacity: 0.48
+        });
+        const ringLines = new THREE.LineSegments(ringGeo, ringMat);
+        ringLines.renderOrder = 13;
+        this.urbanGroup.add(ringLines);
+      }
+    }
+
+    // 5. Flat Outlined 2D Architectural Building Footprints + 400m High-Rise 2D Cartographic Cast Shadows & Tower Cores!
     const allFootprints = [
       ...urbanData.buildings,
       ...urbanData.stationStructures
@@ -456,8 +482,52 @@ export class RailwayScene {
       const planeGeo = new THREE.PlaneGeometry(1, 1);
       planeGeo.rotateX(-Math.PI / 2);
 
+      // Count high-rises (inside 400m TOD core) for 2D cartographic drop-shadows & rooftop tower cores
+      const highRises = allFootprints.filter(b => b.isHighRise);
+
+      if (highRises.length > 0) {
+        const shadowMat = new THREE.MeshBasicMaterial({
+          color: 0x263542,
+          transparent: true,
+          opacity: 0.24
+        });
+        const shadowInst = new THREE.InstancedMesh(planeGeo, shadowMat, highRises.length);
+        shadowInst.renderOrder = 9;
+
+        const towerMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+        const towerInst = new THREE.InstancedMesh(planeGeo, towerMat, highRises.length);
+        towerInst.renderOrder = 12;
+
+        const tCol = new THREE.Color();
+        for (let i = 0; i < highRises.length; i++) {
+          const b = highRises[i];
+          const wx = b.x * WORLD_SCALE;
+          const wz = b.z * WORLD_SCALE;
+          const sw = b.w * WORLD_SCALE;
+          const sd = b.d * WORLD_SCALE;
+          // Height-proportional SE cartographic 2D shadow offset (makes 400m skyscrapers pop on a 2D map!)
+          const shOff = Math.min(0.42, b.h * 0.0028);
+
+          this._dummy.position.set(wx + shOff, 0.096, wz + shOff);
+          this._dummy.rotation.set(0, b.angle, 0);
+          this._dummy.scale.set(sw + 0.02, 1, sd + 0.02);
+          this._dummy.updateMatrix();
+          shadowInst.setMatrixAt(i, this._dummy.matrix);
+
+          // Inset rooftop tower core (podium + tower 2D architectural plan detail)
+          this._dummy.position.set(wx, 0.112, wz);
+          this._dummy.scale.set(sw * 0.58, 1, sd * 0.58);
+          this._dummy.updateMatrix();
+          towerInst.setMatrixAt(i, this._dummy.matrix);
+          tCol.setHex(b.towerColorHex || b.colorHex);
+          towerInst.setColorAt(i, tCol);
+        }
+        if (towerInst.instanceColor) towerInst.instanceColor.needsUpdate = true;
+        this.urbanGroup.add(shadowInst, towerInst);
+      }
+
       // Layer A: Crisp 1px-style architectural outline border
-      const borderMat = new THREE.MeshBasicMaterial({ color: 0xb5ada0 });
+      const borderMat = new THREE.MeshBasicMaterial({ color: 0xa8a093 });
       const borderInst = new THREE.InstancedMesh(planeGeo, borderMat, allFootprints.length);
       borderInst.renderOrder = 10;
 
@@ -475,15 +545,14 @@ export class RailwayScene {
         const sd = b.d * WORLD_SCALE;
         const isCanopy = b.kind === 'canopy';
         const yBase = isCanopy ? 0.29 : 0.10;
+        const borderPad = b.isHighRise ? 0.042 : 0.026;
 
-        // Outline quad
         this._dummy.position.set(wx, yBase, wz);
         this._dummy.rotation.set(0, b.angle, 0);
-        this._dummy.scale.set(sw + 0.035, 1, sd + 0.035);
+        this._dummy.scale.set(sw + borderPad, 1, sd + borderPad);
         this._dummy.updateMatrix();
         borderInst.setMatrixAt(i, this._dummy.matrix);
 
-        // Inner fill quad
         this._dummy.position.set(wx, yBase + 0.004, wz);
         this._dummy.scale.set(sw, 1, sd);
         this._dummy.updateMatrix();
@@ -619,6 +688,22 @@ export class RailwayScene {
       el.innerHTML = `<span class="st-dot"></span><span class="st-name">${st.name}</span><span class="st-elev">${st.populationWan}万</span>`;
       this.overlayEl.appendChild(el);
       this.labelElements.push({ el, type: 'station', x, z });
+    }
+
+    // Add zoom-responsive 400m TOD Functional Facility POI badges (商业 / 办公 / ✚医院 / 消防 / 市役所)
+    if (this.urbanData && this.urbanData.todPois) {
+      for (const poi of this.urbanData.todPois) {
+        const pel = document.createElement('div');
+        pel.className = `map-tod-poi poi-${poi.funcType}`;
+        pel.textContent = poi.shortTag;
+        this.overlayEl.appendChild(pel);
+        this.labelElements.push({
+          el: pel,
+          type: 'poi',
+          x: poi.x * WORLD_SCALE,
+          z: poi.z * WORLD_SCALE
+        });
+      }
     }
   }
 
@@ -1157,7 +1242,14 @@ export class RailwayScene {
   }
 
   _updateLabels() {
+    // Reveal 400m TOD functional POI labels (医院/消防/商业/办公) when zoomed in to <= 9.5km height!
+    const showTodPois = this.viewHeight <= 95;
+
     for (const item of this.labelElements) {
+      if (item.type === 'poi' && !showTodPois) {
+        item.el.style.display = 'none';
+        continue;
+      }
       if (item.type === 'line' && this.isConstructing) {
         const idx = this.lines.findIndex(l => l.id === item.lineId);
         if (idx > this.activeBuildLineIdx) {
@@ -1171,7 +1263,8 @@ export class RailwayScene {
         item.el.style.display = 'none';
       } else {
         item.el.style.display = '';
-        item.el.style.transform = `translate(-50%, -100%) translate(${scr.sx.toFixed(1)}px, ${(scr.sy - 8).toFixed(1)}px)`;
+        const yOff = item.type === 'poi' ? -3 : -8;
+        item.el.style.transform = `translate(-50%, -100%) translate(${scr.sx.toFixed(1)}px, ${(scr.sy + yOff).toFixed(1)}px)`;
         if (item.type === 'line') {
           item.el.classList.toggle('is-selected', item.lineId === this.selectedLineId);
         }
