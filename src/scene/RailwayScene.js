@@ -2,7 +2,8 @@ import * as THREE from 'three';
 import { buildTopographicCanvas } from './mapTexture.js';
 import {
   createArchitecturalGeometries,
-  createArchitecturalBuildingMaterial
+  createArchitecturalBuildingMaterial,
+  buildMultiTrackStationComplexGeometry
 } from './archGeometries.js';
 import {
   TrainSimulator,
@@ -1276,38 +1277,25 @@ export class RailwayScene {
       }
     }
 
-    // 5c. 3D Station Over-Track Canopies (floating cleanly over platform rails!) & Grand Chateau Station Terminals!
+    // 5c. 3D Multi-Track Over-Track Station Complexes (X-shaped transfer stations, joined fan-sector
+    // concourses, Y/T branch stations, 1-line cross-gable bridge-stations) & Grand Chateau Terminals!
     if (stationStructList.length > 0) {
-      const canopies = stationStructList.filter(s => s.kind === 'canopy');
-      const terminals = stationStructList.filter(s => s.kind !== 'canopy');
+      const complexes = stationStructList.filter(s => s.kind === 'station_complex');
+      const terminals = stationStructList.filter(s => s.kind === 'terminal');
 
-      if (canopies.length > 0) {
-        const roofGeo = new THREE.BoxGeometry(1, 1, 1);
-        roofGeo.translate(0, 0.5, 0);
-        const roofMat = new THREE.MeshLambertMaterial({
-          color: 0xeef1f4,
-          transparent: true,
-          opacity: 0.88
+      if (complexes.length > 0) {
+        const complexGeo = buildMultiTrackStationComplexGeometry(
+          complexes,
+          (ux, uz) => this._sampleTerrainMeshY(ux, uz),
+          WORLD_SCALE,
+          BLDG_H_SCALE
+        );
+        const complexMat = createArchitecturalBuildingMaterial({
+          vertexColors: true,
+          useAttrUnitY: true
         });
-        const roofInst = new THREE.InstancedMesh(roofGeo, roofMat, canopies.length);
-
-        for (let i = 0; i < canopies.length; i++) {
-          const c = canopies[i];
-          const ux = c.x * WORLD_SCALE;
-          const uz = c.z * WORLD_SCALE;
-          const baseY = Math.max(0.01, this._sampleTerrainMeshY(ux, uz));
-          const sw = c.w * WORLD_SCALE;
-          const sd = c.d * WORLD_SCALE;
-          const roofBottomY = baseY + Math.max(0.072, c.h * BLDG_H_SCALE * 0.58);
-          const roofThick = Math.max(0.025, c.h * BLDG_H_SCALE * 0.24);
-
-          this._dummy.position.set(ux, roofBottomY, uz);
-          this._dummy.rotation.set(0, c.angle, 0);
-          this._dummy.scale.set(sw, roofThick, sd);
-          this._dummy.updateMatrix();
-          roofInst.setMatrixAt(i, this._dummy.matrix);
-        }
-        this.urbanGroup.add(roofInst);
+        const complexMesh = new THREE.Mesh(complexGeo, complexMat);
+        this.urbanGroup.add(complexMesh);
       }
 
       if (terminals.length > 0) {
@@ -1605,7 +1593,7 @@ export class RailwayScene {
       const groundY = Math.max(0.02, this._sampleTerrainMeshY(x, z));
       const isHub = st.tier === '特等枢纽';
       const isMajor = st.tier === '一等干线站';
-      const markerY = groundY + (isHub ? 0.32 : isMajor ? 0.24 : 0.17);
+      const markerY = groundY + (isHub ? 0.39 : isMajor ? 0.35 : 0.31);
 
       const holder = new THREE.Group();
       holder.position.set(x, markerY, z);
@@ -2473,7 +2461,7 @@ export class RailwayScene {
       const isXfer = Boolean(w.isTransfer);
       const isTown = w.tier === 'commuter_town';
       const isLoopStop = w.colorHex === '#5ca92c';
-      const markerY = groundY + (isLoopStop ? 0.14 : isXfer ? 0.16 : 0.11);
+      const markerY = groundY + (isLoopStop && isXfer ? 0.29 : isXfer ? 0.24 : isLoopStop ? 0.24 : 0.185);
 
       const holder = new THREE.Group();
       holder.position.set(x, markerY, z);

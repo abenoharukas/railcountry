@@ -303,8 +303,9 @@ export class UrbanWorldGenerator {
     // Station oriented bounding boxes (canopies + terminals) spatial hash
     const boxHashCellM = 180;
     const stationBoxHash = new Map();
+    const stationBoxesById = new Map();
     const stationBoxes = [];
-    const registerStationBox = (x, z, w, d, angle, padM = 3.0) => {
+    const registerStationBox = (x, z, w, d, angle, padM = 3.0, stationId = null) => {
       const ux = Math.sin(angle);
       const uz = Math.cos(angle);
       const rx = Math.cos(angle);
@@ -312,9 +313,17 @@ export class UrbanWorldGenerator {
       const halfW = w * 0.5 + padM;
       const halfD = d * 0.5 + padM;
       const boundR = Math.hypot(halfW, halfD);
-      const box = { x, z, ux, uz, rx, rz, halfW, halfD, boundR };
+      const box = { x, z, ux, uz, rx, rz, halfW, halfD, boundR, stationId };
       const idx = stationBoxes.length;
       stationBoxes.push(box);
+      if (stationId) {
+        let list = stationBoxesById.get(stationId);
+        if (!list) {
+          list = [];
+          stationBoxesById.set(stationId, list);
+        }
+        list.push(box);
+      }
       const c0 = Math.floor((x - boundR) / boxHashCellM);
       const c1 = Math.floor((x + boundR) / boxHashCellM);
       const r0 = Math.floor((z - boundR) / boxHashCellM);
@@ -378,6 +387,358 @@ export class UrbanWorldGenerator {
       }
     }
 
+    // Helper: Walk exact polyline arc-length (+1 or -1) from (segIdx, tSeg) along railway stakes
+    const walkPolylineFromSeg = (stakes, isLoop, segIdx, tSeg, stepM, dir) => {
+      const n = stakes.length;
+      let cx = stakes[segIdx].x + (stakes[segIdx + 1].x - stakes[segIdx].x) * tSeg;
+      let cz = stakes[segIdx].z + (stakes[segIdx + 1].z - stakes[segIdx].z) * tSeg;
+      let rem = stepM;
+      let i = segIdx;
+      if (dir > 0) {
+        const dFirst = Math.hypot(stakes[i + 1].x - cx, stakes[i + 1].z - cz);
+        if (dFirst >= rem && dFirst > 1e-4) {
+          const u = rem / dFirst;
+          return { x: cx + (stakes[i + 1].x - cx) * u, z: cz + (stakes[i + 1].z - cz) * u, moved: stepM };
+        }
+        rem -= dFirst;
+        cx = stakes[i + 1].x;
+        cz = stakes[i + 1].z;
+        i = i + 1;
+        let guard = 0;
+        while (rem > 0 && guard++ < n) {
+          if (i >= n - 1) {
+            if (!isLoop) break;
+            i = 0;
+          }
+          const nxPt = stakes[i + 1].x;
+          const nzPt = stakes[i + 1].z;
+          const sl = Math.hypot(nxPt - cx, nzPt - cz);
+          if (sl >= rem && sl > 1e-4) {
+            const u = rem / sl;
+            return { x: cx + (nxPt - cx) * u, z: cz + (nzPt - cz) * u, moved: stepM };
+          }
+          rem -= sl;
+          cx = nxPt;
+          cz = nzPt;
+          i++;
+        }
+        return { x: cx, z: cz, moved: stepM - rem };
+      }
+      const dFirst = Math.hypot(cx - stakes[i].x, cz - stakes[i].z);
+      if (dFirst >= rem && dFirst > 1e-4) {
+        const u = rem / dFirst;
+        return { x: cx + (stakes[i].x - cx) * u, z: cz + (stakes[i].z - cz) * u, moved: stepM };
+      }
+      rem -= dFirst;
+      cx = stakes[i].x;
+      cz = stakes[i].z;
+      let guard = 0;
+      while (rem > 0 && guard++ < n) {
+        if (i <= 0) {
+          if (!isLoop) break;
+          i = n - 1;
+        }
+        const pxPt = stakes[i - 1].x;
+        const pzPt = stakes[i - 1].z;
+        const sl = Math.hypot(cx - pxPt, cz - pzPt);
+        if (sl >= rem && sl > 1e-4) {
+          const u = rem / sl;
+          return { x: cx + (pxPt - cx) * u, z: cz + (pzPt - cz) * u, moved: stepM };
+        }
+        rem -= sl;
+        cx = pxPt;
+        cz = pzPt;
+        i--;
+      }
+      return { x: cx, z: cz, moved: stepM - rem };
+    };
+
+    // Extract ALL railway track arms passing through or branching at station (sx, sz) so multi-line
+    // crossings build X-shaped + fan-concourse stations covering 100% of every track!
+    const buildAndRegisterStationComplex = ({
+      id,
+      x,
+      z,
+      y,
+      isMain,
+      isHub = false,
+      isMajor = false,
+      isTransfer = false,
+      tier = 'ward',
+      isCoastal = false,
+      fallbackAngle = 0
+    }) => {
+      const rawArms = [];
+      let matchedLineCount = 0;
+
+      const closestOnStakes = (stakes, allowTunnel = false) => {
+        let bestD = Infinity;
+        let bestI = -1;
+        let bestT = 0;
+        for (let i = 0; i < stakes.length - 1; i++) {
+          const a = stakes[i];
+          const b = stakes[i + 1];
+          if (!allowTunnel && a.struct === 'tunnel' && b.struct === 'tunnel') continue;
+          const dx = b.x - a.x;
+          const dz = b.z - a.z;
+          const l2 = dx * dx + dz * dz;
+          let t = l2 > 1e-6 ? ((x - a.x) * dx + (z - a.z) * dz) / l2 : 0;
+          if (t < 0) t = 0;
+          else if (t > 1) t = 1;
+          const d = Math.hypot(x - (a.x + dx * t), z - (a.z + dz * t));
+          if (d < bestD) {
+            bestD = d;
+            bestI = i;
+            bestT = t;
+          }
+        }
+        return { bestD, bestI, bestT };
+      };
+
+      // 1. Scan all Intercity Railway corridors serving or crossing (x, z)
+      for (const line of railwayLines) {
+        const servesExplicitly =
+          line.fromStation?.id === id ||
+          line.toStation?.id === id ||
+          Boolean(line.commuterStops?.some((cs) => cs.id === id));
+        const hit = closestOnStakes(line.stakes, false);
+        if (hit.bestI < 0 || (!servesExplicitly && hit.bestD > 22)) continue;
+        if (hit.bestD > 34) continue;
+
+        matchedLineCount++;
+        const tc = line.trackSpec?.trackCount || 2;
+        const baseLenM = isMain ? (isHub ? 94 : isMajor ? 78 : 64) : 40;
+        const baseWidthM =
+          (isMain ? (tc === 4 ? 34 : tc === 2 ? 26 : 20) : (tc === 4 ? 25 : 18.5)) +
+          Math.min(7.0, Math.max(0, hit.bestD - 1.0) * 1.85);
+        const isElev = line.stakes[hit.bestI]?.struct === 'bridge' || line.stakes[hit.bestI + 1]?.struct === 'bridge';
+
+        let fwdArm = null;
+        let bwdArm = null;
+        const pFwd = walkPolylineFromSeg(line.stakes, false, hit.bestI, hit.bestT, baseLenM, +1);
+        if (pFwd.moved >= 14) {
+          fwdArm = {
+            angle: Math.atan2(pFwd.x - x, pFwd.z - z),
+            lenM: Math.max(22, Math.min(baseLenM, pFwd.moved)),
+            widthM: baseWidthM,
+            isElevated: isElev,
+            isIntercity: true
+          };
+          rawArms.push(fwdArm);
+        }
+        const pBwd = walkPolylineFromSeg(line.stakes, false, hit.bestI, hit.bestT, baseLenM, -1);
+        if (pBwd.moved >= 14) {
+          bwdArm = {
+            angle: Math.atan2(pBwd.x - x, pBwd.z - z),
+            lenM: Math.max(22, Math.min(baseLenM, pBwd.moved)),
+            widthM: baseWidthM,
+            isElevated: isElev,
+            isIntercity: true
+          };
+          rawArms.push(bwdArm);
+        }
+        // Cover dead-end terminal platform stub on opposite side of primary stations
+        if (isMain && ((fwdArm && !bwdArm) || (!fwdArm && bwdArm))) {
+          const only = fwdArm || bwdArm;
+          rawArms.push({
+            angle: only.angle + Math.PI,
+            lenM: baseLenM * 0.86,
+            widthM: baseWidthM,
+            isElevated: isElev,
+            isIntercity: true
+          });
+        }
+      }
+
+      // Ensure primary station main axis is always covered (including dead-end stub tracks)
+      if (isMain && rawArms.length === 0) {
+        const baseLenM = isHub ? 94 : isMajor ? 78 : 64;
+        const baseWM = isHub ? 34 : isMajor ? 28 : 22;
+        rawArms.push(
+          { angle: fallbackAngle, lenM: baseLenM, widthM: baseWM, isElevated: false, isIntercity: true },
+          { angle: fallbackAngle + Math.PI, lenM: baseLenM, widthM: baseWM, isElevated: false, isIntercity: true }
+        );
+      }
+
+      // 2. Scan all Urban / Coastal / Loop / Tram corridors serving or crossing (x, z)
+      const uLines = urbanRailData?.urbanLines || [];
+      for (const uLine of uLines) {
+        const servesExplicitly = Boolean(uLine.stops?.some((s) => s.id === id));
+        const hit = closestOnStakes(uLine.stakes, false);
+        if (hit.bestI < 0 || (!servesExplicitly && hit.bestD > 18)) continue;
+        if (hit.bestD > 28) continue;
+
+        matchedLineCount++;
+        const code = uLine.spec?.code || 'urban_metro';
+        const isLoopElev = code === 'urban_loop';
+        const isElev = isLoopElev || uLine.stakes[hit.bestI]?.struct === 'bridge';
+        const baseLenM = isMain
+          ? (isHub ? 68 : isMajor ? 58 : 48)
+          : (isTransfer || tier === 'subcenter' ? 37 : tier === 'commuter_town' ? 38 : tier === 'ward' ? 29 : 19);
+        const baseWidthM =
+          (code === 'urban_tram' ? 13.0 : 16.5) +
+          Math.min(7.0, Math.max(0, hit.bestD - 1.0) * 1.85);
+
+        let fwdArm = null;
+        let bwdArm = null;
+        const pFwd = walkPolylineFromSeg(uLine.stakes, Boolean(uLine.isLoop), hit.bestI, hit.bestT, baseLenM, +1);
+        if (pFwd.moved >= 12) {
+          fwdArm = {
+            angle: Math.atan2(pFwd.x - x, pFwd.z - z),
+            lenM: Math.max(18, Math.min(baseLenM, pFwd.moved)),
+            widthM: baseWidthM,
+            isElevated: isElev,
+            isIntercity: false
+          };
+          rawArms.push(fwdArm);
+        }
+        const pBwd = walkPolylineFromSeg(uLine.stakes, Boolean(uLine.isLoop), hit.bestI, hit.bestT, baseLenM, -1);
+        if (pBwd.moved >= 12) {
+          bwdArm = {
+            angle: Math.atan2(pBwd.x - x, pBwd.z - z),
+            lenM: Math.max(18, Math.min(baseLenM, pBwd.moved)),
+            widthM: baseWidthM,
+            isElevated: isElev,
+            isIntercity: false
+          };
+          rawArms.push(bwdArm);
+        }
+        // Terminal stop on a trunk/branch line: add compact buffer headhouse wing across center
+        if (!isMain && ((fwdArm && !bwdArm) || (!fwdArm && bwdArm))) {
+          const only = fwdArm || bwdArm;
+          rawArms.push({
+            angle: only.angle + Math.PI,
+            lenM: Math.max(15, baseLenM * 0.52),
+            widthM: baseWidthM,
+            isElevated: isElev,
+            isIntercity: false
+          });
+        }
+      }
+
+      if (rawArms.length === 0) {
+        const defLen = tier === 'tram_stop' ? 19 : 29;
+        const defW = tier === 'tram_stop' ? 12.5 : 16.0;
+        rawArms.push(
+          { angle: fallbackAngle, lenM: defLen, widthM: defW, isElevated: false, isIntercity: false },
+          { angle: fallbackAngle + Math.PI, lenM: defLen, widthM: defW, isElevated: false, isIntercity: false }
+        );
+      }
+
+      // 3. Merge near-parallel arms (< 15 deg / 0.26 rad) into unified wide multi-track platform wings
+      const normTwoPi = (a) => {
+        let r = a % (Math.PI * 2);
+        return r < 0 ? r + Math.PI * 2 : r;
+      };
+      for (const a of rawArms) a.angle = normTwoPi(a.angle);
+      rawArms.sort((a, b) => b.widthM - a.widthM);
+
+      const mergedArms = [];
+      for (const cand of rawArms) {
+        let hitCluster = null;
+        let bestDiff = 0.33;
+        for (const m of mergedArms) {
+          const diff = Math.abs(Math.atan2(Math.sin(cand.angle - m.angle), Math.cos(cand.angle - m.angle)));
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            hitCluster = m;
+          }
+        }
+        if (hitCluster) {
+          const wSum = hitCluster.widthM + cand.widthM;
+          const dSigned = Math.atan2(Math.sin(cand.angle - hitCluster.angle), Math.cos(cand.angle - hitCluster.angle));
+          hitCluster.angle = normTwoPi(hitCluster.angle + dSigned * (cand.widthM / wSum));
+          const spreadM = Math.abs(Math.sin(dSigned)) * Math.min(hitCluster.lenM, cand.lenM) * 1.15;
+          hitCluster.widthM = Math.min(44, Math.max(hitCluster.widthM, cand.widthM) + spreadM + 4.8);
+          hitCluster.lenM = Math.max(hitCluster.lenM, cand.lenM);
+          hitCluster.isElevated = hitCluster.isElevated || cand.isElevated;
+          hitCluster.isIntercity = hitCluster.isIntercity || cand.isIntercity;
+        } else {
+          mergedArms.push({ ...cand });
+        }
+      }
+      mergedArms.sort((a, b) => a.angle - b.angle);
+
+      const hasElevated = mergedArms.some((a) => a.isElevated);
+      const isMultiCorridor = Boolean(isTransfer || matchedLineCount >= 2 || mergedArms.length >= 3);
+
+      // 4. Register exact OBBs for every wing & fan-sector concourse so roads & buildings have ZERO overlap!
+      for (const arm of mergedArms) {
+        const ux = Math.sin(arm.angle);
+        const uz = Math.cos(arm.angle);
+        const cxArm = x + ux * (arm.lenM * 0.5);
+        const czArm = z + uz * (arm.lenM * 0.5);
+        registerStationBox(cxArm, czArm, arm.widthM, arm.lenM, arm.angle, 2.2, id);
+        if (isMain || tier === 'commuter_town') {
+          markGlobalSeg(x, z, x + ux * arm.lenM, z + uz * arm.lenM, arm.widthM * 0.5 + 8, 1);
+        }
+      }
+
+      if (mergedArms.length >= 2) {
+        for (let ai = 0; ai < mergedArms.length; ai++) {
+          const a0 = mergedArms[ai];
+          const a1 = mergedArms[(ai + 1) % mergedArms.length];
+          let dTheta = a1.angle - a0.angle;
+          while (dTheta <= 0) dTheta += Math.PI * 2;
+          if (mergedArms.length === 2 && dTheta >= 3.03) continue;
+
+          let fanRadM = 0;
+          if (mergedArms.length >= 3 && dTheta <= 2.15) {
+            const minL = Math.min(a0.lenM, a1.lenM);
+            const maxSafeChordM = minL * Math.max(0.46, Math.cos(dTheta * 0.5)) * 0.78;
+            fanRadM = Math.min(minL * 0.70, Math.max(Math.max(a0.widthM, a1.widthM) * 0.68, maxSafeChordM));
+          } else if (dTheta < 3.03) {
+            fanRadM = Math.max(a0.widthM, a1.widthM) * 0.70;
+          }
+          if (fanRadM >= 6.0) {
+            const midAng = a0.angle + dTheta * 0.5;
+            const chordW = Math.min(fanRadM * 1.65, 2 * fanRadM * Math.sin(Math.min(Math.PI * 0.45, dTheta * 0.5)));
+            registerStationBox(
+              x + Math.sin(midAng) * (fanRadM * 0.52),
+              z + Math.cos(midAng) * (fanRadM * 0.52),
+              Math.max(10, chordW),
+              fanRadM,
+              midAng,
+              2.0,
+              id
+            );
+          }
+        }
+      }
+
+      // Architectural palette: warm limestone walls + slate/terracotta train-sheds + oxidized-copper transfer rotundas
+      const wallColorHex = isMain ? 0xf3ece0 : isMultiCorridor ? 0xf4efe4 : 0xf5f1e8;
+      const roofColorHex = isMain
+        ? 0x5c6977
+        : isMultiCorridor
+          ? 0x626f7d
+          : isCoastal
+            ? 0xc88369
+            : tier === 'tram_stop'
+              ? 0xc9856b
+              : 0x697480;
+      const crownColorHex = isMain || isMultiCorridor ? 0x31756c : roofColorHex;
+
+      const complex = {
+        kind: 'station_complex',
+        stationId: id,
+        x,
+        z,
+        y,
+        isMain,
+        isTransfer,
+        isMultiCorridor,
+        hasElevated,
+        arms: mergedArms,
+        wallColorHex,
+        roofColorHex,
+        crownColorHex,
+        isHighRise: false
+      };
+      stationStructures.push(complex);
+      return complex;
+    };
+
     // 4a. Primary City Stations
     for (const st of stations) {
       const dirX = st.axisDirX ?? 1;
@@ -385,8 +746,8 @@ export class UrbanWorldGenerator {
       const angle = Math.atan2(dirX, dirZ);
       const isHub = st.tier === '特等枢纽';
       const isMajor = st.tier === '一等干线站';
-      const platLenM = isHub ? 204 : isMajor ? 166 : 134;
-      const platWidthM = isHub ? 40 : isMajor ? 32 : 24;
+      const platLenM = isHub ? 188 : isMajor ? 156 : 128;
+      const platWidthM = isHub ? 36 : isMajor ? 30 : 24;
       const nx = -dirZ;
       const nz = dirX;
 
@@ -394,33 +755,22 @@ export class UrbanWorldGenerator {
       const uTrunks = hubUrbanTrunkCount.get(st.id) || 0;
       const ridershipWan = Math.max(8, st.populationWan * (0.62 + 0.16 * icDeg + 0.11 * uTrunks));
 
-      stationStructures.push({
-        kind: 'canopy',
+      const hubComplex = buildAndRegisterStationComplex({
+        id: st.id,
         x: st.x,
         z: st.z,
         y: st.elevation,
-        w: platWidthM,
-        d: platLenM,
-        h: isHub ? 18 : 13,
-        angle,
-        colorHex: 0xedf1f5,
-        isHighRise: false,
-        stationId: st.id
+        isMain: true,
+        isHub,
+        isMajor,
+        isTransfer: true,
+        tier: 'main_city',
+        fallbackAngle: angle
       });
 
-      markGlobalSeg(
-        st.x - dirX * (platLenM * 0.5),
-        st.z - dirZ * (platLenM * 0.5),
-        st.x + dirX * (platLenM * 0.5),
-        st.z + dirZ * (platLenM * 0.5),
-        platWidthM * 0.5 + 10,
-        1
-      );
-      registerStationBox(st.x, st.z, platWidthM, platLenM, angle, 3.5);
-
-      const termW = isHub ? 36 : isMajor ? 28 : 22;
-      const termD = isHub ? 94 : isMajor ? 74 : 56;
-      const hallOff = platWidthM * 0.5 + termW * 0.5 + 10;
+      const termW = isHub ? 34 : isMajor ? 28 : 22;
+      const termD = isHub ? 86 : isMajor ? 68 : 52;
+      const hallOff = platWidthM * 0.5 + termW * 0.5 + 12;
       let hasTerminal = false;
       let termSide = 1;
 
@@ -428,12 +778,12 @@ export class UrbanWorldGenerator {
         const hx = st.x + nx * side * hallOff;
         const hz = st.z + nz * side * hallOff;
         const hElev = this.terrain.sampleElevationWorld(hx, hz);
-        const termRad = Math.hypot(termW * 0.5, termD * 0.5) * 0.56;
+        const termRad = Math.hypot(termW * 0.5, termD * 0.5) * 0.62;
         if (
           hElev > 1.4 &&
           this.terrain.sampleRiverWorld(hx, hz) < 0.25 &&
           isPointClearOfRails(hx, hz, termRad) &&
-          isPointClearOfStationBoxes(hx, hz, termW * 0.45)
+          isPointClearOfStationBoxes(hx, hz, termW * 0.52)
         ) {
           hasTerminal = true;
           termSide = side;
@@ -459,7 +809,7 @@ export class UrbanWorldGenerator {
             termW * 0.5 + 8,
             1
           );
-          registerStationBox(hx, hz, termW, termD, angle, 4.0);
+          registerStationBox(hx, hz, termW, termD, angle, 3.5, st.id);
           break;
         }
       }
@@ -479,7 +829,6 @@ export class UrbanWorldGenerator {
         backClearOff
       });
 
-      // Ridership-driven high-rise core radius & maximum tower height!
       const coreR = Math.round(Math.min(380, Math.max(155, 115 + Math.sqrt(ridershipWan) * 23)));
       const catchR = Math.round(Math.min(980, Math.max(580, 440 + Math.sqrt(ridershipWan) * 48)));
       const maxTowerH = Math.min(185, Math.max(42, 26 + Math.pow(ridershipWan, 0.76) * 4.4));
@@ -522,6 +871,7 @@ export class UrbanWorldGenerator {
         platWidthM,
         frontClearOff,
         backClearOff,
+        stationArms: hubComplex.arms,
         coreR,
         catchR
       });
@@ -541,33 +891,20 @@ export class UrbanWorldGenerator {
       const nx = -dirZ;
       const nz = dirX;
 
-      const platW = isTown ? 14 : isSub ? 14 : isWard ? 12 : 9;
-      const platD = isTown ? 78 : isSub ? 72 : isWard ? 62 : 36;
-      stationStructures.push({
-        kind: 'canopy',
+      const platW = isTown ? 16 : isSub ? 16 : isWard ? 15 : 12;
+      const platD = isTown ? 76 : isSub ? 74 : isWard ? 58 : 38;
+
+      const wardComplex = buildAndRegisterStationComplex({
+        id: w.id,
         x: w.x,
         z: w.z,
         y: w.elevation,
-        w: platW,
-        d: platD,
-        h: isSub || isTown ? 11 : isWard ? 8 : 6,
-        angle,
-        colorHex: 0xeef2f6,
-        isHighRise: false,
-        stationId: w.id
+        isMain: false,
+        isTransfer: Boolean(w.isTransfer || (w.lineIds && w.lineIds.length >= 2)),
+        tier: w.tier,
+        isCoastal: Boolean(w.isCoastal),
+        fallbackAngle: angle
       });
-
-      if (isTown) {
-        markGlobalSeg(
-          w.x - dirX * (platD * 0.5),
-          w.z - dirZ * (platD * 0.5),
-          w.x + dirX * (platD * 0.5),
-          w.z + dirZ * (platD * 0.5),
-          platW * 0.5 + 8,
-          1
-        );
-      }
-      registerStationBox(w.x, w.z, platW, platD, angle, 3.5);
 
       const frontClearOff = platW * 0.5 + 16;
       const backClearOff = platW * 0.5 + 16;
@@ -658,6 +995,7 @@ export class UrbanWorldGenerator {
         platWidthM: platW,
         frontClearOff,
         backClearOff,
+        stationArms: wardComplex.arms,
         coreR,
         catchR
       });
@@ -969,50 +1307,46 @@ export class UrbanWorldGenerator {
         continue;
       }
 
-      const railRays = collectStationRailRays(nd.x, nd.z, nd.angle, isMain ? 140 : 84);
+      const stArms = nd.stationArms && nd.stationArms.length > 0 ? nd.stationArms : null;
+      const railRays = stArms
+        ? stArms.map((a) => a.angle)
+        : collectStationRailRays(nd.x, nd.z, nd.angle, isMain ? 140 : 84);
       nd.railRays = railRays;
       const flankGateW = isMain ? 22.0 : isTram ? 13.5 : 15.0;
 
-      // Gather padded corners of all station boxes (canopy + terminal) belonging to this station
+      // Gather padded corners of ALL station wing, fan-concourse & terminal boxes belonging to this station
       const hullInput = [];
-      const localBoxes = [];
-      const searchBoxR = isMain ? 150 : 75;
-      const bc0 = Math.floor((nd.x - searchBoxR) / boxHashCellM);
-      const bc1 = Math.floor((nd.x + searchBoxR) / boxHashCellM);
-      const br0 = Math.floor((nd.z - searchBoxR) / boxHashCellM);
-      const br1 = Math.floor((nd.z + searchBoxR) / boxHashCellM);
-      for (let cx = bc0; cx <= bc1; cx++) {
-        for (let cz = br0; cz <= br1; cz++) {
-          const bkt = stationBoxHash.get(`${cx},${cz}`);
-          if (!bkt) continue;
-          for (let bi = 0; bi < bkt.length; bi++) {
-            const box = stationBoxes[bkt[bi]];
-            if (Math.hypot(box.x - nd.x, box.z - nd.z) > (isMain ? 95 : 26)) continue;
-            localBoxes.push(box);
-            const padD = box.halfD + 12.0;
-            const padW = Math.max(flankGateW, box.halfW + 8.5);
-            for (const su of [-1, 1]) {
-              for (const sr of [-1, 1]) {
-                hullInput.push({
-                  x: box.x + box.ux * su * padD + box.rx * sr * padW,
-                  z: box.z + box.uz * su * padD + box.rz * sr * padW
-                });
-              }
-            }
+      const ownBoxes = stationBoxesById.get(nd.id) || [];
+      for (let bi = 0; bi < ownBoxes.length; bi++) {
+        const box = ownBoxes[bi];
+        const padD = box.halfD + 10.5;
+        const padW = Math.max(flankGateW, box.halfW + 8.5);
+        for (const su of [-1, 1]) {
+          for (const sr of [-1, 1]) {
+            hullInput.push({
+              x: box.x + box.ux * su * padD + box.rx * sr * padW,
+              z: box.z + box.uz * su * padD + box.rz * sr * padW
+            });
           }
         }
       }
 
-      // Add perpendicular twin-road gate vertices along EVERY departing railway ray so every rail_flank plugs straight in!
+      // Add perpendicular twin-road gate vertices just outside EVERY track wing portal so every rail_flank plugs straight in!
       for (let ri = 0; ri < railRays.length; ri++) {
         const ga = railRays[ri];
+        const armSpec = stArms ? stArms[ri] : null;
         const ux = Math.sin(ga);
         const uz = Math.cos(ga);
         const lx = -uz;
         const lz = ux;
-        const dGate = isMain ? 96 : isTram ? 32 : 48;
-        let wL = flankGateW;
-        let wR = flankGateW;
+        const dGate = armSpec
+          ? armSpec.lenM + (isMain ? 14.0 : 12.5)
+          : (isMain ? 96 : isTram ? 32 : 48);
+        const baseGateW = armSpec
+          ? Math.max(flankGateW, armSpec.widthM * 0.5 + 8.5)
+          : flankGateW;
+        let wL = baseGateW;
+        let wR = baseGateW;
         // Widen gate laterally if a shallow-angle branching track diverges alongside this ray!
         for (let step = 0; step < 6; step++) {
           const gLx = nd.x + ux * dGate + lx * wL;

@@ -1576,21 +1576,22 @@ export class UrbanRailPlanner {
       else if (ul.spec.code === 'urban_metro') metroCount++;
       else tramCount++;
     }
-    const transferCount = wardStations.filter(w => w.isTransfer).length + stations.length;
+    const activeWardStations = wardStations.filter(w => w.lineIds && w.lineIds.length > 0);
+    const transferCount = activeWardStations.filter(w => w.isTransfer).length + stations.length;
 
     return {
       urbanLines: orderedUrbanLines,
-      wardStations,
+      wardStations: activeWardStations,
       commuterTowns,
       summary: {
         lineCount: orderedUrbanLines.length,
         trunkLineCount,
         branchLineCount,
         coastalLineCount,
-        wardCount: wardStations.length - commuterTowns.length,
+        wardCount: activeWardStations.length - commuterTowns.length,
         commuterTownCount: commuterTowns.length,
         transferCount,
-        totalStationNodes: stations.length + wardStations.length,
+        totalStationNodes: stations.length + activeWardStations.length,
         loopCount,
         metroCount,
         tramCount,
