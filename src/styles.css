@@ -1316,3 +1316,118 @@ input[type="range"] {
   background: linear-gradient(180deg, #0b6bcb 0 36%, transparent 36% 64%, #228be6 64% 100%);
 }
 
+/* Google Earth Floating Compass, 3D/2D Toggle & Tilt/Orbit Gimbal */
+.mode-3d-btn {
+  font-family: var(--font-mono);
+  min-width: 40px;
+  text-align: center;
+}
+
+.mode-3d-btn.is-3d {
+  background: var(--ink-primary);
+  color: #fbf7ee;
+}
+
+.earth-gimbal {
+  position: absolute;
+  right: 352px;
+  bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  z-index: 19;
+  transition: bottom 0.2s ease;
+}
+
+.earth-gimbal.profile-open {
+  bottom: 208px;
+}
+
+.compass-btn {
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+  filter: drop-shadow(0 4px 12px rgba(12, 18, 24, 0.34));
+  transition: transform 0.14s ease;
+}
+
+.compass-btn:hover {
+  transform: scale(1.06);
+}
+
+#compass-rotor {
+  transform-origin: 23px 23px;
+}
+
+.gimbal-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  background: var(--paper-bg);
+  backdrop-filter: blur(10px);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 5px;
+  box-shadow: var(--shadow-panel);
+}
+
+.gimbal-pill {
+  width: 100%;
+  padding: 3px 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  background: var(--paper-card);
+  color: var(--ink-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.gimbal-pill.is-3d {
+  background: var(--ink-primary);
+  color: #fbf7ee;
+}
+
+.gimbal-dpad {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+}
+
+.gimbal-mini-btn {
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--border-ink);
+  border-radius: 3px;
+  background: var(--paper-card);
+  color: var(--ink-primary);
+  font-size: 11.5px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.gimbal-mini-btn:hover {
+  background: #eae2d0;
+}
+
+.earth-hint-text {
+  font-size: 10.5px;
+  color: #b8c5ce;
+  border-left: 1px solid rgba(255, 255, 255, 0.18);
+  padding-left: 9px;
+}
+
+@media (max-width: 1260px) {
+  .earth-hint-text {
+    display: none;
+  }
+}
+
+

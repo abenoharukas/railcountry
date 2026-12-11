@@ -737,6 +737,7 @@ export class TrainSimulator {
       return {
         wx: st.x * worldScale + rnx * latUnits,
         wz: st.z * worldScale + rnz * latUnits,
+        designY: st.designY ?? 3.0,
         rtx,
         rtz,
         routeLane,
@@ -749,7 +750,7 @@ export class TrainSimulator {
     const stakes = leg.line.stakes;
     const lineLen = stakes[stakes.length - 1].distM;
 
-    let x, z, tx, tz, struct;
+    let x, z, tx, tz, struct, designY;
     if (lineDistM < 0) {
       const s0 = stakes[0];
       const tLen = Math.hypot(s0.tx, s0.tz) || 1;
@@ -757,6 +758,7 @@ export class TrainSimulator {
       tz = s0.tz / tLen;
       x = s0.x + tx * lineDistM;
       z = s0.z + tz * lineDistM;
+      designY = s0.designY ?? 4.0;
       struct = 'ground';
     } else if (lineDistM > lineLen) {
       const sEnd = stakes[stakes.length - 1];
@@ -766,6 +768,7 @@ export class TrainSimulator {
       const over = lineDistM - lineLen;
       x = sEnd.x + tx * over;
       z = sEnd.z + tz * over;
+      designY = sEnd.designY ?? 4.0;
       struct = 'ground';
     } else {
       const st = this.sampleStake(stakes, lineDistM);
@@ -774,6 +777,7 @@ export class TrainSimulator {
       tz = st.tz / tLen;
       x = st.x;
       z = st.z;
+      designY = st.designY ?? 4.0;
       struct = st.struct;
     }
 
@@ -789,6 +793,7 @@ export class TrainSimulator {
     return {
       wx: x * worldScale + rnx * latUnits,
       wz: z * worldScale + rnz * latUnits,
+      designY,
       rtx,
       rtz,
       routeLane,

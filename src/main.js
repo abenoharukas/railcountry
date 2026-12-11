@@ -41,7 +41,8 @@ class RailCountryApp {
       onSelectTrain: simTrain => this.handleFollowTrainChange(simTrain),
       onHoverCoords: info => this.updateCoordReadout(info),
       onAddStationClick: (wx, wz) => this.handleAddCustomStation(wx, wz),
-      onConstructionProgress: prog => this.updateConstructionTicker(prog)
+      onConstructionProgress: prog => this.updateConstructionTicker(prog),
+      onCameraChange: cam => this.updateCameraHud(cam)
     });
 
     // Default construction replay speed 3.5x so big 80x50km networks finish smoothly in ~2s
@@ -176,6 +177,28 @@ class RailCountryApp {
 
     document.getElementById('btn-reset-cam').addEventListener('click', () => {
       this.scene.resetCameraOverview();
+    });
+
+    document.getElementById('btn-toggle-2d3d')?.addEventListener('click', () => {
+      this.scene.toggle2D3D();
+    });
+    document.getElementById('btn-gimbal-2d3d')?.addEventListener('click', () => {
+      this.scene.toggle2D3D();
+    });
+    document.getElementById('btn-compass-north')?.addEventListener('click', () => {
+      this.scene.resetNorth();
+    });
+    document.getElementById('btn-orbit-left')?.addEventListener('click', () => {
+      this.scene.orbitBy(-0.32);
+    });
+    document.getElementById('btn-orbit-right')?.addEventListener('click', () => {
+      this.scene.orbitBy(0.32);
+    });
+    document.getElementById('btn-tilt-down')?.addEventListener('click', () => {
+      this.scene.tiltBy(-0.16);
+    });
+    document.getElementById('btn-tilt-up')?.addEventListener('click', () => {
+      this.scene.tiltBy(0.16);
     });
 
     // Follow Train Hero Button & HUD buttons
@@ -433,13 +456,16 @@ class RailCountryApp {
     });
 
     const drawer = document.getElementById('profile-drawer');
+    const gimbal = document.getElementById('earth-gimbal');
     const line = this.lines.find(l => l.id === lineId);
     if (!line) {
       drawer.classList.add('hidden');
+      gimbal?.classList.remove('profile-open');
       return;
     }
 
     drawer.classList.remove('hidden');
+    gimbal?.classList.add('profile-open');
     const badge = document.getElementById('prof-spec-badge');
     badge.textContent = line.trackSpec.shortLabel;
     badge.style.background = line.trackSpec.colorHex;
@@ -628,6 +654,31 @@ class RailCountryApp {
 
     txt.textContent =
       `[自动铺轨 ${Math.round(prog.ratio * 100)}%] ${l.fullTitle} (${l.trackSpec.shortLabel}) — K${km} ${actionDesc}`;
+  }
+
+  updateCameraHud(cam) {
+    const rotor = document.getElementById('compass-rotor');
+    if (rotor) {
+      rotor.style.transform = `rotate(${cam.yawDeg.toFixed(1)}deg)`;
+    }
+    const modeLabel = cam.is2D ? '2D' : '3D';
+    const topBtn = document.getElementById('btn-toggle-2d3d');
+    if (topBtn) {
+      topBtn.textContent = modeLabel;
+      topBtn.classList.toggle('is-3d', !cam.is2D);
+    }
+    const gimBtn = document.getElementById('btn-gimbal-2d3d');
+    if (gimBtn) {
+      gimBtn.textContent = modeLabel;
+      gimBtn.classList.toggle('is-3d', !cam.is2D);
+    }
+    const attEl = document.getElementById('cam-attitude-readout');
+    if (attEl) {
+      const altStr = cam.altitudeKm >= 1.0
+        ? `${cam.altitudeKm.toFixed(1)}km`
+        : `${Math.max(15, Math.round(cam.altitudeKm * 1000))}m`;
+      attEl.textContent = `俯角 ${Math.round(cam.pitchDeg)}° · 视高 ${altStr}`;
+    }
   }
 
   updateCoordReadout(info) {

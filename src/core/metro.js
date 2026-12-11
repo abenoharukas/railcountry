@@ -1855,22 +1855,56 @@ export class UrbanRailPlanner {
     const stakes = catmullRomSample(stops, isLoop, 45);
     if (stakes.length < 4) return null;
 
+    const isLoopViaduct = spec.code === 'urban_loop';
+    const isCoastal = Boolean(draft.isCoastal || spec.code === 'coastal_rail');
     let deepSeaCount = 0;
+
     for (let i = 0; i < stakes.length; i++) {
       const h = this.terrain.sampleElevationWorld(stakes[i].x, stakes[i].z);
       const rf = this.terrain.sampleRiverWorld(stakes[i].x, stakes[i].z);
       stakes[i].terrainY = h;
-      stakes[i].designY = Math.max(4, h + 1.2);
       if (h < -12) deepSeaCount++;
-      if (h < 0.2 || rf > 0.34) {
-        stakes[i].struct = 'bridge';
-      } else if (!draft.isCoastal && h > cityStation.elevation + 68) {
-        stakes[i].struct = 'tunnel';
+
+      if (isLoopViaduct) {
+        // Elevated Japanese urban loop viaduct (+6.2m above streets & rivers)
+        stakes[i].designY = Math.max(8.5, (h < 0 ? 5.0 : h) + 6.2);
+        stakes[i].struct = h < 0.2 || rf > 0.34 ? 'bridge' : 'ground';
+      } else if (isCoastal) {
+        stakes[i].designY = h < 0.2 ? 9.5 : rf > 0.34 ? h + 6.4 : Math.max(3.6, h + 1.15);
+        stakes[i].struct = h < 0.2 || rf > 0.34 ? 'bridge' : 'ground';
       } else {
-        stakes[i].struct = 'ground';
+        const isHillTunnel = h > cityStation.elevation + 68;
+        stakes[i].designY =
+          h < 0.2 ? 8.2 :
+          rf > 0.34 ? h + 5.6 :
+          isHillTunnel ? cityStation.elevation + 54 :
+          Math.max(2.4, h + 0.72);
+        stakes[i].struct = h < 0.2 || rf > 0.34 ? 'bridge' : isHillTunnel ? 'tunnel' : 'ground';
       }
     }
     if (deepSeaCount > Math.max(4, stakes.length * 0.16)) return null;
+
+    // Smooth vertical profile across 5 passes so 3D urban trains glide without vertical kinks
+    const nSt = stakes.length;
+    for (let pass = 0; pass < 5; pass++) {
+      const nextY = new Float32Array(nSt);
+      for (let i = 0; i < nSt; i++) {
+        if (!isLoop && (i === 0 || i === nSt - 1)) {
+          nextY[i] = stakes[i].designY;
+          continue;
+        }
+        const iPrev = isLoop ? (i - 1 + nSt - 1) % (nSt - 1) : i - 1;
+        const iNext = isLoop ? (i + 1) % (nSt - 1) : i + 1;
+        let avg = (stakes[iPrev].designY + stakes[i].designY * 2 + stakes[iNext].designY) * 0.25;
+        if (stakes[i].struct !== 'tunnel') {
+          const minClear = isLoopViaduct ? Math.max(7.8, stakes[i].terrainY + 5.2) : Math.max(2.0, stakes[i].terrainY + 0.55);
+          avg = Math.max(minClear, avg);
+        }
+        nextY[i] = avg;
+      }
+      if (isLoop) nextY[nSt - 1] = nextY[0];
+      for (let i = 0; i < nSt; i++) stakes[i].designY = nextY[i];
+    }
 
     const stopDistances = stops.map(stop => {
       let bestIdx = 0;

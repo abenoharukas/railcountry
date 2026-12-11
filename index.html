@@ -36,18 +36,19 @@
         </div>
       </div>
 
-      <!-- 2D Map Layer, Zoom & Train Follow Controls -->
+      <!-- 3D Google Earth Layer, Tilt, Zoom & Train Follow Controls -->
       <div class="view-controls">
-        <button class="follow-hero-btn" id="btn-follow-random" title="锁定 2D 地图视角跟随一列正在行驶的火车">🚂 跟车巡游</button>
+        <button class="follow-hero-btn" id="btn-follow-random" title="锁定 3D 追车视角跟随一列正在行驶的火车">🚂 跟车巡游</button>
         <div class="segmented-toggle" id="contour-mode-toggle">
-          <button class="seg-btn active" data-contours="on">地形等高线图</button>
-          <button class="seg-btn" data-contours="off">纯净电子地图</button>
+          <button class="seg-btn active" data-contours="on">地形等高线</button>
+          <button class="seg-btn" data-contours="off">纯净底图</button>
         </div>
+        <button class="action-ghost-btn mode-3d-btn" id="btn-toggle-2d3d" title="切换 3D 倾斜地球视角 / 2D 平面俯视">3D</button>
         <div class="zoom-btn-group">
-          <button class="action-ghost-btn zoom-btn" id="btn-zoom-in" title="放大地图">+</button>
-          <button class="action-ghost-btn zoom-btn" id="btn-zoom-out" title="缩小地图">−</button>
+          <button class="action-ghost-btn zoom-btn" id="btn-zoom-in" title="拉近视角">+</button>
+          <button class="action-ghost-btn zoom-btn" id="btn-zoom-out" title="拉远视角">−</button>
         </div>
-        <button class="action-ghost-btn" id="btn-reset-cam" title="重置全景 2D 视图">全景</button>
+        <button class="action-ghost-btn" id="btn-reset-cam" title="重置 3D 全景鸟瞰视图">全景</button>
       </div>
     </header>
 
@@ -179,11 +180,11 @@
 
       <!-- World & Railway Legend -->
       <div class="legend-box">
-        <div class="legend-title">2D 地图与日式 1km 三圈层 TOD 图例 (缩放分级可见)</div>
+        <div class="legend-title">3D 山海铁道与日式 1km 三圈层 TOD 图例</div>
         <div class="legend-grid">
           <div class="legend-item">
             <span class="lg-swatch sw-tod"></span>
-            <span><strong>1km 站周三圈层</strong> 商业办公核 → 公寓带 → 一户建小房</span>
+            <span><strong>1km 站周三圈层</strong> 商业办公高楼 → 公寓带 → 一户建</span>
           </div>
           <div class="legend-item">
             <span class="lg-swatch sw-xfer"></span>
@@ -199,11 +200,11 @@
           </div>
           <div class="legend-item">
             <span class="lg-swatch sw-double"></span>
-            <span><strong>复线 / 单线干支线</strong> 实线铺轨 · 单线配会让站</span>
+            <span><strong>跨海高架与穿山隧道</strong> 3D 桥墩箱梁 · 隧道洞门真实进出</span>
           </div>
           <div class="legend-item">
             <span class="lg-swatch sw-urban-loop"></span>
-            <span><strong>市内环状本线</strong> 16–22 站闭环 · 串联副都心</span>
+            <span><strong>高架市内环状本线</strong> 16–22 站城市高架闭环串联副都心</span>
           </div>
           <div class="legend-item">
             <span class="lg-swatch sw-urban-metro"></span>
@@ -295,15 +296,41 @@
       </div>
     </section>
 
-    <!-- Bottom-Left Live Survey Coordinates & Map Scale Bar -->
+    <!-- Google Earth Floating Compass, 3D/2D Gimbal & Orbit/Tilt Controls -->
+    <div class="earth-gimbal" id="earth-gimbal">
+      <button class="compass-btn" id="btn-compass-north" title="点击恢复正北朝向 (右键或按住 Option/Shift 拖拽可自由旋转俯仰)">
+        <svg width="46" height="46" viewBox="0 0 46 46" aria-label="指北针">
+          <circle cx="23" cy="23" r="21" fill="#fdfaf3" stroke="#2c3b45" stroke-width="1.5" />
+          <circle cx="23" cy="23" r="17.5" fill="none" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="2 3" />
+          <g id="compass-rotor">
+            <polygon points="23,5 27.2,23 18.8,23" fill="#c93829" />
+            <polygon points="23,41 27.2,23 18.8,23" fill="#74828b" />
+            <circle cx="23" cy="23" r="2.6" fill="#1b252c" />
+            <text x="23" y="13.5" text-anchor="middle" font-size="7.5" font-weight="700" font-family="JetBrains Mono, monospace" fill="#ffffff">N</text>
+          </g>
+        </svg>
+      </button>
+      <div class="gimbal-stack">
+        <button class="gimbal-pill is-3d" id="btn-gimbal-2d3d" title="切换 3D 倾斜地球视角 / 2D 平面俯视">3D</button>
+        <div class="gimbal-dpad">
+          <button class="gimbal-mini-btn" id="btn-orbit-left" title="向左旋转视角 (Q)">↺</button>
+          <button class="gimbal-mini-btn" id="btn-orbit-right" title="向右旋转视角 (E)">↻</button>
+          <button class="gimbal-mini-btn" id="btn-tilt-down" title="压低视角看地平线与建筑立面 (R)">▾</button>
+          <button class="gimbal-mini-btn" id="btn-tilt-up" title="抬高俯视角度 (F)">▴</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom-Left Live Survey Coordinates, Camera Attitude & Google Earth Controls Hint -->
     <footer class="telemetry-footer">
       <div class="scale-bar-box">
         <div class="scale-ruler"><span></span><span></span></div>
-        <span class="mono-text">10 km 网格</span>
+        <span class="mono-text" id="cam-attitude-readout">俯角 50° · 视高 4.8km</span>
       </div>
       <div class="coord-readout mono-text" id="coord-readout">
         坐标 E 40.0km · N 25.0km | 海拔 +0m | 坡度 0‰
       </div>
+      <span class="earth-hint-text">左键平移 · 右键/Option拖拽旋转俯仰 · 滚轮缩放 · 双击飞行</span>
     </footer>
   </div>
 
