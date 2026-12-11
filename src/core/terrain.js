@@ -1,9 +1,9 @@
 import { createRNG, SimplexNoise2D } from './noise.js';
 
-const PREFIX_COAST = ['临海', '苍湾', '东崎', '汐见', '海门', '白沙', '潮见', '南崎', '鲸湾', '青屿', '鹤津', '鸥汀', '横滨', '霞浦', '琴海', '浪崎'];
-const PREFIX_PLAIN = ['平泽', '川口', '中州', '锦川', '丰原', '新都', '绿野', '长洲', '清河', '广陵', '安阳', '东原', '嘉禾', '南州', '盛川', '平野'];
-const PREFIX_VALLEY = ['翠谷', '云川', '溪口', '岚山', '石门', '樟溪', '栖霞', '白水', '枫桥', '桐川', '清溪', '丹谷', '柳川', '碧津', '桃源', '鹿溪'];
-const PREFIX_MOUNTAIN = ['北岭', '云顶', '铁山', '松岭', '鹰嘴', '高岭', '雪峰', '磐石', '龙脊', '天门', '青峰', '铜山', '雾岭', '黑石', '苍岭', '银峰'];
+const PREFIX_COAST = ['苍湾', '星崎', '汐音', '潮歌', '白沙', '晴海', '南屿', '鲸湾', '青屿', '鹤津', '鸥汀', '风崎', '霞湾', '琴浦', '浪崎', '星浦'];
+const PREFIX_PLAIN = ['澄泽', '晴川', '锦原', '绫川', '秋野', '星都', '绿野', '长洲', '澄川', '风原', '葵野', '东原', '穗波', '南原', '盛川', '花野'];
+const PREFIX_VALLEY = ['翠谷', '云川', '溪口', '岚谷', '岩门', '樟溪', '栖云', '澈水', '枫溪', '桐川', '澄溪', '丹谷', '柳溪', '碧津', '萤谷', '鹿溪'];
+const PREFIX_MOUNTAIN = ['北岭', '云岳', '铁岭', '松峰', '鹰岳', '峻岭', '雪岳', '磐岭', '雾峰', '苍岳', '翠峰', '铜岭', '霜岳', '黑岩', '风岭', '银岳'];
 
 export class TerrainSystem {
   /**
@@ -594,7 +594,7 @@ export class TerrainSystem {
     const pickName = (pool, suffix) => {
       for (let tries = 0; tries < 28; tries++) {
         const base = pool[Math.floor(rng() * pool.length)];
-        if (suffix && (base === suffix || base.endsWith(suffix))) continue;
+        if (suffix && (base === suffix || base.endsWith(suffix) || base.endsWith(suffix.slice(-1)))) continue;
         const name = base + suffix;
         if (!usedNames.has(base)) {
           usedNames.add(base);
