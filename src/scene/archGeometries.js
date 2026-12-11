@@ -503,22 +503,42 @@ export function buildMultiTrackStationComplexGeometry(
 
     const isMultiCorridor = Boolean(sc.isMultiCorridor || sc.isTransfer || arms.length >= 3);
     const isMain = Boolean(sc.isMain);
+    // Station style diversity: ~82% flat-roofed boxes ('flat_box' + 'flat_stepped'), ~11% 'simple_pitched', ~7% 'euro_classic'
+    const style = sc.stationStyle || 'flat_box';
+    const isFlatStyle = style === 'flat_box' || style === 'flat_stepped';
+    const crossingPlan = sc.crossingPlan || 'x_box'; // 'x_box' | 'joined_fans'
 
-    const clearH = sc.hasElevated ? 0.142 : isMain ? 0.102 : 0.088;
+    const clearH = sc.hasElevated ? 0.138 : isMain ? 0.096 : 0.082;
     const ySoffit = maxGroundY + clearH;
-    const fasciaH = (isMain ? 3.2 : isMultiCorridor ? 2.5 : 2.0) * bldgHScale;
-    const corniceH = (isMain ? 0.8 : 0.6) * bldgHScale;
-    const wingRoofH = (isMain ? 4.8 : isMultiCorridor ? 3.5 : 2.7) * bldgHScale;
+    const boxBodyH = (isMain ? 5.2 : isMultiCorridor ? 4.2 : 3.5) * bldgHScale;
+    const yBoxTop = ySoffit + boxBodyH;
 
-    const yFasciaTop = ySoffit + fasciaH;
-    const yCorniceTop = yFasciaTop + corniceH;
-    const yWingRidge = yCorniceTop + wingRoofH;
+    wallColorTmp.setHex(sc.wallColorHex || 0xeeeff2);
+    roofColorTmp.setHex(sc.roofColorHex || 0xd6dde4);
+    crownRoofCol.setHex(sc.crownColorHex || sc.roofColorHex || 0xd6dde4);
 
-    wallColorTmp.setHex(sc.wallColorHex || 0xf3ede1);
-    roofColorTmp.setHex(sc.roofColorHex || 0x64707d);
-    crownRoofCol.setHex(sc.crownColorHex || (isMain || isMultiCorridor ? 0x31756c : sc.roofColorHex || 0x64707d));
+    // Helper: check if world-unit point (px, pz) is outside every railway arm's central train throat
+    // so clean solid box side-walls can drop to ground without ever blocking a crossing track!
+    const isClearOfAllTrackThroats = (px, pz) => {
+      const dx = px - cx;
+      const dz = pz - cz;
+      for (let k = 0; k < arms.length; k++) {
+        const ak = arms[k];
+        const ukx = Math.sin(ak.angle);
+        const ukz = Math.cos(ak.angle);
+        const rkx = Math.cos(ak.angle);
+        const rkz = -Math.sin(ak.angle);
+        const alongU = dx * ukx + dz * ukz;
+        const latU = Math.abs(dx * rkx + dz * rkz);
+        const throatHalfU = ak.widthM * 0.36 * worldScale;
+        if (alongU > -0.04 && alongU < (ak.lenM + 3.0) * worldScale && latU < throatHalfU) {
+          return false;
+        }
+      }
+      return true;
+    };
 
-    // === 1. OVER-TRACK SCULPTED TRAIN-SHED WINGS ALONG EVERY RAILWAY ARM ===
+    // === 1. STATION TRACK WINGS (CLEAN FLAT BOXES FOR ~82% OF STATIONS, VARIED PITCHED/HERITAGE FOR ~18%) ===
     for (let ai = 0; ai < arms.length; ai++) {
       const arm = arms[ai];
       const ux = Math.sin(arm.angle);
@@ -528,105 +548,104 @@ export function buildMultiTrackStationComplexGeometry(
 
       const lenU = arm.lenM * worldScale;
       const halfWU = (arm.widthM * 0.5) * worldScale;
+      // Micro-epsilon (0.35mm equivalent) completely eliminates coplanar GPU Z-fighting where flat X-wings cross!
+      const yEps = ai * 0.00038;
 
-      // 1a. Outer Side-Platform Colonnade Pillars (center track throat open for trains!)
-      const pillarStartM = Math.max(9.0, maxArmW * 0.48);
-      const pillarEndM = arm.lenM - 2.6;
-      const colSpanM = Math.max(12.0, arm.isIntercity ? 16.0 : 13.5);
-      const pillarLatU = halfWU * 0.89;
-      const pHalfD = 0.95 * worldScale;
-      const pHalfW = 0.78 * worldScale;
+      // 1a. Solid clean box side-apron walls dropping to ground wherever clear of crossing track portals!
+      const wallThicknessU = 0.85 * worldScale;
+      const segSteps = Math.max(3, Math.ceil(arm.lenM / 8.5));
+      for (const side of [-1, 1]) {
+        const wOuter = side * halfWU;
+        const wInner = side * (halfWU - wallThicknessU);
+        const w0 = Math.min(wInner, wOuter);
+        const w1 = Math.max(wInner, wOuter);
 
-      if (pillarEndM > pillarStartM + 2.0) {
-        const pSteps = Math.max(1, Math.round((pillarEndM - pillarStartM) / colSpanM));
-        for (let pi = 0; pi <= pSteps; pi++) {
-          const dM = pillarStartM + ((pillarEndM - pillarStartM) * pi) / Math.max(1, pSteps);
-          const dU = dM * worldScale;
-          for (const side of [-1, 1]) {
-            const wU = side * pillarLatU;
-            const wx = cx + ux * dU + rx * wU;
-            const wz = cz + uz * dU + rz * wU;
-            const localGroundY = Math.max(0.003, sampleTerrainY(wx, wz)) - 0.014;
-            if (ySoffit + 0.004 > localGroundY + 0.015) {
-              pushOrientedBox(
-                cx, cz, ux, uz, rx, rz,
-                dU - pHalfD, dU + pHalfD,
-                wU - pHalfW, wU + pHalfW,
-                localGroundY, ySoffit + 0.004,
-                0.35, 0.0, 0.48, wallColorTmp, roofColorTmp, false
-              );
+        let runStart = -1;
+        for (let s = 0; s <= segSteps; s++) {
+          const d0U = (s / segSteps) * lenU;
+          const d1U = ((s + 1) / segSteps) * lenU;
+          const dMidU = (d0U + d1U) * 0.5;
+          const mx = cx + ux * dMidU + rx * wOuter;
+          const mz = cz + uz * dMidU + rz * wOuter;
+          const ok =
+            s < segSteps &&
+            isClearOfAllTrackThroats(cx + ux * d0U + rx * wInner, cz + uz * d0U + rz * wInner) &&
+            isClearOfAllTrackThroats(mx, mz) &&
+            isClearOfAllTrackThroats(cx + ux * d1U + rx * wInner, cz + uz * d1U + rz * wInner);
+
+          if (ok && runStart < 0) {
+            runStart = s;
+          } else if (!ok && runStart >= 0) {
+            const rsU = (runStart / segSteps) * lenU;
+            const reU = (s / segSteps) * lenU;
+            if (reU - rsU > 0.025) {
+              const smX = cx + ux * ((rsU + reU) * 0.5) + rx * wOuter;
+              const smZ = cz + uz * ((rsU + reU) * 0.5) + rz * wOuter;
+              const gY = Math.max(0.003, sampleTerrainY(smX, smZ)) - 0.012;
+              if (ySoffit + 0.003 > gY + 0.01) {
+                pushOrientedBox(
+                  cx, cz, ux, uz, rx, rz,
+                  rsU, reU, w0, w1,
+                  gY, ySoffit + 0.003,
+                  0.0, 0.0, 0.45, wallColorTmp, roofColorTmp, false
+                );
+              }
             }
+            runStart = -1;
           }
         }
       }
 
-      // 1b. Side Platform Decks flanking outer edges of surface rails
-      if (!arm.isElevated && arm.lenM >= 18) {
-        const platInU = halfWU * 0.68;
-        const platOutU = halfWU * 0.96;
-        const platStartU = Math.max(4.0, maxArmW * 0.25) * worldScale;
-        const platEndU = Math.max(platStartU + 0.04, lenU - 0.015);
-        for (const side of [-1, 1]) {
-          const w0 = side > 0 ? platInU : -platOutU;
-          const w1 = side > 0 ? platOutU : -platInU;
-          const midX = cx + ux * (lenU * 0.55) + rx * ((w0 + w1) * 0.5);
-          const midZ = cz + uz * (lenU * 0.55) + rz * ((w0 + w1) * 0.5);
-          const gY = Math.max(0.004, sampleTerrainY(midX, midZ));
-          pushOrientedBox(
-            cx, cz, ux, uz, rx, rz,
-            platStartU, platEndU, w0, w1,
-            gY - 0.01, gY + 0.022,
-            0.35, 0.02, 0.16, wallColorTmp, roofColorTmp, false
-          );
-        }
-      }
-
-      // 1c. Warm Limestone Bridge-Station Fascia & Overhanging Stone Cornice
-      pushOrientedBox(
-        cx, cz, ux, uz, rx, rz,
-        0.0, lenU, -halfWU, +halfWU,
-        ySoffit, yFasciaTop,
-        0.0, 0.35, 0.65, wallColorTmp, roofColorTmp, true
-      );
-      pushOrientedBox(
-        cx, cz, ux, uz, rx, rz,
-        -0.008, lenU + 0.010, -halfWU * 1.045, +halfWU * 1.045,
-        yFasciaTop, yCorniceTop,
-        0.4, 0.66, 0.72, wallColorTmp, roofColorTmp, true
-      );
-
-      // 1d. 4-Sloped Hipped / Mansard Train-Shed Roof
-      const tipSetbackU = Math.min(lenU * 0.35, halfWU * 0.68);
-      pushOrientedHippedRoof(
-        cx, cz, ux, uz, rx, rz,
-        -0.010, lenU + 0.014, halfWU * 1.06,
-        0.0, Math.max(0.02, lenU - tipSetbackU), halfWU * 0.34,
-        yCorniceTop, yWingRidge,
-        1.0, 0.74, 0.92, wallColorTmp, roofColorTmp
-      );
-
-      // 1e. Raised Skylight Clerestory Monitor along the train-shed ridge
-      const monStartU = Math.max(0.07, maxArmW * 0.42 * worldScale);
-      const monEndU = lenU - tipSetbackU - 0.03;
-      if (monEndU > monStartU + 0.05) {
-        const monHalfW = halfWU * 0.22;
-        const monH = (isMain ? 1.7 : 1.25) * bldgHScale;
+      if (isFlatStyle) {
+        // Clean Flat-Roofed Rectangular Box Wing ("平顶方盒子")
+        const yWingTop = yBoxTop + yEps;
+        const parapetH = 0.55 * bldgHScale;
         pushOrientedBox(
           cx, cz, ux, uz, rx, rz,
-          monStartU, monEndU, -monHalfW, +monHalfW,
-          yWingRidge - 0.003, yWingRidge + monH,
-          0.42, 0.90, 0.98, wallColorTmp, roofColorTmp, false
+          0.0, lenU, -halfWU, +halfWU,
+          ySoffit, yWingTop,
+          0.0, 0.42, 0.92, wallColorTmp, roofColorTmp, true
+        );
+        // Flat top roof deck slab
+        pushOrientedBox(
+          cx, cz, ux, uz, rx, rz,
+          0.001, lenU - 0.001, -halfWU + 0.002, +halfWU - 0.002,
+          yWingTop, yWingTop + parapetH,
+          1.0, 0.94, 1.0, wallColorTmp, roofColorTmp, false
+        );
+      } else {
+        // Simple Pitched (11%) or Heritage European (7%) Wing
+        const corniceH = 0.55 * bldgHScale;
+        const roofRise = (style === 'euro_classic' ? (isMain ? 4.4 : 3.2) : 2.3) * bldgHScale;
+        const yFas1 = ySoffit + boxBodyH * 0.68;
+        const yCor1 = yFas1 + corniceH;
+        const yRidge = yCor1 + roofRise + yEps;
+
+        pushOrientedBox(
+          cx, cz, ux, uz, rx, rz,
+          0.0, lenU, -halfWU, +halfWU,
+          ySoffit, yFas1,
+          0.0, 0.40, 0.72, wallColorTmp, roofColorTmp, true
+        );
+        pushOrientedBox(
+          cx, cz, ux, uz, rx, rz,
+          -0.005, lenU + 0.006, -halfWU * 1.035, +halfWU * 1.035,
+          yFas1, yCor1,
+          0.35, 0.72, 0.78, wallColorTmp, roofColorTmp, true
+        );
+        const tipSetbackU = Math.min(lenU * 0.30, halfWU * 0.55);
+        pushOrientedHippedRoof(
+          cx, cz, ux, uz, rx, rz,
+          -0.006, lenU + 0.008, halfWU * 1.045,
+          0.0, Math.max(0.02, lenU - tipSetbackU), halfWU * (style === 'euro_classic' ? 0.36 : 0.08),
+          yCor1, yRidge,
+          1.0, 0.78, 0.98, wallColorTmp, roofColorTmp
         );
       }
     }
 
-    // === 2. JOINED FAN-SECTOR CONCOURSE HALLS ("拼接扇形换乘站房") BRIDGING CROSSING & BENT ARMS ===
+    // === 2. JOINED FAN-SECTOR BOXES ("两个拼接的扇形站房") ON FAN-PLAN CROSSINGS & BENT STATIONS ===
     if (arms.length >= 2) {
-      const fanSoffitY = ySoffit + 0.002;
-      const fanFasciaTop = yFasciaTop + 0.004;
-      const fanCorniceTop = yCorniceTop + 0.005;
-      const fanApexY = yWingRidge + (isMain ? 2.1 : 1.5) * bldgHScale;
-
       for (let ai = 0; ai < arms.length; ai++) {
         const a0 = arms[ai];
         const a1 = arms[(ai + 1) % arms.length];
@@ -637,79 +656,137 @@ export function buildMultiTrackStationComplexGeometry(
 
         let fanRadM = 0;
         if (arms.length >= 3 && dTheta <= 2.15) {
-          const minL = Math.min(a0.lenM, a1.lenM);
-          const maxSafeChordM = minL * Math.max(0.46, Math.cos(dTheta * 0.5)) * 0.78;
-          fanRadM = Math.min(minL * 0.70, Math.max(Math.max(a0.widthM, a1.widthM) * 0.68, maxSafeChordM));
+          // Only build wide joined fan-sectors when this crossing station uses 'joined_fans' planform
+          // (whereas 'x_box' keeps a crisp intersecting X-box silhouette + tight inner hub fillet!)
+          if (crossingPlan === 'joined_fans') {
+            const minL = Math.min(a0.lenM, a1.lenM);
+            const maxSafeChordM = minL * Math.max(0.46, Math.cos(dTheta * 0.5)) * 0.78;
+            fanRadM = Math.min(minL * 0.70, Math.max(Math.max(a0.widthM, a1.widthM) * 0.68, maxSafeChordM));
+          } else {
+            fanRadM = Math.max(a0.widthM, a1.widthM) * 0.54;
+          }
         } else if (dTheta < 3.03) {
-          fanRadM = Math.max(a0.widthM, a1.widthM) * 0.70;
+          // Bent 2-arm station or obtuse X-corner fillet
+          fanRadM =
+            arms.length === 2
+              ? Math.min(Math.min(a0.lenM, a1.lenM) * 0.72, Math.max(a0.widthM, a1.widthM) * 0.85)
+              : Math.max(a0.widthM, a1.widthM) * 0.56;
         }
 
         if (fanRadM < 5.5) continue;
 
         const rU = fanRadM * worldScale;
-        const rEaveU = rU * 1.045;
         const slices = Math.max(3, Math.min(10, Math.ceil(dTheta / 0.19)));
+        const fanSoffitY = ySoffit + 0.0015;
 
-        const centerSoffit = [cx, fanSoffitY, cz];
-        const centerApex = [cx, fanApexY, cz];
+        if (isFlatStyle) {
+          // FLAT-ROOFED JOINED FAN SECTOR ("平顶拼接扇形站房")!
+          const fanTopY = yBoxTop + 0.55 * bldgHScale + 0.0022 + ai * 0.0002;
+          const fanWallTopY = fanTopY - 0.45 * bldgHScale;
+          const centerSoffit = [cx, fanSoffitY, cz];
+          const centerFlatTop = [cx, fanTopY, cz];
 
-        for (let s = 0; s < slices; s++) {
-          const t0 = a0.angle + (dTheta * s) / slices;
-          const t1 = a0.angle + (dTheta * (s + 1)) / slices;
-          const tm = (t0 + t1) * 0.5;
-          const outX = Math.sin(tm);
-          const outZ = Math.cos(tm);
+          for (let s = 0; s < slices; s++) {
+            const t0 = a0.angle + (dTheta * s) / slices;
+            const t1 = a0.angle + (dTheta * (s + 1)) / slices;
+            const tm = (t0 + t1) * 0.5;
+            const outX = Math.sin(tm);
+            const outZ = Math.cos(tm);
 
-          const s0 = Math.sin(t0);
-          const c0 = Math.cos(t0);
-          const s1 = Math.sin(t1);
-          const c1 = Math.cos(t1);
+            const s0 = Math.sin(t0);
+            const c0 = Math.cos(t0);
+            const s1 = Math.sin(t1);
+            const c1 = Math.cos(t1);
 
-          const pBot0 = [cx + s0 * rU, fanSoffitY, cz + c0 * rU];
-          const pBot1 = [cx + s1 * rU, fanSoffitY, cz + c1 * rU];
-          const pFas0 = [cx + s0 * rU, fanFasciaTop, cz + c0 * rU];
-          const pFas1 = [cx + s1 * rU, fanFasciaTop, cz + c1 * rU];
+            // Drop solid curved outer wall to ground if clear of track portals
+            const midArcX = cx + outX * rU;
+            const midArcZ = cz + outZ * rU;
+            const wallBotY = isClearOfAllTrackThroats(midArcX, midArcZ)
+              ? Math.max(0.003, sampleTerrainY(midArcX, midArcZ)) - 0.012
+              : fanSoffitY;
 
-          const pCorB0 = [cx + s0 * rEaveU, fanFasciaTop, cz + c0 * rEaveU];
-          const pCorB1 = [cx + s1 * rEaveU, fanFasciaTop, cz + c1 * rEaveU];
-          const pCorT0 = [cx + s0 * rEaveU, fanCorniceTop, cz + c0 * rEaveU];
-          const pCorT1 = [cx + s1 * rEaveU, fanCorniceTop, cz + c1 * rEaveU];
+            const pBot0 = [cx + s0 * rU, wallBotY, cz + c0 * rU];
+            const pBot1 = [cx + s1 * rU, wallBotY, cz + c1 * rU];
+            const pWal0 = [cx + s0 * rU, fanWallTopY, cz + c0 * rU];
+            const pWal1 = [cx + s1 * rU, fanWallTopY, cz + c1 * rU];
+            const pTop0 = [cx + s0 * rU, fanTopY, cz + c0 * rU];
+            const pTop1 = [cx + s1 * rU, fanTopY, cz + c1 * rU];
 
-          pushQuad(pBot0, pBot1, pFas1, pFas0, outX, 0, outZ, 0.0, 0.36, 0.36, 0.66, 0.66, wallColorTmp, roofColorTmp);
-          pushQuad(pCorB0, pCorB1, pCorT1, pCorT0, outX, 0.1, outZ, 0.4, 0.66, 0.66, 0.74, 0.74, wallColorTmp, roofColorTmp);
-          pushTri(centerSoffit, pBot0, pBot1, 0, -1, 0, 0.35, 0.35, 0.35, 0.35, wallColorTmp, roofColorTmp);
-          pushTri(centerApex, pCorT0, pCorT1, outX * 0.45, 0.9, outZ * 0.45, 1.0, 0.96, 0.76, 0.76, wallColorTmp, roofColorTmp);
-        }
+            pushQuad(pBot0, pBot1, pWal1, pWal0, outX, 0, outZ, 0.0, 0.08, 0.08, 0.92, 0.92, wallColorTmp, roofColorTmp);
+            pushQuad(pWal0, pWal1, pTop1, pTop0, outX, 0, outZ, 0.35, 0.92, 0.92, 0.98, 0.98, wallColorTmp, roofColorTmp);
+            pushTri(centerSoffit, [cx + s0 * rU, fanSoffitY, cz + c0 * rU], [cx + s1 * rU, fanSoffitY, cz + c1 * rU], 0, -1, 0, 0.2, 0.4, 0.4, 0.4, wallColorTmp, roofColorTmp);
+            // Perfectly flat fan-sector roof!
+            pushTri(centerFlatTop, pTop0, pTop1, 0, 1, 0, 1.0, 1.0, 1.0, 1.0, wallColorTmp, roofColorTmp);
+          }
+        } else {
+          // Pitched / Heritage Fan Sector
+          const fanWallTopY = ySoffit + boxBodyH * 0.74;
+          const fanApexY = yBoxTop + (isMain ? 3.2 : 2.2) * bldgHScale;
+          const centerSoffit = [cx, fanSoffitY, cz];
+          const centerApex = [cx, fanApexY, cz];
 
-        for (const [ang, sideSign] of [[a0.angle, -1], [a1.angle, +1]]) {
-          const sx = Math.sin(ang);
-          const sz = Math.cos(ang);
-          const nx = sideSign * Math.cos(ang);
-          const nz = -sideSign * Math.sin(ang);
-          const cB0 = [cx, fanSoffitY, cz];
-          const cB1 = [cx + sx * rU, fanSoffitY, cz + sz * rU];
-          const cT1 = [cx + sx * rEaveU, fanCorniceTop, cz + sz * rEaveU];
-          const cT0 = [cx, fanApexY, cz];
-          pushQuad(cB0, cB1, cT1, cT0, nx, 0.15, nz, 0.0, 0.38, 0.38, 0.76, 0.95, wallColorTmp, roofColorTmp);
+          for (let s = 0; s < slices; s++) {
+            const t0 = a0.angle + (dTheta * s) / slices;
+            const t1 = a0.angle + (dTheta * (s + 1)) / slices;
+            const tm = (t0 + t1) * 0.5;
+            const outX = Math.sin(tm);
+            const outZ = Math.cos(tm);
+            const s0 = Math.sin(t0);
+            const c0 = Math.cos(t0);
+            const s1 = Math.sin(t1);
+            const c1 = Math.cos(t1);
+
+            const pBot0 = [cx + s0 * rU, fanSoffitY, cz + c0 * rU];
+            const pBot1 = [cx + s1 * rU, fanSoffitY, cz + c1 * rU];
+            const pTop0 = [cx + s0 * rU, fanWallTopY, cz + c0 * rU];
+            const pTop1 = [cx + s1 * rU, fanWallTopY, cz + c1 * rU];
+
+            pushQuad(pBot0, pBot1, pTop1, pTop0, outX, 0, outZ, 0.0, 0.36, 0.36, 0.74, 0.74, wallColorTmp, roofColorTmp);
+            pushTri(centerSoffit, pBot0, pBot1, 0, -1, 0, 0.25, 0.36, 0.36, 0.36, wallColorTmp, roofColorTmp);
+            pushTri(centerApex, pTop0, pTop1, outX * 0.45, 0.9, outZ * 0.45, 1.0, 0.98, 0.76, 0.76, wallColorTmp, roofColorTmp);
+          }
         }
       }
     }
 
-    // === 3. CENTRAL OVER-TRACK STATION PAVILION (OCTAGONAL TRANSFER ROTUNDA OR CROSS-GABLE PAVILION) ===
-    if (isMultiCorridor || isMain) {
-      const rotRadU = Math.max(7.2, Math.min(isMain ? 19.5 : 12.5, maxArmW * 0.56)) * worldScale;
-      const rotEaveU = rotRadU * 1.075;
-      const yDrum0 = yFasciaTop;
-      const yDrum1 = yWingRidge + (isMain ? 6.2 : 4.2) * bldgHScale;
-      const yDomeCor = yDrum1 + (isMain ? 0.85 : 0.65) * bldgHScale;
-      const yDomeTop = yDomeCor + (isMain ? 6.4 : 4.3) * bldgHScale;
-      const lanternRadU = rotRadU * 0.24;
-      const yLanternTop = yDomeTop + (isMain ? 2.4 : 1.6) * bldgHScale;
+    // === 3. OPTIONAL CENTRAL VOLUME (ONLY FOR 'flat_stepped' FLAT BOX OR RARE ~7% 'euro_classic') ===
+    if (style === 'flat_stepped') {
+      // Clean flat-roofed central concourse box (NO spires, NO pitched roof!)
+      const mainAng = arms[0].angle;
+      const ux = Math.sin(mainAng);
+      const uz = Math.cos(mainAng);
+      const rx = Math.cos(mainAng);
+      const rz = -Math.sin(mainAng);
+      const stepH = (isMain ? 3.4 : 2.3) * bldgHScale;
+      const yStep0 = yBoxTop + 0.3 * bldgHScale;
+      const yStep1 = yStep0 + stepH;
+
+      const cHalfD = Math.min(arms[0].lenM * 0.38, Math.max(6.8, maxArmW * 0.56)) * worldScale;
+      const cHalfW = (maxArmW * (isMultiCorridor ? 0.56 : 0.54)) * worldScale;
+
+      pushOrientedBox(
+        cx, cz, ux, uz, rx, rz,
+        -cHalfD, +cHalfD, -cHalfW, +cHalfW,
+        yStep0, yStep1,
+        0.0, 0.65, 0.96, wallColorTmp, crownRoofCol, false
+      );
+      pushOrientedBox(
+        cx, cz, ux, uz, rx, rz,
+        -cHalfD + 0.002, +cHalfD - 0.002, -cHalfW + 0.002, +cHalfW - 0.002,
+        yStep1, yStep1 + 0.4 * bldgHScale,
+        1.0, 0.96, 1.0, wallColorTmp, crownRoofCol, false
+      );
+    } else if (style === 'euro_classic') {
+      // Rare (~7%) European Heritage Station Central Pavilion
+      const rotRadU = Math.max(6.5, Math.min(isMain ? 16.0 : 10.5, maxArmW * 0.50)) * worldScale;
+      const rotEaveU = rotRadU * 1.06;
+      const yDrum0 = ySoffit + boxBodyH * 0.68;
+      const yDrum1 = yBoxTop + (isMain ? 4.8 : 3.2) * bldgHScale;
+      const yDomeTop = yDrum1 + (isMain ? 4.8 : 3.4) * bldgHScale;
 
       const sides = 8;
       const rotOff = (arms[0]?.angle || 0) + Math.PI / sides;
       const apexDome = [cx, yDomeTop, cz];
-      const apexSpire = [cx, yLanternTop, cz];
 
       for (let k = 0; k < sides; k++) {
         const a0 = rotOff + (k / sides) * Math.PI * 2;
@@ -717,7 +794,6 @@ export function buildMultiTrackStationComplexGeometry(
         const am = (a0 + a1) * 0.5;
         const ox = Math.sin(am);
         const oz = Math.cos(am);
-
         const s0 = Math.sin(a0);
         const c0 = Math.cos(a0);
         const s1 = Math.sin(a1);
@@ -728,75 +804,15 @@ export function buildMultiTrackStationComplexGeometry(
           [cx + s1 * rotRadU, yDrum0, cz + c1 * rotRadU],
           [cx + s1 * rotRadU, yDrum1, cz + c1 * rotRadU],
           [cx + s0 * rotRadU, yDrum1, cz + c0 * rotRadU],
-          ox, 0, oz, 0.0, 0.50, 0.50, 0.85, 0.85, wallColorTmp, crownRoofCol
-        );
-        pushQuad(
-          [cx + s0 * rotEaveU, yDrum1, cz + c0 * rotEaveU],
-          [cx + s1 * rotEaveU, yDrum1, cz + c1 * rotEaveU],
-          [cx + s1 * rotEaveU, yDomeCor, cz + c1 * rotEaveU],
-          [cx + s0 * rotEaveU, yDomeCor, cz + c0 * rotEaveU],
-          ox, 0.1, oz, 0.4, 0.85, 0.85, 0.89, 0.89, wallColorTmp, crownRoofCol
+          ox, 0, oz, 0.0, 0.55, 0.55, 0.88, 0.88, wallColorTmp, crownRoofCol
         );
         pushTri(
           apexDome,
-          [cx + s0 * rotEaveU, yDomeCor, cz + c0 * rotEaveU],
-          [cx + s1 * rotEaveU, yDomeCor, cz + c1 * rotEaveU],
-          ox * 0.65, 0.76, oz * 0.65, 1.0, 0.98, 0.90, 0.90, wallColorTmp, crownRoofCol
-        );
-        pushTri(
-          apexSpire,
-          [cx + s0 * lanternRadU, yDomeTop - 0.005, cz + c0 * lanternRadU],
-          [cx + s1 * lanternRadU, yDomeTop - 0.005, cz + c1 * lanternRadU],
-          ox * 0.75, 0.66, oz * 0.75, 1.0, 1.0, 0.96, 0.96, wallColorTmp, crownRoofCol
+          [cx + s0 * rotEaveU, yDrum1, cz + c0 * rotEaveU],
+          [cx + s1 * rotEaveU, yDrum1, cz + c1 * rotEaveU],
+          ox * 0.65, 0.76, oz * 0.65, 1.0, 1.0, 0.90, 0.90, wallColorTmp, crownRoofCol
         );
       }
-    } else {
-      const mainAng = arms[0].angle;
-      const ux = Math.sin(mainAng);
-      const uz = Math.cos(mainAng);
-      const rx = Math.cos(mainAng);
-      const rz = -Math.sin(mainAng);
-
-      const pavHalfDU = Math.min(arms[0].lenM * 0.36, Math.max(6.2, maxArmW * 0.56)) * worldScale;
-      const pavHalfWU = (maxArmW * 0.62) * worldScale;
-      const yPav0 = yFasciaTop;
-      const yPavEave = yWingRidge + 1.9 * bldgHScale;
-      const yPavPeak = yPavEave + 2.8 * bldgHScale;
-
-      pushOrientedBox(
-        cx, cz, ux, uz, rx, rz,
-        -pavHalfDU, +pavHalfDU, -pavHalfWU, +pavHalfWU,
-        yPav0, yPavEave,
-        0.0, 0.45, 0.84, wallColorTmp, crownRoofCol, false
-      );
-
-      const eaveDU = pavHalfDU * 1.08;
-      const eaveWU = pavHalfWU * 1.07;
-      const pt = (d, w, y) => [cx + ux * d + rx * w, y, cz + uz * d + rz * w];
-
-      for (const sgn of [-1, 1]) {
-        const wFace = sgn * pavHalfWU;
-        pushTri(
-          pt(-pavHalfDU, wFace, yPavEave),
-          pt(+pavHalfDU, wFace, yPavEave),
-          pt(0, wFace, yPavPeak - 0.003),
-          rx * sgn, 0, rz * sgn, 0.0, 0.84, 0.84, 0.97, wallColorTmp, crownRoofCol
-        );
-      }
-      pushQuad(
-        pt(+eaveDU, -eaveWU, yPavEave - 0.003),
-        pt(+eaveDU, +eaveWU, yPavEave - 0.003),
-        pt(0, +eaveWU, yPavPeak),
-        pt(0, -eaveWU, yPavPeak),
-        ux * 0.6, 0.8, uz * 0.6, 1.0, 0.85, 0.85, 1.0, 1.0, wallColorTmp, crownRoofCol
-      );
-      pushQuad(
-        pt(-eaveDU, +eaveWU, yPavEave - 0.003),
-        pt(-eaveDU, -eaveWU, yPavEave - 0.003),
-        pt(0, -eaveWU, yPavPeak),
-        pt(0, +eaveWU, yPavPeak),
-        -ux * 0.6, 0.8, -uz * 0.6, 1.0, 0.85, 0.85, 1.0, 1.0, wallColorTmp, crownRoofCol
-      );
     }
   }
 

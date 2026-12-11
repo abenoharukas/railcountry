@@ -392,7 +392,7 @@ export class PlanarRoadGraph {
    */
   _snapEndpointToNearbyStreet(px, pz, fromX, fromZ, connectRadiusM = 15.5) {
     const nearNode = this.findNearestNode(px, pz, connectRadiusM);
-    if (nearNode) {
+    if (nearNode && Math.hypot(nearNode.x - fromX, nearNode.z - fromZ) > 3.5) {
       return { x: nearNode.x, z: nearNode.z, snapped: true };
     }
     const nearEdges = this.queryActiveEdgesInBox(px, pz, px, pz, connectRadiusM + 2);
@@ -470,6 +470,7 @@ export class PlanarRoadGraph {
     const candidates = this.queryActiveEdgesInBox(minX, minZ, maxX, maxZ, this.snapTolM + 6);
 
     const hits = [];
+    const endVertexTol = Math.max(this.snapTolM, 8.2);
     for (let i = 0; i < candidates.length; i++) {
       const e = candidates[i];
       const a = this.nodes[e.u];
@@ -480,13 +481,22 @@ export class PlanarRoadGraph {
       // Ignore hit right at our starting vertex
       if (Math.hypot(hit.x - sx0, hit.z - sz0) <= this.snapTolM + 0.5) continue;
 
-      const crossAng = unsignedAngleBetween(dx, dz, b.x - a.x, b.z - a.z);
-      // Shallow crossing (< 33 deg) would create overlapping X-smear: disallow crossing!
-      if (crossAng < this.minIncidentAngleRad && Math.hypot(hit.x - sx1, hit.z - sz1) > this.snapTolM) {
-        return { added: false, stopped: true, endX: sx0, endZ: sz0, endNodeId: startNear?.id ?? null };
+      const nearA = Math.hypot(hit.x - a.x, hit.z - a.z) <= endVertexTol;
+      const nearB = Math.hypot(hit.x - b.x, hit.z - b.z) <= endVertexTol;
+      if (!nearA && !nearB) {
+        const crossAng = unsignedAngleBetween(dx, dz, b.x - a.x, b.z - a.z);
+        // Shallow interior 4-way crossing (< 32 deg) would create overlapping X-smear: disallow crossing!
+        if (crossAng < this.minIncidentAngleRad && Math.hypot(hit.x - sx1, hit.z - sz1) > this.snapTolM) {
+          return { added: false, stopped: true, endX: sx0, endZ: sz0, endNodeId: startNear?.id ?? null };
+        }
       }
 
-      hits.push({ t: hit.t, x: hit.x, z: hit.z, edgeId: e.id });
+      hits.push({
+        t: hit.t,
+        x: nearA ? a.x : nearB ? b.x : hit.x,
+        z: nearA ? a.z : nearB ? b.z : hit.z,
+        edgeId: e.id
+      });
     }
 
     hits.sort((a, b) => a.t - b.t);
@@ -640,22 +650,37 @@ export class PlanarRoadGraph {
         const a = this.nodes[e.u];
         const b = this.nodes[e.v];
         const proj = pointToSegProjection(u.x, u.z, a.x, a.z, b.x, b.z);
-        if (proj.dist < 7.5 || proj.dist > maxDistM) continue;
+        if (proj.dist < 6.5 || proj.dist > maxDistM) continue;
 
-        const vx = (proj.x - u.x) / proj.dist;
-        const vz = (proj.z - u.z) / proj.dist;
+        const nearA = Math.hypot(proj.x - a.x, proj.z - a.z) <= 8.2;
+        const nearB = Math.hypot(proj.x - b.x, proj.z - b.z) <= 8.2;
+        const tx = nearA ? a.x : nearB ? b.x : proj.x;
+        const tz = nearA ? a.z : nearB ? b.z : proj.z;
+        const tDist = Math.hypot(tx - u.x, tz - u.z);
+        if (tDist < 6.5 || tDist > maxDistM) continue;
+
+        const vx = (tx - u.x) / tDist;
+        const vz = (tz - u.z) / tDist;
         const dot = dirX * vx + dirZ * vz;
-        if (dot < -0.15) continue;
+        if (dot < -0.25) continue;
 
-        const targetCrossAng = unsignedAngleBetween(vx, vz, b.x - a.x, b.z - a.z);
-        if (targetCrossAng < this.minIncidentAngleRad) continue;
+        if (nearA) {
+          const rayAng = rayAngleBetween(u.x - a.x, u.z - a.z, b.x - a.x, b.z - a.z);
+          if (rayAng < this.minIncidentAngleRad) continue;
+        } else if (nearB) {
+          const rayAng = rayAngleBetween(u.x - b.x, u.z - b.z, a.x - b.x, a.z - b.z);
+          if (rayAng < this.minIncidentAngleRad) continue;
+        } else {
+          const targetCrossAng = unsignedAngleBetween(vx, vz, b.x - a.x, b.z - a.z);
+          if (targetCrossAng < this.minIncidentAngleRad) continue;
+        }
 
-        if (canConnectBridge && !canConnectBridge(u.x, u.z, proj.x, proj.z)) continue;
+        if (canConnectBridge && !canConnectBridge(u.x, u.z, tx, tz)) continue;
 
-        const score = proj.dist / (0.45 + 0.55 * Math.max(0, dot));
+        const score = tDist / (0.45 + 0.55 * Math.max(0, dot));
         if (score < bestScore) {
           bestScore = score;
-          bestTarget = { x: proj.x, z: proj.z };
+          bestTarget = { x: tx, z: tz };
         }
       }
 
@@ -689,6 +714,7 @@ export class PlanarRoadGraph {
         const degV = this.nodes[e.v].adj.size;
         if (degU !== 1 && degV !== 1) continue;
 
+        const effMaxStub = e.kind === 'rail_flank' ? Math.min(maxStubLenM, 38) : maxStubLenM;
         const leaf = degU === 1 ? e.u : e.v;
         let chainLen = 0;
         let cur = leaf;
@@ -709,10 +735,10 @@ export class PlanarRoadGraph {
           prevEdge = nextE.id;
           cur = nextE.u === cur ? nextE.v : nextE.u;
           steps++;
-          if (chainLen > maxStubLenM) break;
+          if (chainLen > effMaxStub) break;
         }
 
-        if (chainLen <= maxStubLenM) {
+        if (chainLen <= effMaxStub) {
           this.deactivateEdge(e.id);
           pruned++;
           changed = true;

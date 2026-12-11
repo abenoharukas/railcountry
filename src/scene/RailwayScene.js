@@ -1279,9 +1279,13 @@ export class RailwayScene {
 
     // 5c. 3D Multi-Track Over-Track Station Complexes (X-shaped transfer stations, joined fan-sector
     // concourses, Y/T branch stations, 1-line cross-gable bridge-stations) & Grand Chateau Terminals!
+    this._stationComplexById = new Map();
     if (stationStructList.length > 0) {
       const complexes = stationStructList.filter(s => s.kind === 'station_complex');
       const terminals = stationStructList.filter(s => s.kind === 'terminal');
+      for (const sc of complexes) {
+        if (sc.stationId) this._stationComplexById.set(sc.stationId, sc);
+      }
 
       if (complexes.length > 0) {
         const complexGeo = buildMultiTrackStationComplexGeometry(
@@ -1593,7 +1597,12 @@ export class RailwayScene {
       const groundY = Math.max(0.02, this._sampleTerrainMeshY(x, z));
       const isHub = st.tier === '特等枢纽';
       const isMajor = st.tier === '一等干线站';
-      const markerY = groundY + (isHub ? 0.39 : isMajor ? 0.35 : 0.31);
+      const sc = this._stationComplexById?.get(st.id);
+      const baseClear = sc?.hasElevated ? 0.22 : 0.18;
+      const styleExtra =
+        sc?.stationStyle === 'euro_classic' ? 0.14 :
+        sc?.stationStyle === 'flat_stepped' ? 0.06 : 0.02;
+      const markerY = groundY + baseClear + styleExtra + (isHub ? 0.03 : 0.01);
 
       const holder = new THREE.Group();
       holder.position.set(x, markerY, z);
@@ -2461,7 +2470,12 @@ export class RailwayScene {
       const isXfer = Boolean(w.isTransfer);
       const isTown = w.tier === 'commuter_town';
       const isLoopStop = w.colorHex === '#5ca92c';
-      const markerY = groundY + (isLoopStop && isXfer ? 0.29 : isXfer ? 0.24 : isLoopStop ? 0.24 : 0.185);
+      const sc = this._stationComplexById?.get(w.id);
+      const baseClear = sc?.hasElevated || isLoopStop ? 0.20 : 0.145;
+      const styleExtra =
+        sc?.stationStyle === 'euro_classic' ? 0.095 :
+        sc?.stationStyle === 'flat_stepped' || sc?.stationStyle === 'simple_pitched' ? 0.035 : 0.012;
+      const markerY = groundY + baseClear + styleExtra;
 
       const holder = new THREE.Group();
       holder.position.set(x, markerY, z);

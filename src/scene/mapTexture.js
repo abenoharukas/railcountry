@@ -190,13 +190,16 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
 
       if (sdfCoastPx > -1.25) {
         landRgb = samplePalette(LAND_STOPS, Math.max(0, z));
+        const worldX = ((px + 0.5) / w - 0.5) * terrain.widthM;
+        const dzdx = (zR - zL) / (2 * pixelSizeM);
+        const dzdy = (zD - zU) / (2 * pixelSizeM);
+        const slopeMag = Math.hypot(dzdx, dzdy);
 
+        let maxUrban = 0;
+        let inTodCore = 0;
         if (districts.length > 0 && z < 340) {
-          const worldX = ((px + 0.5) / w - 0.5) * terrain.widthM;
           const dCol = Math.max(0, Math.min(dCols - 1, Math.floor((worldX + halfWM) / dCellM)));
           const cellDistricts = dBuckets[dRow * dCols + dCol];
-          let maxUrban = 0;
-          let inTodCore = 0;
           for (let di = 0; di < cellDistricts.length; di++) {
             const d = cellDistricts[di];
             const dx = worldX - d.x;
@@ -213,32 +216,92 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
               }
             }
           }
-          if (maxUrban > 0) {
-            // Subtle celadon-green neighborhood park lawns woven organically into suburban fabric
-            const parkField =
-              0.5 + 0.5 * Math.sin(worldX * 0.0048 + 0.9) * Math.cos(worldZ * 0.0052 - 0.6);
-            const isParkPatch = inTodCore < 0.15 && parkField > 0.78;
-            const uBlend = Math.min(0.90, maxUrban * 1.22);
-            if (isParkPatch) {
-              landRgb[0] = lerp(landRgb[0], 202, uBlend * 0.85);
-              landRgb[1] = lerp(landRgb[1], 221, uBlend * 0.85);
-              landRgb[2] = lerp(landRgb[2], 198, uBlend * 0.85);
+        }
+
+        // Sunlit patchwork agricultural farmland parcels across gentle lowland plains outside dense urban blocks!
+        if (z > 1.2 && z < 98 && slopeMag < 0.055 && maxUrban < 0.55) {
+          const elevFade = smoothstep(1.2, 4.5, z) * (1.0 - smoothstep(64, 98, z));
+          const slopeFade = 1.0 - smoothstep(0.028, 0.055, slopeMag);
+          const urbanClear = 1.0 - smoothstep(0.16, 0.52, maxUrban);
+          const farmStrength = elevFade * slopeFade * urbanClear;
+
+          if (farmStrength > 0.02) {
+            // Gently warped & locally rotated agricultural parcel coordinates (~165m x 230m plots)
+            const warpX = worldX + Math.sin(worldZ * 0.0011 + 0.7) * 58 + Math.cos(worldX * 0.0008) * 34;
+            const warpZ = worldZ + Math.cos(worldX * 0.0010 - 0.4) * 58 + Math.sin(worldZ * 0.0009) * 34;
+            const rotA = 0.28 + 0.22 * Math.sin(worldX * 0.00022 + worldZ * 0.00019);
+            const ca = Math.cos(rotA);
+            const sa = Math.sin(rotA);
+            const uField = (warpX * ca - warpZ * sa) / 168.0;
+            const vField = (warpX * sa + warpZ * ca) / 236.0;
+
+            const iu = Math.floor(uField);
+            const iv = Math.floor(vField);
+            const fu = uField - iu;
+            const fv = vField - iv;
+
+            // Deterministic per-parcel crop palette (paddy sage, golden wheat, meadow olive, loamy fallow)
+            const hVal = Math.sin(iu * 127.1 + iv * 311.7) * 43758.5453;
+            const cropRoll = hVal - Math.floor(hVal);
+            let fR, fG, fB;
+            if (cropRoll < 0.32) {
+              // Soft sage rice paddy
+              fR = 211; fG = 225; fB = 197;
+            } else if (cropRoll < 0.56) {
+              // Warm sunlit wheat / straw field
+              fR = 231; fG = 226; fB = 203;
+            } else if (cropRoll < 0.80) {
+              // Fresh olive-celadon pasture / vegetable plot
+              fR = 203; fG = 220; fB = 192;
             } else {
-              landRgb[0] = lerp(landRgb[0], 240, uBlend);
-              landRgb[1] = lerp(landRgb[1], 234, uBlend);
-              landRgb[2] = lerp(landRgb[2], 225, uBlend);
+              // Light warm loamy / fallow parcel
+              fR = 226; fG = 222; fB = 209;
             }
-          }
-          if (inTodCore > 0) {
-            const cBlend = Math.min(0.72, 0.26 + inTodCore * 0.56);
-            landRgb[0] = lerp(landRgb[0], 236, cBlend);
-            landRgb[1] = lerp(landRgb[1], 226, cBlend);
-            landRgb[2] = lerp(landRgb[2], 214, cBlend);
+
+            // Subtle furrow stripe direction & delicate parcel bund/hedgerow edge
+            const edgeDist = Math.min(fu, 1.0 - fu, fv, 1.0 - fv);
+            const isBund = edgeDist < 0.032;
+            if (isBund) {
+              fR -= 13;
+              fG -= 11;
+              fB -= 12;
+            } else {
+              const furrow = Math.sin((cropRoll < 0.5 ? uField : vField) * 36.0) * 2.2;
+              fR += furrow;
+              fG += furrow;
+              fB += furrow * 0.8;
+            }
+
+            const mixAmt = farmStrength * 0.72;
+            landRgb[0] = lerp(landRgb[0], fR, mixAmt);
+            landRgb[1] = lerp(landRgb[1], fG, mixAmt);
+            landRgb[2] = lerp(landRgb[2], fB, mixAmt);
           }
         }
 
-        const dzdx = (zR - zL) / (2 * pixelSizeM);
-        const dzdy = (zD - zU) / (2 * pixelSizeM);
+        if (maxUrban > 0) {
+          // Subtle celadon-green neighborhood park lawns woven organically into suburban fabric
+          const parkField =
+            0.5 + 0.5 * Math.sin(worldX * 0.0048 + 0.9) * Math.cos(worldZ * 0.0052 - 0.6);
+          const isParkPatch = inTodCore < 0.15 && parkField > 0.78;
+          const uBlend = Math.min(0.90, maxUrban * 1.22);
+          if (isParkPatch) {
+            landRgb[0] = lerp(landRgb[0], 202, uBlend * 0.85);
+            landRgb[1] = lerp(landRgb[1], 221, uBlend * 0.85);
+            landRgb[2] = lerp(landRgb[2], 198, uBlend * 0.85);
+          } else {
+            landRgb[0] = lerp(landRgb[0], 240, uBlend);
+            landRgb[1] = lerp(landRgb[1], 234, uBlend);
+            landRgb[2] = lerp(landRgb[2], 225, uBlend);
+          }
+        }
+        if (inTodCore > 0) {
+          const cBlend = Math.min(0.72, 0.26 + inTodCore * 0.56);
+          landRgb[0] = lerp(landRgb[0], 236, cBlend);
+          landRgb[1] = lerp(landRgb[1], 226, cBlend);
+          landRgb[2] = lerp(landRgb[2], 214, cBlend);
+        }
+
         const nx = -dzdx * 1.6;
         const ny = -dzdy * 1.6;
         const nz = 1.0;
