@@ -135,10 +135,11 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
   const halfHM = terrain.heightM * 0.5;
   for (let di = 0; di < districts.length; di++) {
     const d = districts[di];
-    const c0 = Math.max(0, Math.floor((d.x - d.radiusM + halfWM) / dCellM));
-    const c1 = Math.min(dCols - 1, Math.floor((d.x + d.radiusM + halfWM) / dCellM));
-    const r0 = Math.max(0, Math.floor((d.z - d.radiusM + halfHM) / dCellM));
-    const r1 = Math.min(dRows - 1, Math.floor((d.z + d.radiusM + halfHM) / dCellM));
+    const boundR = d.boundRadiusM || d.radiusM;
+    const c0 = Math.max(0, Math.floor((d.x - boundR + halfWM) / dCellM));
+    const c1 = Math.min(dCols - 1, Math.floor((d.x + boundR + halfWM) / dCellM));
+    const r0 = Math.max(0, Math.floor((d.z - boundR + halfHM) / dCellM));
+    const r1 = Math.min(dRows - 1, Math.floor((d.z + boundR + halfHM) / dCellM));
     for (let r = r0; r <= r1; r++) {
       for (let c = c0; c <= c1; c++) {
         dBuckets[r * dCols + c].push(d);
@@ -202,17 +203,30 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
           const cellDistricts = dBuckets[dRow * dCols + dCol];
           for (let di = 0; di < cellDistricts.length; di++) {
             const d = cellDistricts[di];
+            const boundR = d.boundRadiusM || d.radiusM;
             const dx = worldX - d.x;
             const dz = worldZ - d.z;
-            const dist2 = dx * dx + dz * dz;
-            const r2 = d.radiusM * d.radiusM;
-            if (dist2 < r2) {
-              const dist = Math.sqrt(dist2);
+            if (Math.abs(dx) > boundR || Math.abs(dz) > boundR) continue;
+            let dist = 0;
+            if (d.polyPlanes) {
+              const planes = d.polyPlanes;
+              for (let pi = 0; pi < planes.length; pi++) {
+                const pl = planes[pi];
+                const pd = (dx * pl.nx + dz * pl.nz) * pl.invH;
+                if (pd > dist) {
+                  dist = pd;
+                  if (dist >= d.radiusM) break;
+                }
+              }
+            } else {
+              dist = Math.hypot(dx, dz);
+            }
+            if (dist < d.radiusM) {
               const u = 1.0 - dist / d.radiusM;
               if (u > maxUrban) maxUrban = u;
-              const todR = d.todRadiusM || 300;
-              if (dist <= todR * 1.08) {
-                inTodCore = Math.max(inTodCore, 1.0 - dist / (todR * 1.08));
+              const todR = d.todRadiusM || 0;
+              if (todR > 0 && dist <= todR * 1.06) {
+                inTodCore = Math.max(inTodCore, 1.0 - dist / (todR * 1.06));
               }
             }
           }

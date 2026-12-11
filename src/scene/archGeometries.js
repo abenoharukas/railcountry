@@ -676,7 +676,10 @@ export function buildMultiTrackStationComplexGeometry(
         if (fanRadM < 5.5) continue;
 
         const rU = fanRadM * worldScale;
-        const slices = Math.max(3, Math.min(10, Math.ceil(dTheta / 0.19)));
+        // Flat-roofed box stations use crisp straight polygonal chamfer facets (1-2 straight edges, NEVER circular pie-fans!)
+        const slices = isFlatStyle
+          ? (dTheta > 1.35 ? 2 : 1)
+          : Math.max(3, Math.min(10, Math.ceil(dTheta / 0.19)));
         const fanSoffitY = ySoffit + 0.0015;
 
         if (isFlatStyle) {

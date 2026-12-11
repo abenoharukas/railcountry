@@ -173,6 +173,184 @@ function pointToOBBDist(px, pz, box) {
   return Math.hypot(ex, ez);
 }
 
+/**
+ * Builds a deterministic, strictly convex, strongly NON-CIRCULAR irregular M-sided polygon
+ * (M = 6..8 straight facets, elongated ~1.55:1–1.80:1 + off-center forecourt asymmetry)
+ * around station `nd`, straddling every outgoing railway ray so closed polygonal street rings
+ * wrap 360° around the station ("形式上围成一个圈儿，但是不要是圆，绝不搞成几个断开的扇形").
+ */
+function buildStationDistrictPolygon(nd, railRaysInput, terrain, rng) {
+  const TWO_PI = Math.PI * 2;
+  const normAng = (a) => {
+    let r = a % TWO_PI;
+    return r < 0 ? r + TWO_PI : r;
+  };
+
+  // 1. Deduplicate & sort outgoing railway rays in [0, 2*PI)
+  const rawRays = (railRaysInput && railRaysInput.length >= 2 ? railRaysInput : [nd.angle, nd.angle + Math.PI])
+    .map(normAng)
+    .sort((a, b) => a - b);
+  const rays = [];
+  for (let i = 0; i < rawRays.length; i++) {
+    const a = rawRays[i];
+    if (
+      rays.length === 0 ||
+      (a - rays[rays.length - 1] >= 0.30 && TWO_PI - (a - rays[0]) >= 0.30)
+    ) {
+      rays.push(a);
+    }
+  }
+  if (rays.length === 1) rays.push(normAng(rays[0] + Math.PI));
+
+  const targetM =
+    nd.nodeType === 'main_city' ? (rng() < 0.45 ? 7 : 8) :
+    nd.nodeType === 'subcenter' ? (rng() < 0.55 ? 7 : 8) :
+    nd.nodeType === 'tram_stop' ? 6 :
+    (rng() < 0.56 ? 6 : 7);
+
+  // 2. Allocate polygon corner angles across rail-bounded sectors so EVERY rail arm is
+  //    straddled symmetrically (crossing tracks at ~80-90°) and acute transfer wedges get a central vertex!
+  const cornerAngles = [];
+  const S = rays.length;
+  for (let i = 0; i < S; i++) {
+    const a0 = rays[i];
+    const a1 = rays[(i + 1) % S];
+    let span = a1 - a0;
+    if (span <= 0) span += TWO_PI;
+
+    if (span < 0.40) {
+      continue;
+    }
+    if (span <= 1.26) {
+      // Acute / right-angle rail-to-rail crossing wedge (e.g. 39° North/South wedges at 霞苑口):
+      // place a dedicated polygon vertex right down the wedge bisector!
+      const jitter = (rng() - 0.5) * Math.min(0.06, span * 0.08);
+      cornerAngles.push(normAng(a0 + span * 0.5 + jitter));
+    } else {
+      let kSec = Math.max(2, Math.min(4, Math.round((span / TWO_PI) * targetM)));
+      if (S === 2 && targetM === 7) {
+        kSec = i === 0 ? 4 : 3;
+      } else if (S === 2 && targetM === 6) {
+        kSec = 3;
+      }
+      const railMargin = Math.min(0.42, span * 0.19);
+      const usable = Math.max(0.2, span - 2 * railMargin);
+      for (let j = 0; j < kSec; j++) {
+        const baseFrac = kSec === 1 ? 0.5 : (j + 0.5) / kSec;
+        const maxJit = (usable / kSec) * 0.22;
+        const off = railMargin + usable * baseFrac + (rng() - 0.5) * maxJit;
+        cornerAngles.push(normAng(a0 + off));
+      }
+    }
+  }
+
+  cornerAngles.sort((a, b) => a - b);
+  if (cornerAngles.length < 5) {
+    cornerAngles.length = 0;
+    const mFallback = 6;
+    const base = normAng(nd.angle + 0.42);
+    for (let k = 0; k < mFallback; k++) {
+      cornerAngles.push(normAng(base + (k / mFallback) * TWO_PI));
+    }
+    cornerAngles.sort((a, b) => a - b);
+  }
+
+  // 3. Sample corners on a strictly convex, strongly non-circular off-center rotated ellipse
+  //    (aspect ratio ~1.55:1 to 1.80:1 + forecourt shift -> 100% strictly convex, zero dropped corners, never circular!)
+  const corridorAng = nd.angle + (rng() - 0.5) * 0.34;
+  const aAxis = 1.22 + rng() * 0.14;
+  const bAxis = 0.74 + rng() * 0.11;
+
+  const sidePosX = nd.x + (nd.nx || 1) * 135;
+  const sidePosZ = nd.z + (nd.nz || 0) * 135;
+  const sideNegX = nd.x - (nd.nx || 1) * 135;
+  const sideNegZ = nd.z - (nd.nz || 0) * 135;
+  const hPos = terrain.sampleElevationWorld(sidePosX, sidePosZ);
+  const hNeg = terrain.sampleElevationWorld(sideNegX, sideNegZ);
+  const scorePos = (hPos > 1.5 && hPos < nd.elevation + 55 ? 1 : -1) - terrain.sampleRiverWorld(sidePosX, sidePosZ);
+  const scoreNeg = (hNeg > 1.5 && hNeg < nd.elevation + 55 ? 1 : -1) - terrain.sampleRiverWorld(sideNegX, sideNegZ);
+  const prefSide = scorePos >= scoreNeg ? 1 : -1;
+  const foreAng = Math.atan2((nd.nx || 1) * prefSide, (nd.nz || 0) * prefSide) + (rng() - 0.5) * 0.65;
+  const shiftMag = 0.09 + rng() * 0.07;
+  const ox = Math.sin(foreAng) * shiftMag;
+  const oz = Math.cos(foreAng) * shiftMag;
+
+  const cosC = Math.cos(corridorAng);
+  const sinC = Math.sin(corridorAng);
+  const ou = ox * sinC + oz * cosC;
+  const ov = ox * cosC - oz * sinC;
+
+  const rawVerts = [];
+  for (let k = 0; k < cornerAngles.length; k++) {
+    const ang = cornerAngles[k];
+    const ux = Math.sin(ang);
+    const uz = Math.cos(ang);
+    const du = ux * sinC + uz * cosC;
+    const dv = ux * cosC - uz * sinC;
+
+    const A = (du * du) / (aAxis * aAxis) + (dv * dv) / (bAxis * bAxis);
+    const B = (du * ou) / (aAxis * aAxis) + (dv * ov) / (bAxis * bAxis);
+    const C = (ou * ou) / (aAxis * aAxis) + (ov * ov) / (bAxis * bAxis) - 1.0;
+    const disc = Math.max(0.01, B * B - A * C);
+    const r = (B + Math.sqrt(disc)) / A;
+    rawVerts.push({ x: ux * r, z: uz * r, ux, uz, ang, rad: r });
+  }
+
+  // Compute outward half-planes & normalize mean support distance so scale R matches catchR/coreR
+  const M = rawVerts.length;
+  let sumH = 0;
+  const rawPlanes = [];
+  for (let k = 0; k < M; k++) {
+    const a = rawVerts[k];
+    const b = rawVerts[(k + 1) % M];
+    const ex = b.x - a.x;
+    const ez = b.z - a.z;
+    const el = Math.hypot(ex, ez) || 1;
+    let nx = -ez / el;
+    let nz = ex / el;
+    if (a.x * nx + a.z * nz < 0) {
+      nx = -nx;
+      nz = -nz;
+    }
+    const h = Math.max(0.25, a.x * nx + a.z * nz);
+    sumH += h;
+    rawPlanes.push({ nx, nz, h });
+  }
+
+  const normFactor = 0.94 / (sumH / M);
+  let rMaxMul = 0;
+  const vertices = rawVerts.map((v) => {
+    const rad = v.rad * normFactor;
+    if (rad > rMaxMul) rMaxMul = rad;
+    return {
+      x: v.ux * rad,
+      z: v.uz * rad,
+      ux: v.ux,
+      uz: v.uz,
+      ang: v.ang,
+      rad
+    };
+  });
+  const planes = rawPlanes.map((p) => {
+    const h = p.h * normFactor;
+    return { nx: p.nx, nz: p.nz, h, invH: 1.0 / h };
+  });
+
+  return { vertices, planes, rMaxMul: Math.max(1.05, rMaxMul), rays };
+}
+
+function evalDistrictPolyDist(poly, dx, dz) {
+  if (!poly) return Math.hypot(dx, dz);
+  const planes = poly.planes;
+  let maxD = 0;
+  for (let i = 0; i < planes.length; i++) {
+    const pl = planes[i];
+    const d = (dx * pl.nx + dz * pl.nz) * pl.invH;
+    if (d > maxD) maxD = d;
+  }
+  return maxD;
+}
+
 export class UrbanWorldGenerator {
   /**
    * @param {import('./terrain.js').TerrainSystem} terrain
@@ -866,7 +1044,7 @@ export class UrbanWorldGenerator {
       });
 
       const coreR = Math.round(Math.min(380, Math.max(155, 115 + Math.sqrt(ridershipWan) * 23)));
-      const catchR = Math.round(Math.min(980, Math.max(580, 440 + Math.sqrt(ridershipWan) * 48)));
+      const catchR = Math.round(Math.min(860, Math.max(500, 390 + Math.sqrt(ridershipWan) * 44)));
       const maxTowerH = Math.min(185, Math.max(42, 26 + Math.pow(ridershipWan, 0.76) * 4.4));
 
       todCircles.push({
@@ -988,7 +1166,7 @@ export class UrbanWorldGenerator {
         maxTowerH = Math.min(138, Math.max(22, 12 + Math.pow(ridershipWan, 0.78) * 5.4));
       }
       const catchR = Math.round(
-        Math.min(730, Math.max(375, 330 + Math.sqrt(ridershipWan) * 64))
+        Math.min(585, Math.max(275, 225 + Math.sqrt(ridershipWan) * 58))
       );
 
       if ((isSub || isTown) && coreR >= 95) {
@@ -1087,181 +1265,6 @@ export class UrbanWorldGenerator {
       return true;
     };
 
-    // 6. Spatial Hash of All TOD Nodes for O(1) 2-Tier Zone Evaluation
-    const nodeCellM = 1000;
-    const nodeHash = new Map();
-    for (const nd of allTodNodes) {
-      const c0 = Math.floor((nd.x - nd.catchR) / nodeCellM);
-      const c1 = Math.floor((nd.x + nd.catchR) / nodeCellM);
-      const r0 = Math.floor((nd.z - nd.catchR) / nodeCellM);
-      const r1 = Math.floor((nd.z + nd.catchR) / nodeCellM);
-      for (let cx = c0; cx <= c1; cx++) {
-        for (let cz = r0; cz <= r1; cz++) {
-          const k = `${cx},${cz}`;
-          let bkt = nodeHash.get(k);
-          if (!bkt) {
-            bkt = [];
-            nodeHash.set(k, bkt);
-          }
-          bkt.push(nd);
-        }
-      }
-    }
-
-    /**
-     * Strict 2-tier TOD evaluation:
-     *   zone 2 (High-Rise Core): inside station's coreR (~200m radius / 400m diameter on wards, up to 380m on hubs)
-     *   zone 1 (Low-Rise Houses): outside coreR up to catchR — 100% low-rise detached houses tapering smoothly outward!
-     */
-    const evaluateTodAtPoint = (bx, bz) => {
-      const k = `${Math.floor(bx / nodeCellM)},${Math.floor(bz / nodeCellM)}`;
-      const near = nodeHash.get(k);
-      if (!near) return null;
-
-      let bestZone = 0;
-      let bestScore = -1;
-      let bestProx = 0;
-      let bestNode = null;
-      let bestHouseProgress = 1.0;
-
-      for (let i = 0; i < near.length; i++) {
-        const nd = near[i];
-        const dx = bx - nd.x;
-        const dz = bz - nd.z;
-        const d = Math.hypot(dx, dz);
-        // Organic directional contour modulation prevents artificial compass-cut circular district borders!
-        const ang = Math.atan2(dx, dz);
-        const organicScale =
-          0.88 +
-          0.11 * Math.sin(ang * 3.0 + nd.x * 0.0017) +
-          0.08 * Math.cos(ang * 2.0 - nd.z * 0.0019);
-        const effCatchR = nd.catchR * organicScale;
-        if (d > effCatchR) continue;
-
-        const effCoreR = nd.coreR > 0 ? nd.coreR * (0.90 + 0.10 * organicScale) : 0;
-        if (effCoreR > 0 && d <= effCoreR) {
-          const prox = Math.max(0, 1.0 - d / effCoreR);
-          const tierWeight =
-            nd.nodeType === 'main_city'
-              ? (nd.hubTier === '特等枢纽' ? 2.5 : nd.hubTier === '一等干线站' ? 1.85 : 1.4)
-              : nd.nodeType === 'subcenter' ? 1.3
-              : nd.nodeType === 'commuter_town' ? 1.05
-              : nd.nodeType === 'ward' ? 0.95 : 0.65;
-          const score = 100 + tierWeight * (0.35 + Math.pow(prox, 1.25));
-          if (2 > bestZone || (bestZone === 2 && score > bestScore)) {
-            bestZone = 2;
-            bestScore = score;
-            bestProx = prox;
-            bestNode = nd;
-          }
-        } else {
-          const hp = Math.max(0, Math.min(1, (d - effCoreR) / Math.max(1, effCatchR - effCoreR)));
-          const prox = 1.0 - hp;
-          const score = 10 + prox;
-          if (hp < bestHouseProgress) bestHouseProgress = hp;
-          if (bestZone < 2 && score > bestScore) {
-            bestZone = 1;
-            bestScore = score;
-            bestProx = prox;
-            bestNode = nd;
-          }
-        }
-      }
-
-      if (bestZone === 0) return null;
-      return {
-        zone: bestZone,
-        prox: bestProx,
-        node: bestNode,
-        houseProgress: bestZone === 1 ? bestHouseProgress : 0
-      };
-    };
-
-    // 7. Planar Topological Road Graph Engine (Strict Zero-Overlap + Polygonal Station Plaza Loops + Straight Radial Webs)
-    const roadGraph = new PlanarRoadGraph({
-      snapTolM: 5.5,
-      nodeCellM: 24,
-      edgeCellM: 80,
-      minIncidentAngleRad: 0.56,
-      minCurbGapM: 5.4
-    });
-
-    const isBuildable = (wx, wz, refElev = 140) => {
-      if (Math.abs(wx) > halfWM - 110 || Math.abs(wz) > halfHM - 110) return false;
-      const h = this.terrain.sampleElevationWorld(wx, wz);
-      if (h < 1.3 || h > refElev + 200) return false;
-      if (this.terrain.sampleRiverWorld(wx, wz) > 0.35) return false;
-      const { c, r } = this.terrain.worldToGrid(wx, wz);
-      return this.terrain.slope[this.terrain.idx(c, r)] < 75;
-    };
-
-    // Strict ZERO overlap against all station canopies, all railways, and all intercity highways!
-    const isSegClearOfInfra = (x0, z0, x1, z1, streetHalf, { allowRailCrossAngle = 0.88, ownRailLineId = null } = {}) => {
-      const len = Math.hypot(x1 - x0, z1 - z0);
-      const steps = Math.max(2, Math.ceil(len / 8));
-      for (let i = 0; i <= steps; i++) {
-        const t = i / steps;
-        const sx = x0 + (x1 - x0) * t;
-        const sz = z0 + (z1 - z0) * t;
-        if (!isPointClearOfStationBoxes(sx, sz, streetHalf + 1.4)) return false;
-      }
-
-      const dx = x1 - x0;
-      const dz = z1 - z0;
-
-      // 1. Check all nearby railway tracks (ZERO parallel overlap; endpoints never sit on tracks; crossings must be crisp high-angle)
-      const rPad = streetHalf + 22;
-      const rc0 = Math.floor((Math.min(x0, x1) - rPad) / railHashCellM);
-      const rc1 = Math.floor((Math.max(x0, x1) + rPad) / railHashCellM);
-      const rr0 = Math.floor((Math.min(z0, z1) - rPad) / railHashCellM);
-      const rr1 = Math.floor((Math.max(z0, z1) + rPad) / railHashCellM);
-      for (let cx = rc0; cx <= rc1; cx++) {
-        for (let cz = rr0; cz <= rr1; cz++) {
-          const bkt = railSegHash.get(`${cx},${cz}`);
-          if (!bkt) continue;
-          for (let bi = 0; bi < bkt.length; bi++) {
-            const rs = allRailSegs[bkt[bi]];
-            const reqClear = rs.halfW + streetHalf + (ownRailLineId && rs.lineId === ownRailLineId ? 1.0 : 1.8);
-            if (pointToSegDist(x0, z0, rs.x0, rs.z0, rs.x1, rs.z1) < reqClear) return false;
-            if (pointToSegDist(x1, z1, rs.x0, rs.z0, rs.x1, rs.z1) < reqClear) return false;
-
-            const dist = segToSegDist(x0, z0, x1, z1, rs.x0, rs.z0, rs.x1, rs.z1);
-            if (dist < reqClear) {
-              if (ownRailLineId && rs.lineId === ownRailLineId) return false;
-              const ang = unsignedCrossingAngle(dx, dz, rs.x1 - rs.x0, rs.z1 - rs.z0);
-              if (ang < allowRailCrossAngle) return false;
-            }
-          }
-        }
-      }
-
-      // 2. Check all intercity golden highways (ZERO street-on-highway overlap!)
-      const hPad = streetHalf + 18;
-      const hc0 = Math.floor((Math.min(x0, x1) - hPad) / hwyCellM);
-      const hc1 = Math.floor((Math.max(x0, x1) + hPad) / hwyCellM);
-      const hr0 = Math.floor((Math.min(z0, z1) - hPad) / hwyCellM);
-      const hr1 = Math.floor((Math.max(z0, z1) + hPad) / hwyCellM);
-      for (let cx = hc0; cx <= hc1; cx++) {
-        for (let cz = hr0; cz <= hr1; cz++) {
-          const bkt = hwyHash.get(`${cx},${cz}`);
-          if (!bkt) continue;
-          for (let bi = 0; bi < bkt.length; bi++) {
-            const h = allHwySegs[bkt[bi]];
-            const reqHwy = streetHalf + 8.6;
-            if (pointToSegDist(x0, z0, h.x0, h.z0, h.x1, h.z1) < reqHwy) return false;
-            if (pointToSegDist(x1, z1, h.x0, h.z0, h.x1, h.z1) < reqHwy) return false;
-            const dist = segToSegDist(x0, z0, x1, z1, h.x0, h.z0, h.x1, h.z1);
-            if (dist < reqHwy) {
-              const ang = unsignedCrossingAngle(dx, dz, h.x1 - h.x0, h.z1 - h.z0);
-              if (ang < 0.96) return false;
-            }
-          }
-        }
-      }
-
-      return true;
-    };
-
     // Collect all railway departure ray angles around a station (including crossing transfer lines!)
     const collectStationRailRays = (sx, sz, primaryAngle, scanR = 80) => {
       const rays = [primaryAngle, primaryAngle + Math.PI];
@@ -1289,6 +1292,199 @@ export class UrbanWorldGenerator {
         }
       }
       return rays;
+    };
+
+    // 6. Build Non-Circular Irregular Polygonal District Envelope per Station & Index Spatial Hash
+    const districtByStationId = new Map(districts.map((d) => [d.stationId, d]));
+    const todCircleByStationId = new Map(todCircles.map((tc) => [tc.stationId, tc]));
+
+    const nodeCellM = 1000;
+    const nodeHash = new Map();
+    for (const nd of allTodNodes) {
+      const isMain = nd.nodeType === 'main_city';
+      const stArms = nd.stationArms && nd.stationArms.length > 0 ? nd.stationArms : null;
+      nd.railRays = stArms
+        ? stArms.map((a) => a.angle)
+        : collectStationRailRays(nd.x, nd.z, nd.angle, isMain ? 140 : 84);
+      nd.districtPoly = buildStationDistrictPolygon(nd, nd.railRays, this.terrain, rng);
+      nd.boundCatchR = Math.ceil(nd.catchR * nd.districtPoly.rMaxMul);
+
+      const distEntry = districtByStationId.get(nd.id);
+      if (distEntry) {
+        distEntry.boundRadiusM = nd.boundCatchR;
+        distEntry.polyPlanes = nd.districtPoly.planes;
+      }
+      const tcEntry = todCircleByStationId.get(nd.id);
+      if (tcEntry) {
+        tcEntry.polyVertices = nd.districtPoly.vertices;
+      }
+
+      const c0 = Math.floor((nd.x - nd.boundCatchR) / nodeCellM);
+      const c1 = Math.floor((nd.x + nd.boundCatchR) / nodeCellM);
+      const r0 = Math.floor((nd.z - nd.boundCatchR) / nodeCellM);
+      const r1 = Math.floor((nd.z + nd.boundCatchR) / nodeCellM);
+      for (let cx = c0; cx <= c1; cx++) {
+        for (let cz = r0; cz <= r1; cz++) {
+          const k = `${cx},${cz}`;
+          let bkt = nodeHash.get(k);
+          if (!bkt) {
+            bkt = [];
+            nodeHash.set(k, bkt);
+          }
+          bkt.push(nd);
+        }
+      }
+    }
+
+    /**
+     * Strict 2-tier Non-Circular Polygonal TOD evaluation:
+     *   zone 2 (High-Rise / Historic Urban Core): inside station's polygonal coreR
+     *   zone 1 (Low-Rise Houses): outside coreR up to polygonal catchR — 360° closed non-circular sheet!
+     */
+    const evaluateTodAtPoint = (bx, bz) => {
+      const k = `${Math.floor(bx / nodeCellM)},${Math.floor(bz / nodeCellM)}`;
+      const near = nodeHash.get(k);
+      if (!near) return null;
+
+      let bestZone = 0;
+      let bestScore = -1;
+      let bestProx = 0;
+      let bestNode = null;
+      let bestHouseProgress = 1.0;
+
+      for (let i = 0; i < near.length; i++) {
+        const nd = near[i];
+        const dx = bx - nd.x;
+        const dz = bz - nd.z;
+        if (Math.abs(dx) > nd.boundCatchR || Math.abs(dz) > nd.boundCatchR) continue;
+
+        const dPoly = evalDistrictPolyDist(nd.districtPoly, dx, dz);
+        if (dPoly > nd.catchR) continue;
+
+        const effCoreR = nd.coreR;
+        if (effCoreR > 0 && dPoly <= effCoreR) {
+          const prox = Math.max(0, 1.0 - dPoly / effCoreR);
+          const tierWeight =
+            nd.nodeType === 'main_city'
+              ? (nd.hubTier === '特等枢纽' ? 2.5 : nd.hubTier === '一等干线站' ? 1.85 : 1.4)
+              : nd.nodeType === 'subcenter' ? 1.3
+              : nd.nodeType === 'commuter_town' ? 1.05
+              : nd.nodeType === 'ward' ? 0.95 : 0.65;
+          const score = 100 + tierWeight * (0.35 + Math.pow(prox, 1.25));
+          if (2 > bestZone || (bestZone === 2 && score > bestScore)) {
+            bestZone = 2;
+            bestScore = score;
+            bestProx = prox;
+            bestNode = nd;
+          }
+        } else {
+          const hp = Math.max(0, Math.min(1, (dPoly - effCoreR) / Math.max(1, nd.catchR - effCoreR)));
+          const prox = 1.0 - hp;
+          const score = 10 + prox;
+          if (hp < bestHouseProgress) bestHouseProgress = hp;
+          if (bestZone < 2 && score > bestScore) {
+            bestZone = 1;
+            bestScore = score;
+            bestProx = prox;
+            bestNode = nd;
+          }
+        }
+      }
+
+      if (bestZone === 0) return null;
+      return {
+        zone: bestZone,
+        prox: bestProx,
+        node: bestNode,
+        houseProgress: bestZone === 1 ? bestHouseProgress : 0
+      };
+    };
+
+    // 7. Planar Topological Road Graph Engine (Strict Zero-Overlap + Polygonal Station Plaza Loops + 360° Closed Polygonal District Webs)
+    const roadGraph = new PlanarRoadGraph({
+      snapTolM: 5.5,
+      nodeCellM: 24,
+      edgeCellM: 80,
+      minIncidentAngleRad: 0.56,
+      minCurbGapM: 5.4
+    });
+
+    const isBuildable = (wx, wz, refElev = 140) => {
+      if (Math.abs(wx) > halfWM - 110 || Math.abs(wz) > halfHM - 110) return false;
+      const h = this.terrain.sampleElevationWorld(wx, wz);
+      if (h < 1.3 || h > refElev + 200) return false;
+      if (this.terrain.sampleRiverWorld(wx, wz) > 0.35) return false;
+      const { c, r } = this.terrain.worldToGrid(wx, wz);
+      return this.terrain.slope[this.terrain.idx(c, r)] < 75;
+    };
+
+    // Strict ZERO overlap against all station canopies, all railways, and all intercity highways!
+    const isSegClearOfInfra = (x0, z0, x1, z1, streetHalf, { allowRailCrossAngle = 0.72, ownRailLineId = null } = {}) => {
+      const len = Math.hypot(x1 - x0, z1 - z0);
+      const steps = Math.max(2, Math.ceil(len / 8));
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const sx = x0 + (x1 - x0) * t;
+        const sz = z0 + (z1 - z0) * t;
+        if (!isPointClearOfStationBoxes(sx, sz, streetHalf + 1.4)) return false;
+      }
+
+      const dx = x1 - x0;
+      const dz = z1 - z0;
+
+      // 1. Check all nearby railway tracks (ZERO parallel overlap; endpoints never sit on track bed; crossings must be clean high-angle)
+      const rPad = streetHalf + 22;
+      const rc0 = Math.floor((Math.min(x0, x1) - rPad) / railHashCellM);
+      const rc1 = Math.floor((Math.max(x0, x1) + rPad) / railHashCellM);
+      const rr0 = Math.floor((Math.min(z0, z1) - rPad) / railHashCellM);
+      const rr1 = Math.floor((Math.max(z0, z1) + rPad) / railHashCellM);
+      for (let cx = rc0; cx <= rc1; cx++) {
+        for (let cz = rr0; cz <= rr1; cz++) {
+          const bkt = railSegHash.get(`${cx},${cz}`);
+          if (!bkt) continue;
+          for (let bi = 0; bi < bkt.length; bi++) {
+            const rs = allRailSegs[bkt[bi]];
+            const isOwnRail = Boolean(ownRailLineId && rs.lineId === ownRailLineId);
+            const reqClear = rs.halfW + streetHalf + (isOwnRail ? 1.0 : 1.8);
+            const trackBedClear = rs.halfW + streetHalf * 0.5 + 1.0;
+            const d0 = pointToSegDist(x0, z0, rs.x0, rs.z0, rs.x1, rs.z1);
+            const d1 = pointToSegDist(x1, z1, rs.x0, rs.z0, rs.x1, rs.z1);
+            if (d0 < trackBedClear || d1 < trackBedClear) return false;
+
+            const ang = unsignedCrossingAngle(dx, dz, rs.x1 - rs.x0, rs.z1 - rs.z0);
+            if (isOwnRail || ang < allowRailCrossAngle) {
+              if (d0 < reqClear || d1 < reqClear) return false;
+              if (segToSegDist(x0, z0, x1, z1, rs.x0, rs.z0, rs.x1, rs.z1) < reqClear) return false;
+            }
+          }
+        }
+      }
+
+      // 2. Check all intercity golden highways (ZERO street-on-highway overlap!)
+      const hPad = streetHalf + 18;
+      const hc0 = Math.floor((Math.min(x0, x1) - hPad) / hwyCellM);
+      const hc1 = Math.floor((Math.max(x0, x1) + hPad) / hwyCellM);
+      const hr0 = Math.floor((Math.min(z0, z1) - hPad) / hwyCellM);
+      const hr1 = Math.floor((Math.max(z0, z1) + hPad) / hwyCellM);
+      for (let cx = hc0; cx <= hc1; cx++) {
+        for (let cz = hr0; cz <= hr1; cz++) {
+          const bkt = hwyHash.get(`${cx},${cz}`);
+          if (!bkt) continue;
+          for (let bi = 0; bi < bkt.length; bi++) {
+            const h = allHwySegs[bkt[bi]];
+            const reqHwy = streetHalf + 8.6;
+            if (pointToSegDist(x0, z0, h.x0, h.z0, h.x1, h.z1) < reqHwy) return false;
+            if (pointToSegDist(x1, z1, h.x0, h.z0, h.x1, h.z1) < reqHwy) return false;
+            const dist = segToSegDist(x0, z0, x1, z1, h.x0, h.z0, h.x1, h.z1);
+            if (dist < reqHwy) {
+              const ang = unsignedCrossingAngle(dx, dz, h.x1 - h.x0, h.z1 - h.z0);
+              if (ang < 0.92) return false;
+            }
+          }
+        }
+      }
+
+      return true;
     };
 
     // 7a. FIRST: Build Tight Polygonal Station Plaza Loops ("站前闭环", NOT circular 圆环!) around EVERY Station!
@@ -1593,12 +1789,20 @@ export class UrbanWorldGenerator {
         }
 
         // Periodic 90° perpendicular cross-connectors between Left & Right flanking roads along corridors (~210m spacing)
+        // PLUS automatic turnaround cross-ties right where ground corridors transition onto bridges or into tunnels!
         let crossAcc = 0;
         for (let i = 1; i < stakes.length - 1; i++) {
           const s = stakes[i];
+          const prevStruct = stakes[i - 1].struct;
+          const nextStruct = stakes[i + 1].struct;
+          const isGround = s.struct !== 'bridge' && s.struct !== 'tunnel';
+          const isPortalGround =
+            isGround &&
+            (prevStruct === 'bridge' || prevStruct === 'tunnel' || nextStruct === 'bridge' || nextStruct === 'tunnel');
+
           crossAcc += Math.hypot(s.x - stakes[i - 1].x, s.z - stakes[i - 1].z);
-          if (crossAcc < 210) continue;
-          if (s.struct === 'bridge' || s.struct === 'tunnel' || isInsideAnyPlaza(s.x, s.z, -28)) continue;
+          if (!isPortalGround && crossAcc < 210) continue;
+          if (!isGround || isInsideAnyPlaza(s.x, s.z, -24)) continue;
           crossAcc = 0;
           const nx = -s.tz;
           const nz = s.tx;
@@ -1609,14 +1813,14 @@ export class UrbanWorldGenerator {
           roadGraph.addSegment(lx, lz, rx, rz, {
             isArterial: false,
             kind: 'corridor_cross',
-            snapEndRadiusM: 9.0,
-            minLenM: 18,
+            snapEndRadiusM: 12.0,
+            minLenM: 16,
             isSubSegAllowed: (ax, az, bx, bz) => {
               const mx = (ax + bx) * 0.5;
               const mz = (az + bz) * 0.5;
               if (isInsideAnyPlaza(mx, mz, 1.8)) return false;
               if (!isBuildable(ax, az) || !isBuildable(bx, bz)) return false;
-              return isSegClearOfInfra(ax, az, bx, bz, 3.4, { allowRailCrossAngle: 1.12 });
+              return isSegClearOfInfra(ax, az, bx, bz, 3.4, { allowRailCrossAngle: 1.05 });
             }
           });
         }
@@ -1632,37 +1836,7 @@ export class UrbanWorldGenerator {
       return isPointClearOfHighways(mx, mz, 10.5) && isPointClearOfStationBoxes(mx, mz, 6.2);
     });
 
-    // 8. THIRD: Build Straight Radial Spokes ("放射状") + Straight Polygonal Block Streets (NO circular 圆环!)
-    const builtCellM = 1000;
-    const builtCenterHash = new Map();
-    const addBuiltCenter = (nd) => {
-      const c0 = Math.floor((nd.x - nd.catchR) / builtCellM);
-      const c1 = Math.floor((nd.x + nd.catchR) / builtCellM);
-      const r0 = Math.floor((nd.z - nd.catchR) / builtCellM);
-      const r1 = Math.floor((nd.z + nd.catchR) / builtCellM);
-      for (let cx = c0; cx <= c1; cx++) {
-        for (let cz = r0; cz <= r1; cz++) {
-          const k = `${cx},${cz}`;
-          let bkt = builtCenterHash.get(k);
-          if (!bkt) {
-            bkt = [];
-            builtCenterHash.set(k, bkt);
-          }
-          bkt.push(nd);
-        }
-      }
-    };
-
-    const isCloserToBuiltStation = (px, pz, myDist, marginM = 10) => {
-      const bkt = builtCenterHash.get(`${Math.floor(px / builtCellM)},${Math.floor(pz / builtCellM)}`);
-      if (!bkt) return false;
-      for (let i = 0; i < bkt.length; i++) {
-        const o = bkt[i];
-        if (Math.hypot(px - o.x, pz - o.z) < myDist - marginM) return true;
-      }
-      return false;
-    };
-
+    // 8. THIRD: Build 360°-Closed Non-Circular Irregular Polygonal Street Loops ("形式上围成一个圈儿，但是不要是圆，不要搞成扇形!") + Radial Spokes
     const isValidDistrictSeg = (ax, az, bx, bz, isArt, refElev = 140) => {
       const mx = (ax + bx) * 0.5;
       const mz = (az + bz) * 0.5;
@@ -1670,195 +1844,418 @@ export class UrbanWorldGenerator {
       if (!isBuildable(ax, az, refElev) || !isBuildable(bx, bz, refElev) || !isBuildable(mx, mz, refElev)) {
         return false;
       }
-      return isSegClearOfInfra(ax, az, bx, bz, isArt ? 5.6 : 3.4, { allowRailCrossAngle: 1.02 });
+      return isSegClearOfInfra(ax, az, bx, bz, isArt ? 5.6 : 3.4, { allowRailCrossAngle: 0.72 });
     };
 
-    for (let ni = 0; ni < orderedNodes.length; ni++) {
-      const nd = orderedNodes[ni];
-      if (nd.sharedPlazaId || !nd.plazaPoly) continue;
-      const isMain = nd.nodeType === 'main_city';
-      const isSub = nd.nodeType === 'subcenter';
-      const isTown = nd.nodeType === 'commuter_town';
-      const isWard = nd.nodeType === 'ward';
-
-      const plaza = nd.plazaPoly;
-      const railRays = nd.railRays || [nd.angle, nd.angle + Math.PI];
-
-      const numSpokes = isMain ? 12 : isSub ? 9 : isTown || isWard ? 8 : 7;
-      const baseAngle = nd.angle + Math.PI / numSpokes;
-      const spokeAngles = [];
-      for (let s = 0; s < numSpokes; s++) {
-        const a = baseAngle + (s / numSpokes) * Math.PI * 2 + (rng() - 0.5) * 0.05;
-        let tooCloseToRail = false;
-        for (let ri = 0; ri < railRays.length; ri++) {
-          const diff = Math.abs(Math.atan2(Math.sin(a - railRays[ri]), Math.cos(a - railRays[ri])));
-          if (diff < 0.34) {
-            tooCloseToRail = true;
-            break;
+    // Push any ring/spoke vertex off railway medians (onto/outside ±15m rail_flank) and off golden highways!
+    const nudgePointClearOfInfra = (px, pz, ox, oz) => {
+      let x = px;
+      let z = pz;
+      for (let pass = 0; pass < 2; pass++) {
+        const rc0 = Math.floor((x - 28) / railHashCellM);
+        const rc1 = Math.floor((x + 28) / railHashCellM);
+        const rr0 = Math.floor((z - 28) / railHashCellM);
+        const rr1 = Math.floor((z + 28) / railHashCellM);
+        for (let cx = rc0; cx <= rc1; cx++) {
+          for (let cz = rr0; cz <= rr1; cz++) {
+            const bkt = railSegHash.get(`${cx},${cz}`);
+            if (!bkt) continue;
+            for (let bi = 0; bi < bkt.length; bi++) {
+              const rs = allRailSegs[bkt[bi]];
+              const rdx = rs.x1 - rs.x0;
+              const rdz = rs.z1 - rs.z0;
+              const rLen2 = rdx * rdx + rdz * rdz;
+              if (rLen2 < 1e-4) continue;
+              let t = ((x - rs.x0) * rdx + (z - rs.z0) * rdz) / rLen2;
+              if (t < 0) t = 0;
+              else if (t > 1) t = 1;
+              const qx = rs.x0 + rdx * t;
+              const qz = rs.z0 + rdz * t;
+              const d = Math.hypot(x - qx, z - qz);
+              const minClear = Math.max(14.8, rs.halfW + 9.2);
+              if (d < minClear) {
+                const rLen = Math.sqrt(rLen2);
+                let nx = -rdz / rLen;
+                let nz = rdx / rLen;
+                const sideDot = d > 0.4 ? (x - qx) * nx + (z - qz) * nz : (x - ox) * nx + (z - oz) * nz;
+                if (sideDot < 0) {
+                  nx = -nx;
+                  nz = -nz;
+                }
+                x = qx + nx * minClear;
+                z = qz + nz * minClear;
+              }
+            }
           }
         }
-        if (!tooCloseToRail) spokeAngles.push(a);
+
+        const hc0 = Math.floor((x - 24) / hwyCellM);
+        const hc1 = Math.floor((x + 24) / hwyCellM);
+        const hr0 = Math.floor((z - 24) / hwyCellM);
+        const hr1 = Math.floor((z + 24) / hwyCellM);
+        for (let cx = hc0; cx <= hc1; cx++) {
+          for (let cz = hr0; cz <= hr1; cz++) {
+            const bkt = hwyHash.get(`${cx},${cz}`);
+            if (!bkt) continue;
+            for (let bi = 0; bi < bkt.length; bi++) {
+              const h = allHwySegs[bkt[bi]];
+              const hdx = h.x1 - h.x0;
+              const hdz = h.z1 - h.z0;
+              const hLen2 = hdx * hdx + hdz * hdz;
+              if (hLen2 < 1e-4) continue;
+              let t = ((x - h.x0) * hdx + (z - h.z0) * hdz) / hLen2;
+              if (t < 0) t = 0;
+              else if (t > 1) t = 1;
+              const qx = h.x0 + hdx * t;
+              const qz = h.z0 + hdz * t;
+              const d = Math.hypot(x - qx, z - qz);
+              if (d < 15.2) {
+                const hLen = Math.sqrt(hLen2);
+                let nx = -hdz / hLen;
+                let nz = hdx / hLen;
+                if ((x - qx) * nx + (z - qz) * nz < 0) {
+                  nx = -nx;
+                  nz = -nz;
+                }
+                x = qx + nx * 15.6;
+                z = qz + nz * 15.6;
+              }
+            }
+          }
+        }
       }
-      spokeAngles.sort((a, b) => a - b);
+      return { x, z };
+    };
 
-      // Adaptive block depths: ~58m inside commercial core, tightening to ~44m in 一户建 residential neighborhoods
-      // so every residential block is served by fine lanes and packed solid with back-to-back houses (zero empty interior voids)!
-      const blockDepths = [];
-      let curR = plaza.rBound + (nd.coreR > 0 ? 52 : 38);
-      while (curR <= nd.catchR * 0.95) {
-        blockDepths.push(curR);
-        curR += curR < nd.coreR ? 58 : 44;
+    // Exact symmetric Voronoi ray cap across ALL active stations so Station #1 never invades Station #2's inner rings,
+    // while outer rings of adjacent stations (e.g. 霞苑口–琴音台–千鹤桥) overlap ~18m and weld into one continuous belt!
+    const activePlazaNodes = orderedNodes.filter((n) => !n.sharedPlazaId && n.plazaPoly);
+    const maxVoronoiRayReach = (nd, ux, uz, maxEucR) => {
+      let capR = maxEucR;
+      const scan = maxEucR + 680;
+      const c0 = Math.floor((nd.x - scan) / nodeCellM);
+      const c1 = Math.floor((nd.x + scan) / nodeCellM);
+      const r0 = Math.floor((nd.z - scan) / nodeCellM);
+      const r1 = Math.floor((nd.z + scan) / nodeCellM);
+      const seen = new Set();
+      for (let cx = c0; cx <= c1; cx++) {
+        for (let cz = r0; cz <= r1; cz++) {
+          const bkt = nodeHash.get(`${cx},${cz}`);
+          if (!bkt) continue;
+          for (let i = 0; i < bkt.length; i++) {
+            const o = bkt[i];
+            if (o.id === nd.id || o.sharedPlazaId || !o.plazaPoly || seen.has(o.id)) continue;
+            seen.add(o.id);
+            const ddx = o.x - nd.x;
+            const ddz = o.z - nd.z;
+            const L = Math.hypot(ddx, ddz);
+            if (L < 75 || L > maxEucR + (o.boundCatchR || o.catchR) + 80) continue;
+            const proj = ux * ddx + uz * ddz;
+            if (proj <= 10) continue;
+
+            const wShare =
+              nd.nodeType === 'main_city' && o.nodeType !== 'main_city' ? 0.56 :
+              o.nodeType === 'main_city' && nd.nodeType !== 'main_city' ? 0.44 : 0.50;
+            const rPlane = (L * L * wShare) / proj;
+            if (rPlane < capR) capR = rPlane;
+
+            const sanctR = Math.min(135, L * 0.42);
+            const perpSq = Math.max(0, L * L - proj * proj);
+            if (perpSq < sanctR * sanctR) {
+              const rSanct = proj - Math.sqrt(sanctR * sanctR - perpSq);
+              if (rSanct < capR) capR = rSanct;
+            }
+          }
+        }
+      }
+      return Math.max(68, capR);
+    };
+
+    // Connect a straight polygonal ring sub-edge pA -> pB; if a curving railway crosses it at a shallow angle (<42°),
+    // route cleanly via a 90° perpendicular cross-track street between Left & Right rail_flank so 360° closure never breaks!
+    const connectRingEdgeAcrossInfra = (pA, pB, isArtBlock, ndId, refElev) => {
+      const span = Math.hypot(pB.x - pA.x, pB.z - pA.z);
+      if (span < 9.5) return { added: false };
+
+      const direct = roadGraph.addSegment(pA.x, pA.z, pB.x, pB.z, {
+        isArterial: isArtBlock,
+        kind: 'block_chord',
+        stationId: ndId,
+        stopAtFirstHit: false,
+        snapEndRadiusM: 18.0,
+        minLenM: 9.5,
+        isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, isArtBlock, refElev)
+      });
+      if (direct.added && Math.hypot(direct.endX - pB.x, direct.endZ - pB.z) <= 20.0) {
+        return direct;
       }
 
-      const spokeReach = spokeAngles.map(
-        (_, si) => nd.catchR * (0.88 + Math.sin(si * 2.1 + ni * 1.3) * 0.07 + rng() * 0.05)
-      );
+      // Check if a nearby railway segment blocked or truncated pA -> pB at a shallow crossing angle
+      const rc0 = Math.floor((Math.min(pA.x, pB.x) - 24) / railHashCellM);
+      const rc1 = Math.floor((Math.max(pA.x, pB.x) + 24) / railHashCellM);
+      const rr0 = Math.floor((Math.min(pA.z, pB.z) - 24) / railHashCellM);
+      const rr1 = Math.floor((Math.max(pA.z, pB.z) + 24) / railHashCellM);
+      let hitRail = null;
+      let bestRailD = 22.0;
+      for (let cx = rc0; cx <= rc1; cx++) {
+        for (let cz = rr0; cz <= rr1; cz++) {
+          const bkt = railSegHash.get(`${cx},${cz}`);
+          if (!bkt) continue;
+          for (let bi = 0; bi < bkt.length; bi++) {
+            const rs = allRailSegs[bkt[bi]];
+            const d = segToSegDist(pA.x, pA.z, pB.x, pB.z, rs.x0, rs.z0, rs.x1, rs.z1);
+            if (d < bestRailD) {
+              bestRailD = d;
+              hitRail = rs;
+            }
+          }
+        }
+      }
+      if (!hitRail) return direct;
 
-      // 8a. Straight Radial Spokes departing directly from the Polygonal Station Plaza Loop!
-      const spokeWaypoints = [];
-      for (let si = 0; si < spokeAngles.length; si++) {
-        const theta = spokeAngles[si];
-        const ux = Math.sin(theta);
-        const uz = Math.cos(theta);
-        const maxR = spokeReach[si];
-        const isArtSpoke = nd.coreR >= 90 && (isMain || (si % 2 === 0));
+      const rdx = hitRail.x1 - hitRail.x0;
+      const rdz = hitRail.z1 - hitRail.z0;
+      const rLen = Math.hypot(rdx, rdz) || 1;
+      const tx = rdx / rLen;
+      const tz = rdz / rLen;
+      const mx = (pA.x + pB.x) * 0.5;
+      const mz = (pA.z + pB.z) * 0.5;
+      const tMid = Math.max(0, Math.min(1, ((mx - hitRail.x0) * tx + (mz - hitRail.z0) * tz) / rLen));
+      const cxPt = hitRail.x0 + rdx * tMid;
+      const czPt = hitRail.z0 + rdz * tMid;
+      let nx = -tz;
+      let nz = tx;
+      if ((pA.x - cxPt) * nx + (pA.z - czPt) * nz < 0) {
+        nx = -nx;
+        nz = -nz;
+      }
+      const bridgeOff = Math.max(15.2, hitRail.halfW + 9.6);
+      const gA = { x: cxPt + nx * bridgeOff, z: czPt + nz * bridgeOff };
+      const gB = { x: cxPt - nx * bridgeOff, z: czPt - nz * bridgeOff };
 
-        const startOnPlaza = rayExitOnConvexPlaza(nd.x, nd.z, ux, uz, plaza);
-        let prevX = startOnPlaza.x;
-        let prevZ = startOnPlaza.z;
-        const pts = [];
+      // 1. Approach side-A rail_flank (directly to gA or perpendicular drop onto rail_flank)
+      if (Math.hypot(gA.x - pA.x, gA.z - pA.z) >= 9.5) {
+        const rA = roadGraph.addSegment(pA.x, pA.z, gA.x, gA.z, {
+          isArterial: isArtBlock,
+          kind: 'block_chord',
+          stationId: ndId,
+          snapEndRadiusM: 18.0,
+          minLenM: 9.0,
+          isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, isArtBlock, refElev)
+        });
+        if (!rA.added) {
+          const tA = Math.max(0, Math.min(1, ((pA.x - hitRail.x0) * tx + (pA.z - hitRail.z0) * tz) / rLen));
+          const dropA = { x: hitRail.x0 + rdx * tA + nx * bridgeOff, z: hitRail.z0 + rdz * tA + nz * bridgeOff };
+          roadGraph.addSegment(pA.x, pA.z, dropA.x, dropA.z, {
+            isArterial: false,
+            kind: 'block_chord',
+            stationId: ndId,
+            snapEndRadiusM: 18.0,
+            minLenM: 9.0,
+            isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, refElev)
+          });
+        }
+      }
+      // 2. Exact 90° perpendicular cross-track bridge between Left & Right rail_flank
+      const rCross = roadGraph.addSegment(gA.x, gA.z, gB.x, gB.z, {
+        isArterial: false,
+        kind: 'corridor_cross',
+        stationId: ndId,
+        snapEndRadiusM: 14.0,
+        minLenM: 14.0,
+        isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, refElev)
+      });
+      // 3. Depart side-B rail_flank to pB
+      if (Math.hypot(pB.x - gB.x, pB.z - gB.z) >= 9.5) {
+        const rB = roadGraph.addSegment(gB.x, gB.z, pB.x, pB.z, {
+          isArterial: isArtBlock,
+          kind: 'block_chord',
+          stationId: ndId,
+          snapEndRadiusM: 18.0,
+          minLenM: 9.0,
+          isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, isArtBlock, refElev)
+        });
+        if (!rB.added) {
+          const tB = Math.max(0, Math.min(1, ((pB.x - hitRail.x0) * tx + (pB.z - hitRail.z0) * tz) / rLen));
+          const dropB = { x: hitRail.x0 + rdx * tB - nx * bridgeOff, z: hitRail.z0 + rdz * tB - nz * bridgeOff };
+          roadGraph.addSegment(dropB.x, dropB.z, pB.x, pB.z, {
+            isArterial: false,
+            kind: 'block_chord',
+            stationId: ndId,
+            snapEndRadiusM: 18.0,
+            minLenM: 9.0,
+            isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, refElev)
+          });
+        }
+      }
+      return rCross;
+    };
 
-        for (let di = 0; di < blockDepths.length; di++) {
-          const r = blockDepths[di];
-          if (r > maxR) break;
-          const px = nd.x + ux * r;
-          const pz = nd.z + uz * r;
-          const enteringNeighbor = isCloserToBuiltStation(px, pz, r, 8);
-          const isArt = isArtSpoke && r <= Math.max(90, nd.coreR * 1.08);
+    for (let ni = 0; ni < activePlazaNodes.length; ni++) {
+      const nd = activePlazaNodes[ni];
+      const isMain = nd.nodeType === 'main_city';
+      const isSub = nd.nodeType === 'subcenter';
+      const plaza = nd.plazaPoly;
+      const poly = nd.districtPoly;
+      const uVerts = poly.vertices;
+      const M = uVerts.length;
+      const refElev = nd.elevation + 65;
 
-          const res = roadGraph.addSegment(prevX, prevZ, px, pz, {
+      // Adaptive polygonal ring levels: ~66m inside core, ~56m across 2-row 一户建 residential rings
+      const ringLevels = [];
+      let curR = Math.max(plaza.rBound * 0.96, 36) + (nd.coreR > 0 ? 50 : 42);
+      while (curR <= nd.catchR * 0.97) {
+        ringLevels.push(curR);
+        curR += curR < nd.coreR ? 66 : 56;
+      }
+      if (ringLevels.length === 0) continue;
+
+      // Precompute M non-circular irregular polygon corner vertices V[di][k] across all ring levels
+      const V = Array.from({ length: ringLevels.length }, () => new Array(M));
+      for (let di = 0; di < ringLevels.length; di++) {
+        const R = ringLevels[di];
+        for (let k = 0; k < M; k++) {
+          const uv = uVerts[k];
+          const rawR = R * uv.rad;
+          const vorCap = maxVoronoiRayReach(nd, uv.ux, uv.uz, rawR);
+          const clamped = rawR > vorCap + 18;
+          const effR = clamped ? vorCap + 16 : rawR;
+          const nudged = nudgePointClearOfInfra(nd.x + uv.ux * effR, nd.z + uv.uz * effR, nd.x, nd.z);
+          V[di][k] = {
+            x: nudged.x,
+            z: nudged.z,
+            eucR: effR,
+            clamped
+          };
+        }
+      }
+
+      // 8a. FIRST: Build 360°-Closed Non-Circular Straight-Edged Irregular Polygonal Street Loops!
+      // Uses dyadic (1, 2, or 4) strictly collinear points along each polygon side so blocks stay well-proportioned
+      // (~65-115m wide × 56m deep) while every ring facet stays 100% straight (NEVER bowed outward into a circle!).
+      const facetSubPts = Array.from({ length: ringLevels.length }, () => new Array(M).fill(null));
+      for (let di = 0; di < ringLevels.length; di++) {
+        const R = ringLevels[di];
+        const isArtBlock = nd.coreR >= 115 && (isMain || isSub) && di === 0;
+
+        for (let k = 0; k < M; k++) {
+          const kn = (k + 1) % M;
+          if (di > 0 && V[di - 1][k].clamped && V[di - 1][kn].clamped) continue;
+
+          const pA = V[di][k];
+          const pB = V[di][kn];
+          const facetLen = Math.hypot(pB.x - pA.x, pB.z - pA.z);
+          const targetW = R <= nd.coreR ? 128 : 98;
+          const subCount = facetLen > targetW * 2.75 ? 4 : facetLen > targetW * 1.25 ? 2 : 1;
+
+          const colPts = new Array(subCount + 1);
+          colPts[0] = pA;
+          colPts[subCount] = pB;
+          for (let s = 1; s < subCount; s++) {
+            const u = s / subCount;
+            colPts[s] = nudgePointClearOfInfra(
+              pA.x + (pB.x - pA.x) * u,
+              pA.z + (pB.z - pA.z) * u,
+              nd.x,
+              nd.z
+            );
+          }
+          facetSubPts[di][k] = { subCount, colPts };
+
+          for (let s = 0; s < subCount; s++) {
+            connectRingEdgeAcrossInfra(colPts[s], colPts[s + 1], isArtBlock, nd.id, refElev);
+          }
+        }
+      }
+
+      // 8b. SECOND: Connect Radial Corner Spokes & Dyadic Residential Sub-Spokes through the Closed Polygonal Rings!
+      const railRays = poly.rays;
+      for (let k = 0; k < M; k++) {
+        const uv = uVerts[k];
+        let minRailDiff = Math.PI;
+        for (let ri = 0; ri < railRays.length; ri++) {
+          const diff = Math.abs(Math.atan2(Math.sin(uv.ang - railRays[ri]), Math.cos(uv.ang - railRays[ri])));
+          if (diff < minRailDiff) minRailDiff = diff;
+        }
+
+        const isArtSpoke = nd.coreR >= 90 && (isMain || (k % 2 === 0));
+        let prevPt = null;
+        if (minRailDiff >= 0.33) {
+          prevPt = rayExitOnConvexPlaza(nd.x, nd.z, uv.ux, uv.uz, plaza);
+        }
+
+        for (let di = 0; di < ringLevels.length; di++) {
+          if (di > 0 && V[di - 1][k].clamped) break;
+          const cur = V[di][k];
+          // In acute rail-to-rail wedges (<38°), start the bisecting spoke on the first ring clear of both rail_flanks
+          if (!prevPt) {
+            if (cur.eucR * Math.sin(Math.max(0.16, minRailDiff)) >= 22.5) {
+              prevPt = { x: cur.x, z: cur.z };
+            }
+            continue;
+          }
+          const isArt = isArtSpoke && ringLevels[di] <= Math.max(95, nd.coreR * 1.08);
+          const res = roadGraph.addSegment(prevPt.x, prevPt.z, cur.x, cur.z, {
             isArterial: isArt,
             kind: 'spoke',
             stationId: nd.id,
-            stopAtFirstHit: enteringNeighbor,
-            snapEndRadiusM: enteringNeighbor ? 18.0 : 11.0,
-            minLenM: 11.0,
-            isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, isArt, nd.elevation + 55)
+            stopAtFirstHit: false,
+            snapEndRadiusM: 14.0,
+            minLenM: 10.0,
+            isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, isArt, refElev)
           });
-          if (!res.added) break;
-          pts[di] = { x: res.endX, z: res.endZ };
-          prevX = res.endX;
-          prevZ = res.endZ;
-          if (enteringNeighbor || res.stopped) break;
+          prevPt = res.added ? { x: res.endX, z: res.endZ } : { x: cur.x, z: cur.z };
         }
-        spokeWaypoints.push(pts);
       }
 
-      // 8b. Straight Polygonal Block Streets & Fine Residential Alleys (一户建生活道路 — ZERO circular 圆环!)
-      const allSectorRays = [
-        ...spokeAngles.map((ang, si) => ({ ang, type: 'spoke', si })),
-        ...railRays.map((ang) => ({ ang: Math.atan2(Math.sin(ang), Math.cos(ang)), type: 'rail', si: -1 }))
-      ];
-      for (const item of allSectorRays) {
-        if (item.ang < 0) item.ang += Math.PI * 2;
-      }
-      allSectorRays.sort((a, b) => a.ang - b.ang);
-
-      const flankOffTarget = nd.nodeType === 'tram_stop' ? 13.5 : 15.0;
-      const midSpokePoints = new Map();
-
-      for (let di = 0; di < blockDepths.length; di++) {
-        const r = blockDepths[di];
-        const isArtBlock = nd.coreR >= 120 && (isMain || isSub) && di === 0;
-
-        for (let ri = 0; ri < allSectorRays.length; ri++) {
-          const rayA = allSectorRays[ri];
-          const rayB = allSectorRays[(ri + 1) % allSectorRays.length];
-          if (rayA.type === 'rail' && rayB.type === 'rail') continue;
-
-          let dAng = rayB.ang - rayA.ang;
-          if (dAng <= 0) dAng += Math.PI * 2;
-          if (dAng > Math.PI * 0.78) continue;
-
-          let ptA = null;
-          if (rayA.type === 'spoke') {
-            ptA = spokeWaypoints[rayA.si]?.[di] || null;
-          } else {
-            const ux = Math.sin(rayA.ang);
-            const uz = Math.cos(rayA.ang);
-            ptA = { x: nd.x + ux * r - uz * flankOffTarget, z: nd.z + uz * r + ux * flankOffTarget };
-          }
-
-          let ptB = null;
-          if (rayB.type === 'spoke') {
-            ptB = spokeWaypoints[rayB.si]?.[di] || null;
-          } else {
-            const ux = Math.sin(rayB.ang);
-            const uz = Math.cos(rayB.ang);
-            ptB = { x: nd.x + ux * r + uz * flankOffTarget, z: nd.z + uz * r - ux * flankOffTarget };
-          }
-
-          if (!ptA || !ptB) continue;
-          const mx = (ptA.x + ptB.x) * 0.5;
-          const mz = (ptA.z + ptB.z) * 0.5;
-          if (isCloserToBuiltStation(mx, mz, r, 4)) continue;
-
-          const chordLen = Math.hypot(ptB.x - ptA.x, ptB.z - ptA.z);
-          const splitThresh = r > nd.coreR ? 82 : 128;
-          // Subdivide wider residential sectors (>82m) into 2 straight residential lanes + 1 straight radial alley!
-          if (chordLen > splitThresh && rayA.type === 'spoke' && rayB.type === 'spoke') {
-            const midAng = rayA.ang + dAng * 0.5;
-            const mPt = { x: nd.x + Math.sin(midAng) * r, z: nd.z + Math.cos(midAng) * r };
-            const r1 = roadGraph.addSegment(ptA.x, ptA.z, mPt.x, mPt.z, {
-              isArterial: isArtBlock,
-              kind: 'block_chord',
-              stationId: nd.id,
-              snapEndRadiusM: 11.0,
-              minLenM: 11.0,
-              isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, isArtBlock, nd.elevation + 55)
-            });
-            const r2 = roadGraph.addSegment(mPt.x, mPt.z, ptB.x, ptB.z, {
-              isArterial: isArtBlock,
-              kind: 'block_chord',
-              stationId: nd.id,
-              snapEndRadiusM: 13.0,
-              minLenM: 11.0,
-              isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, isArtBlock, nd.elevation + 55)
-            });
-            if (r1.added || r2.added) {
-              const actualMid = r1.added ? { x: r1.endX, z: r1.endZ } : mPt;
-              midSpokePoints.set(`${ri},${di}`, actualMid);
-              const prevMid = midSpokePoints.get(`${ri},${di - 1}`);
-              if (prevMid) {
-                roadGraph.addSegment(prevMid.x, prevMid.z, actualMid.x, actualMid.z, {
-                  isArterial: false,
-                  kind: 'sub_spoke',
-                  stationId: nd.id,
-                  snapEndRadiusM: 11.0,
-                  minLenM: 11.0,
-                  isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, nd.elevation + 55)
-                });
-              }
+      // Connect continuous radial residential alleys (sub_spoke) at dyadic fractions u = 1/2, 1/4, 3/4
+      for (let k = 0; k < M; k++) {
+        const kn = (k + 1) % M;
+        for (const uFrac of [0.5, 0.25, 0.75]) {
+          let prevSub = null;
+          for (let di = 0; di < ringLevels.length; di++) {
+            const info = facetSubPts[di][k];
+            if (!info) {
+              prevSub = null;
+              continue;
             }
-          } else {
-            roadGraph.addSegment(ptA.x, ptA.z, ptB.x, ptB.z, {
-              isArterial: isArtBlock,
-              kind: 'block_chord',
-              stationId: nd.id,
-              stopAtFirstHit: rayA.type === 'rail' || rayB.type === 'rail',
-              snapEndRadiusM: 16.0,
-              minLenM: 11.0,
-              isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, isArtBlock, nd.elevation + 55)
-            });
+            const idx = uFrac * info.subCount;
+            if (Math.abs(idx - Math.round(idx)) > 1e-4) {
+              prevSub = null;
+              continue;
+            }
+            const curSub = info.colPts[Math.round(idx)];
+            if (!prevSub && di > 0) {
+              // Anchor cleanly onto the straight midpoint of ring di - 1!
+              const pPrevA = V[di - 1][k];
+              const pPrevB = V[di - 1][kn];
+              prevSub = nudgePointClearOfInfra(
+                pPrevA.x + (pPrevB.x - pPrevA.x) * uFrac,
+                pPrevA.z + (pPrevB.z - pPrevA.z) * uFrac,
+                nd.x,
+                nd.z
+              );
+            }
+            if (prevSub) {
+              const res = roadGraph.addSegment(prevSub.x, prevSub.z, curSub.x, curSub.z, {
+                isArterial: false,
+                kind: 'sub_spoke',
+                stationId: nd.id,
+                stopAtFirstHit: false,
+                snapEndRadiusM: 13.5,
+                minLenM: 10.0,
+                isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, refElev)
+              });
+              prevSub = res.added ? { x: res.endX, z: res.endZ } : curSub;
+            } else {
+              prevSub = curSub;
+            }
           }
         }
       }
-
-      addBuiltCenter(nd);
     }
 
     // 8c. FOURTH: Inter-District Gabriel Collector Roads connecting neighboring districts & towns across plains!
-    const activePlazaNodes = orderedNodes.filter((n) => !n.sharedPlazaId && n.plazaPoly);
     const gabrielEdges = [];
     for (let i = 0; i < activePlazaNodes.length; i++) {
       const a = activePlazaNodes[i];
@@ -1924,7 +2321,6 @@ export class UrbanWorldGenerator {
     const rOriginZ = -rRows * ruralCellM * 0.5;
 
     const isNearSettledRegion = (wx, wz) => {
-      // Within ~3.6 km of any station or railway corridor on lowland plain
       const rad = 3600;
       const c0 = Math.floor((wx - rad) / nodeCellM);
       const c1 = Math.floor((wx + rad) / nodeCellM);
@@ -1965,7 +2361,6 @@ export class UrbanWorldGenerator {
       const mx = (pA.x + pB.x) * 0.5;
       const mz = (pA.z + pB.z) * 0.5;
       if (!isRuralPlainPoint(pA.x, pA.z) || !isRuralPlainPoint(pB.x, pB.z) || !isRuralPlainPoint(mx, mz)) return;
-      // Skip inside dense radial urban districts (where 44m/58m radial streets already govern); connect right at their outer fringe!
       const todA = evaluateTodAtPoint(pA.x, pA.z);
       const todB = evaluateTodAtPoint(pB.x, pB.z);
       const inDenseA = todA && (todA.zone === 2 || todA.houseProgress < 0.78);
@@ -2002,16 +2397,16 @@ export class UrbanWorldGenerator {
       }
     }
 
-    // 8e. Topological Graph Healing, Centipede-Stub Pruning & Component Bridging
+    // 8e. Topological Graph Healing, Dangling-Whisker Pruning & Component Bridging
     const canBridge = (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, 200);
     roadGraph.stitchDeadEnds(68, canBridge);
-    roadGraph.pruneDanglingStubs(235, 8);
+    roadGraph.pruneDanglingStubs(125, 6);
     roadGraph.bridgeAndCleanComponents({
       maxBridgeDistM: 165,
       minComponentEdges: 6,
       canConnectBridge: canBridge
     });
-    roadGraph.pruneDanglingStubs(190, 6);
+    roadGraph.pruneDanglingStubs(105, 5);
 
     const { avenues, localStreets, allSegments, topologyReport } = roadGraph.exportNetwork(allTodNodes);
 

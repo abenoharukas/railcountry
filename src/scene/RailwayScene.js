@@ -1157,29 +1157,41 @@ export class RailwayScene {
       this.urbanGroup.add(this._buildInstancedPiers(hwyPiers, 0xb8c0c7));
     }
 
-    // 4b. 3D Draped TOD Catchment Dashed Rings
+    // 4b. 3D Draped Non-Circular Polygonal TOD Core Dashed Outlines (Primary City Hubs Only — Zero Compass Circles!)
     if (urbanData.todCircles && urbanData.todCircles.length > 0) {
       for (const tc of urbanData.todCircles) {
-        const isMain = tc.tier === 'main_city';
+        if (tc.tier !== 'main_city' || !tc.polyVertices || tc.polyVertices.length < 3) continue;
         const rUnits = tc.radiusM * WORLD_SCALE;
-        const segs = isMain ? 64 : 44;
+        const cx = tc.x * WORLD_SCALE;
+        const cz = tc.z * WORLD_SCALE;
+        const verts = tc.polyVertices;
         const dashPts = [];
-        for (let s = 0; s < segs; s += 2) {
-          const a0 = (s / segs) * Math.PI * 2;
-          const a1 = ((s + 1) / segs) * Math.PI * 2;
-          const x0 = tc.x * WORLD_SCALE + Math.cos(a0) * rUnits;
-          const z0 = tc.z * WORLD_SCALE + Math.sin(a0) * rUnits;
-          const x1 = tc.x * WORLD_SCALE + Math.cos(a1) * rUnits;
-          const z1 = tc.z * WORLD_SCALE + Math.sin(a1) * rUnits;
-          const y0 = Math.max(0.03, this._sampleTerrainMeshY(x0, z0)) + 0.042;
-          const y1 = Math.max(0.03, this._sampleTerrainMeshY(x1, z1)) + 0.042;
-          dashPts.push(new THREE.Vector3(x0, y0, z0), new THREE.Vector3(x1, y1, z1));
+        for (let k = 0; k < verts.length; k++) {
+          const va = verts[k];
+          const vb = verts[(k + 1) % verts.length];
+          const ax = cx + va.x * rUnits;
+          const az = cz + va.z * rUnits;
+          const bx = cx + vb.x * rUnits;
+          const bz = cz + vb.z * rUnits;
+          const edgeU = Math.hypot(bx - ax, bz - az);
+          const steps = Math.max(4, Math.floor(edgeU / 0.16) * 2);
+          for (let s = 0; s < steps; s += 2) {
+            const t0 = s / steps;
+            const t1 = (s + 1) / steps;
+            const x0 = ax + (bx - ax) * t0;
+            const z0 = az + (bz - az) * t0;
+            const x1 = ax + (bx - ax) * t1;
+            const z1 = az + (bz - az) * t1;
+            const y0 = Math.max(0.03, this._sampleTerrainMeshY(x0, z0)) + 0.042;
+            const y1 = Math.max(0.03, this._sampleTerrainMeshY(x1, z1)) + 0.042;
+            dashPts.push(new THREE.Vector3(x0, y0, z0), new THREE.Vector3(x1, y1, z1));
+          }
         }
         const ringGeo = new THREE.BufferGeometry().setFromPoints(dashPts);
         const ringMat = new THREE.LineBasicMaterial({
-          color: isMain ? 0xc9533b : 0xb86b52,
+          color: 0xc9533b,
           transparent: true,
-          opacity: isMain ? 0.50 : 0.25
+          opacity: 0.36
         });
         const ringLines = new THREE.LineSegments(ringGeo, ringMat);
         ringLines.renderOrder = 13;

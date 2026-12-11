@@ -714,7 +714,7 @@ export class PlanarRoadGraph {
         const degV = this.nodes[e.v].adj.size;
         if (degU !== 1 && degV !== 1) continue;
 
-        const effMaxStub = e.kind === 'rail_flank' ? Math.min(maxStubLenM, 38) : maxStubLenM;
+        const effMaxStub = e.kind === 'rail_flank' ? Math.min(maxStubLenM, 68) : maxStubLenM;
         const leaf = degU === 1 ? e.u : e.v;
         let chainLen = 0;
         let cur = leaf;
