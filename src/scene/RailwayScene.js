@@ -1,6 +1,12 @@
 import * as THREE from 'three';
 import { buildTopographicCanvas } from './mapTexture.js';
-import { TrainSimulator } from '../core/trains.js';
+import {
+  TrainSimulator,
+  THROAT_XOVER_START_M,
+  THROAT_XOVER_END_M,
+  SINGLE_PLAT_END_M,
+  SINGLE_TURNOUT_END_M
+} from '../core/trains.js';
 
 /**
  * Pure Orthographic 2D Digital & Railway Cartography Map Renderer (Three.js WebGL)
@@ -466,7 +472,8 @@ export class RailwayScene {
     const coastVerts = [];
 
     const interpPt = (cA, rA, hA, cB, rB, hB) => {
-      const t = hA / Math.max(1e-5, hA - hB);
+      const denom = hA - hB;
+      const t = Math.abs(denom) > 1e-6 ? Math.max(0, Math.min(1, hA / denom)) : 0.5;
       const wx = ((cA + (cB - cA) * t + 0.5) * terrain.cellSizeM - terrain.widthM * 0.5) * WORLD_SCALE;
       const wz = ((rA + (rB - rA) * t + 0.5) * terrain.cellSizeM - terrain.heightM * 0.5) * WORLD_SCALE;
       return [wx, 0.025, wz];
@@ -927,23 +934,68 @@ export class RailwayScene {
   }
 
   /**
-   * GPU Zoom-Invariant 2D Railway Symbology:
-   * Prominent & readable from 80km overview, yet stays constant thin screen-pixel width when zooming in!
+   * GPU Zoom-Invariant 2D Railway Symbology + Authentic Station Throat Turnouts,
+   * Scissors Crossovers (交叉渡线), Single-Track 2-Track Station Loops & Terminal Buffer Stubs!
    */
   _buildZoomInvariant2DRailways(lines) {
+    // 1. Analyze station throat track counts so 4-to-2 transitions & dead-end terminal stubs connect seamlessly
+    const throatStats = new Map();
+    const ensureStat = st => {
+      if (!throatStats.has(st.id)) {
+        throatStats.set(st.id, { st, posMaxTc: 0, negMaxTc: 0, maxTc: 0, colorHex: 0xb83a28 });
+      }
+      return throatStats.get(st.id);
+    };
+
+    for (const line of lines) {
+      const tc = line.trackSpec.trackCount;
+      const sA = ensureStat(line.fromStation);
+      if (line.throatSignA >= 0) sA.posMaxTc = Math.max(sA.posMaxTc, tc);
+      else sA.negMaxTc = Math.max(sA.negMaxTc, tc);
+      if (tc >= sA.maxTc) {
+        sA.maxTc = tc;
+        sA.colorHex = line.trackSpec.colorHex;
+      }
+
+      const sB = ensureStat(line.toStation);
+      if (line.throatSignB >= 0) sB.posMaxTc = Math.max(sB.posMaxTc, tc);
+      else sB.negMaxTc = Math.max(sB.negMaxTc, tc);
+      if (tc >= sB.maxTc) {
+        sB.maxTc = tc;
+        sB.colorHex = line.trackSpec.colorHex;
+      }
+    }
+
+    // Render full-platform continuation tracks + buffer stops at dead-end terminal stations!
+    this._buildDeadEndStationPlatformStubs(throatStats);
+
     for (const line of lines) {
       const group = new THREE.Group();
       const dimmableMaterials = [];
       const progressiveGeometries = [];
 
       const stakes = line.stakes;
+      const totalM = stakes[stakes.length - 1].distM;
       const trackCount = line.trackSpec.trackCount;
       const laneIndices =
         trackCount === 4 ? [-1.5, -0.5, 0.5, 1.5] :
         trackCount === 2 ? [-0.5, 0.5] :
         [0.0];
-      const minLane = laneIndices[0];
-      const maxLane = laneIndices[laneIndices.length - 1];
+      const minLane = trackCount === 1 ? -0.5 : laneIndices[0];
+      const maxLane = trackCount === 1 ? 0.5 : laneIndices[laneIndices.length - 1];
+
+      // Check whether 4-track outer slow rails (+-1.5) should converge into +-0.5 before a <4-track through-station
+      const statA = throatStats.get(line.fromStation.id);
+      const oppTcA = line.throatSignA >= 0 ? statA.negMaxTc : statA.posMaxTc;
+      const sameTcA = line.throatSignA >= 0 ? statA.posMaxTc : statA.negMaxTc;
+      const taperQuadOuterA = trackCount === 4 && oppTcA > 0 && oppTcA < 4 && sameTcA === 4 && totalM > 1100;
+
+      const statB = throatStats.get(line.toStation.id);
+      const oppTcB = line.throatSignB >= 0 ? statB.negMaxTc : statB.posMaxTc;
+      const sameTcB = line.throatSignB >= 0 ? statB.posMaxTc : statB.negMaxTc;
+      const taperQuadOuterB = trackCount === 4 && oppTcB > 0 && oppTcB < 4 && sameTcB === 4 && totalM > 1100;
+
+      const hasSingleStationLoops = trackCount === 1 && totalM > 800;
 
       // Selection yellow highlight halo (zoom-invariant)
       const haloGeo = this._createZoomRibbonGeometry(stakes, 0, stakes.length - 1, minLane, maxLane, 0.16);
@@ -985,71 +1037,97 @@ export class RailwayScene {
         } else {
           const isBridge = seg.type === 'bridge';
 
-          // Outer dark casing / bridge girder walls
-          const outerCaseGeo = this._createZoomRibbonGeometry(stakes, i0, i1, minLane, maxLane, 0.18);
-          const outerCaseMat = this._createZoomRibbonMaterial({
-            colorHex: isBridge ? 0x1e2d38 : 0x8a8277,
-            opacity: isBridge ? 0.96 : 0.68,
-            physHalfW: isBridge ? 0.040 : 0.024,
-            pxHalfW: isBridge ? 2.95 : 1.85
-          });
-          dimmableMaterials.push(outerCaseMat);
-          const outerCaseMesh = new THREE.Mesh(outerCaseGeo, outerCaseMat);
-          outerCaseMesh.renderOrder = 15;
-          group.add(outerCaseMesh);
-          progressiveGeometries.push({ geo: outerCaseGeo, startR: stakeStartRatio, endR: stakeEndRatio });
+          // For single-track lines with 2-track station loops, clamp the 1-track middle span outside [290m, totalM-290m]
+          const s0 = hasSingleStationLoops ? Math.max(i0, 4) : i0;
+          const s1 = hasSingleStationLoops ? Math.min(i1, stakes.length - 5) : i1;
 
-          // Crisp white railway right-of-way bed
-          const bedGeo = this._createZoomRibbonGeometry(stakes, i0, i1, minLane, maxLane, 0.19);
-          const bedMat = this._createZoomRibbonMaterial({
-            colorHex: isBridge ? 0xf2f6f9 : 0xfaf8f2,
-            opacity: 0.96,
-            physHalfW: 0.019,
-            pxHalfW: 1.42
-          });
-          dimmableMaterials.push(bedMat);
-          const bedMesh = new THREE.Mesh(bedGeo, bedMat);
-          bedMesh.renderOrder = 16;
-          group.add(bedMesh);
-          progressiveGeometries.push({ geo: bedGeo, startR: stakeStartRatio, endR: stakeEndRatio });
+          if (s1 > s0) {
+            const bedMinL = trackCount === 1 ? 0.0 : laneIndices[0];
+            const bedMaxL = trackCount === 1 ? 0.0 : laneIndices[laneIndices.length - 1];
+            // If quad outer lanes taper at station ends, keep outer bed inside [5, len-6] and let throat geometry taper bed
+            const b0 = trackCount === 4 && taperQuadOuterA ? Math.max(s0, 5) : s0;
+            const b1 = trackCount === 4 && taperQuadOuterB ? Math.min(s1, stakes.length - 6) : s1;
 
-          // Parallel vector tracks (1, 2, or 4 tracks!)
-          for (let ti = 0; ti < laneIndices.length; ti++) {
-            const lane = laneIndices[ti];
-            const isInnerExpress = trackCount === 4 && (ti === 1 || ti === 2);
-            const tGeo = this._createZoomRibbonGeometry(stakes, i0, i1, lane, lane, 0.21);
-            const tMat = this._createZoomRibbonMaterial({
-              colorHex: isInnerExpress ? 0xd93829 : line.trackSpec.colorHex,
-              opacity: 0.98,
-              physHalfW: REAL_RAIL_HALF_W,
-              pxHalfW: SCREEN_RAIL_HALF_W_PX
-            });
-            dimmableMaterials.push(tMat);
-            const tMesh = new THREE.Mesh(tGeo, tMat);
-            tMesh.renderOrder = 20;
-            group.add(tMesh);
-            progressiveGeometries.push({ geo: tGeo, startR: stakeStartRatio, endR: stakeEndRatio });
-          }
+            if (b1 > b0) {
+              const outerCaseGeo = this._createZoomRibbonGeometry(stakes, b0, b1, bedMinL, bedMaxL, 0.18);
+              const outerCaseMat = this._createZoomRibbonMaterial({
+                colorHex: isBridge ? 0x1e2d38 : 0x8a8277,
+                opacity: isBridge ? 0.96 : 0.68,
+                physHalfW: isBridge ? 0.040 : 0.024,
+                pxHalfW: isBridge ? 2.95 : 1.85
+              });
+              dimmableMaterials.push(outerCaseMat);
+              const outerCaseMesh = new THREE.Mesh(outerCaseGeo, outerCaseMat);
+              outerCaseMesh.renderOrder = 15;
+              group.add(outerCaseMesh);
+              progressiveGeometries.push({ geo: outerCaseGeo, startR: stakeStartRatio, endR: stakeEndRatio });
 
-          // Classic 2D map alternating white ticks on Single Track
-          if (trackCount === 1) {
-            const whiteDashesGeo = this._createZoomRibbonGeometry(stakes, i0, i1, 0, 0, 0.22, true);
-            const whiteDashesMat = this._createZoomRibbonMaterial({
-              colorHex: 0xffffff,
-              opacity: 0.95,
-              physHalfW: REAL_RAIL_HALF_W * 0.68,
-              pxHalfW: SCREEN_RAIL_HALF_W_PX * 0.68
-            });
-            dimmableMaterials.push(whiteDashesMat);
-            const whiteDashesMesh = new THREE.Mesh(whiteDashesGeo, whiteDashesMat);
-            whiteDashesMesh.renderOrder = 21;
-            group.add(whiteDashesMesh);
-            progressiveGeometries.push({ geo: whiteDashesGeo, startR: stakeStartRatio, endR: stakeEndRatio });
+              const bedGeo = this._createZoomRibbonGeometry(stakes, b0, b1, bedMinL, bedMaxL, 0.19);
+              const bedMat = this._createZoomRibbonMaterial({
+                colorHex: isBridge ? 0xf2f6f9 : 0xfaf8f2,
+                opacity: 0.96,
+                physHalfW: 0.019,
+                pxHalfW: 1.42
+              });
+              dimmableMaterials.push(bedMat);
+              const bedMesh = new THREE.Mesh(bedGeo, bedMat);
+              bedMesh.renderOrder = 16;
+              group.add(bedMesh);
+              progressiveGeometries.push({ geo: bedGeo, startR: stakeStartRatio, endR: stakeEndRatio });
+            }
+
+            // Parallel vector tracks (1, 2, or 4 tracks!)
+            for (let ti = 0; ti < laneIndices.length; ti++) {
+              const lane = laneIndices[ti];
+              const isOuterQuad = trackCount === 4 && Math.abs(lane) > 1.0;
+              const r0 = isOuterQuad && taperQuadOuterA ? Math.max(s0, 5) : s0;
+              const r1 = isOuterQuad && taperQuadOuterB ? Math.min(s1, stakes.length - 6) : s1;
+              if (r1 <= r0) continue;
+
+              const isInnerExpress = trackCount === 4 && (ti === 1 || ti === 2);
+              const tGeo = this._createZoomRibbonGeometry(stakes, r0, r1, lane, lane, 0.21);
+              const tMat = this._createZoomRibbonMaterial({
+                colorHex: isInnerExpress ? 0xd93829 : line.trackSpec.colorHex,
+                opacity: 0.98,
+                physHalfW: REAL_RAIL_HALF_W,
+                pxHalfW: SCREEN_RAIL_HALF_W_PX
+              });
+              dimmableMaterials.push(tMat);
+              const tMesh = new THREE.Mesh(tGeo, tMat);
+              tMesh.renderOrder = 20;
+              group.add(tMesh);
+              progressiveGeometries.push({ geo: tGeo, startR: stakeStartRatio, endR: stakeEndRatio });
+            }
+
+            // Classic 2D map alternating white ticks on open Single Track
+            if (trackCount === 1) {
+              const whiteDashesGeo = this._createZoomRibbonGeometry(stakes, s0, s1, 0, 0, 0.22, true);
+              const whiteDashesMat = this._createZoomRibbonMaterial({
+                colorHex: 0xffffff,
+                opacity: 0.95,
+                physHalfW: REAL_RAIL_HALF_W * 0.68,
+                pxHalfW: SCREEN_RAIL_HALF_W_PX * 0.68
+              });
+              dimmableMaterials.push(whiteDashesMat);
+              const whiteDashesMesh = new THREE.Mesh(whiteDashesGeo, whiteDashesMat);
+              whiteDashesMesh.renderOrder = 21;
+              group.add(whiteDashesMesh);
+              progressiveGeometries.push({ geo: whiteDashesGeo, startR: stakeStartRatio, endR: stakeEndRatio });
+            }
           }
         }
       }
 
-      // Zoom-Invariant 2D Passing Sidings (会让站侧线) on single-track corridors
+      // 2. Render Station Throat Turnouts, Scissors Crossovers (交叉渡线) & Single-Track Station Loops!
+      this._addStationThroatTurnouts(
+        group,
+        line,
+        { hasSingleStationLoops, taperQuadOuterA, taperQuadOuterB },
+        dimmableMaterials,
+        progressiveGeometries
+      );
+
+      // 3. Zoom-Invariant 2D Passing Sidings (会让站侧线) on single-track corridors
       for (const siding of line.passingSidings) {
         this._addZoomInvariantPassingSiding(group, line, siding, dimmableMaterials);
       }
@@ -1081,6 +1159,299 @@ export class RailwayScene {
         dimmableMaterials,
         progressiveGeometries
       });
+    }
+  }
+
+  /**
+   * Extend straight platform tracks + buffer-stop crossbars across the dead-end half of terminal stations
+   * so arriving trains stop symmetrically on visible platform rails instead of hanging past the end of track.
+   */
+  _buildDeadEndStationPlatformStubs(throatStats) {
+    for (const info of throatStats.values()) {
+      const hasPos = info.posMaxTc > 0;
+      const hasNeg = info.negMaxTc > 0;
+      if (hasPos === hasNeg) continue; // Either 0 lines or true through-station with lines on both ends
+
+      const st = info.st;
+      const stubSign = hasPos ? -1 : 1; // Point into the empty half of the station platform!
+      const dx = (st.axisDirX ?? 0) * stubSign;
+      const dz = (st.axisDirZ ?? 1) * stubSign;
+      const stubLenM = st.tier === '特等枢纽' ? 165 : st.tier === '一等干线站' ? 140 : 112;
+
+      const stubStakes = [
+        { x: st.x, z: st.z, distM: 0, tx: dx, tz: dz },
+        { x: st.x + dx * (stubLenM * 0.5), z: st.z + dz * (stubLenM * 0.5), distM: stubLenM * 0.5, tx: dx, tz: dz },
+        { x: st.x + dx * stubLenM, z: st.z + dz * stubLenM, distM: stubLenM, tx: dx, tz: dz }
+      ];
+
+      // Even single-track stations have 2 platform tracks (-0.5, +0.5) inside the station canopy!
+      const lanes = info.maxTc === 4 ? [-1.5, -0.5, 0.5, 1.5] : [-0.5, 0.5];
+      const minL = lanes[0];
+      const maxL = lanes[lanes.length - 1];
+
+      const stubGroup = new THREE.Group();
+
+      const caseGeo = this._createZoomRibbonGeometry(stubStakes, 0, 2, minL, maxL, 0.18);
+      const caseMat = this._createZoomRibbonMaterial({
+        colorHex: 0x8a8277,
+        opacity: 0.68,
+        physHalfW: 0.024,
+        pxHalfW: 1.85
+      });
+      const caseMesh = new THREE.Mesh(caseGeo, caseMat);
+      caseMesh.renderOrder = 15;
+      stubGroup.add(caseMesh);
+
+      const bedGeo = this._createZoomRibbonGeometry(stubStakes, 0, 2, minL, maxL, 0.19);
+      const bedMat = this._createZoomRibbonMaterial({
+        colorHex: 0xfaf8f2,
+        opacity: 0.96,
+        physHalfW: 0.019,
+        pxHalfW: 1.42
+      });
+      const bedMesh = new THREE.Mesh(bedGeo, bedMat);
+      bedMesh.renderOrder = 16;
+      stubGroup.add(bedMesh);
+
+      for (let ti = 0; ti < lanes.length; ti++) {
+        const lane = lanes[ti];
+        const isInnerExpress = info.maxTc === 4 && (ti === 1 || ti === 2);
+        const rGeo = this._createZoomRibbonGeometry(stubStakes, 0, 2, lane, lane, 0.21);
+        const rMat = this._createZoomRibbonMaterial({
+          colorHex: isInnerExpress ? 0xd93829 : info.colorHex,
+          opacity: 0.98,
+          physHalfW: REAL_RAIL_HALF_W,
+          pxHalfW: SCREEN_RAIL_HALF_W_PX
+        });
+        const rMesh = new THREE.Mesh(rGeo, rMat);
+        rMesh.renderOrder = 20;
+        stubGroup.add(rMesh);
+      }
+
+      // Crisp dark perpendicular buffer-stop bar (尽头车挡) at the end of the platform stub
+      const endStakes = [
+        { x: st.x + dx * (stubLenM - 5), z: st.z + dz * (stubLenM - 5), distM: 0, tx: dx, tz: dz },
+        { x: st.x + dx * (stubLenM + 2), z: st.z + dz * (stubLenM + 2), distM: 7, tx: dx, tz: dz }
+      ];
+      const stopGeo = this._createZoomRibbonGeometry(endStakes, 0, 1, minL - 0.15, maxL + 0.15, 0.23);
+      const stopMat = this._createZoomRibbonMaterial({
+        colorHex: 0x1e2933,
+        opacity: 0.95,
+        physHalfW: 0.016,
+        pxHalfW: 1.25
+      });
+      const stopMesh = new THREE.Mesh(stopGeo, stopMat);
+      stopMesh.renderOrder = 22;
+      stubGroup.add(stopMesh);
+
+      this.railwayGroup.add(stubGroup);
+    }
+  }
+
+  /**
+   * Build smooth S-curve turnout / scissors crossover ribbons at both station throats of a corridor
+   */
+  _addStationThroatTurnouts(group, line, flags, dimmableMaterials, progressiveGeometries) {
+    const stakes = line.stakes;
+    const totalM = stakes[stakes.length - 1].distM;
+    if (totalM < 800) return;
+
+    const tc = line.trackSpec.trackCount;
+    const baseHex = line.trackSpec.colorHex;
+
+    const addCurvedSpan = (d0, d1, laneFnLeft, laneFnRight, yLevel, matOpts, renderOrder) => {
+      const steps = 14;
+      const positions = [];
+      const normals = [];
+      const laneEdges = [];
+      const indices = [];
+
+      for (let k = 0; k <= steps; k++) {
+        const u = k / steps;
+        const d = d0 + (d1 - d0) * u;
+        const s = this.trainSim.sampleStake(stakes, d);
+        const tLen = Math.hypot(s.tx, s.tz) || 1;
+        const nx = -s.tz / tLen;
+        const nz = s.tx / tLen;
+        const cx = s.x * WORLD_SCALE;
+        const cz = s.z * WORLD_SCALE;
+
+        const lLeft = laneFnLeft(u, d);
+        const lRight = laneFnRight(u, d);
+
+        positions.push(cx, yLevel, cz, cx, yLevel, cz);
+        normals.push(nx, nz, nx, nz);
+        laneEdges.push(lLeft, -1.0, lRight, +1.0);
+
+        if (k < steps) {
+          const b = k * 2;
+          indices.push(b, b + 1, b + 2, b + 1, b + 3, b + 2);
+        }
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      geo.setAttribute('aNormal2D', new THREE.Float32BufferAttribute(normals, 2));
+      geo.setAttribute('aLaneEdge', new THREE.Float32BufferAttribute(laneEdges, 2));
+      geo.setIndex(indices);
+      geo.userData = { totalIndices: indices.length };
+
+      const mat = this._createZoomRibbonMaterial(matOpts);
+      dimmableMaterials.push(mat);
+
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.renderOrder = renderOrder;
+      group.add(mesh);
+
+      const startR = Math.min(d0, d1) / totalM;
+      const endR = Math.max(d0, d1) / totalM;
+      progressiveGeometries.push({ geo, startR, endR });
+    };
+
+    const addSingleTurnoutRail = (dStart, laneStart, dEnd, laneEnd, colorHex) => {
+      const fn = u => {
+        const sm = u * u * (3 - 2 * u);
+        return laneStart + (laneEnd - laneStart) * sm;
+      };
+      addCurvedSpan(
+        dStart,
+        dEnd,
+        fn,
+        fn,
+        0.215,
+        {
+          colorHex,
+          opacity: 0.96,
+          physHalfW: REAL_RAIL_HALF_W * 0.92,
+          pxHalfW: SCREEN_RAIL_HALF_W_PX * 0.92
+        },
+        20
+      );
+    };
+
+    if (tc === 1 && flags.hasSingleStationLoops) {
+      // Single-Track Station 2-Track Passing/Platform Loop + Y-Turnouts ([0..150..290m] at both ends!)
+      const buildSingleEnd = isStart => {
+        const dPlat0 = isStart ? 0 : totalM;
+        const dPlat1 = isStart ? SINGLE_PLAT_END_M : totalM - SINGLE_PLAT_END_M;
+        const dTurn1 = isStart ? SINGLE_TURNOUT_END_M : totalM - SINGLE_TURNOUT_END_M;
+        const dOuter = isStart ? 305 : totalM - 305;
+
+        const envFn = (_, d) => {
+          const distFromSt = isStart ? d : totalM - d;
+          if (distFromSt <= SINGLE_PLAT_END_M) return 0.5;
+          if (distFromSt >= SINGLE_TURNOUT_END_M) return 0.0;
+          const u = (distFromSt - SINGLE_PLAT_END_M) / (SINGLE_TURNOUT_END_M - SINGLE_PLAT_END_M);
+          return 0.5 * (1 - u * u * (3 - 2 * u));
+        };
+
+        const dMin = Math.min(dPlat0, dOuter);
+        const dMax = Math.max(dPlat0, dOuter);
+
+        addCurvedSpan(
+          dMin,
+          dMax,
+          (u, d) => -envFn(u, d),
+          (u, d) => +envFn(u, d),
+          0.18,
+          { colorHex: 0x8a8277, opacity: 0.68, physHalfW: 0.024, pxHalfW: 1.85 },
+          15
+        );
+        addCurvedSpan(
+          dMin,
+          dMax,
+          (u, d) => -envFn(u, d),
+          (u, d) => +envFn(u, d),
+          0.19,
+          { colorHex: 0xfaf8f2, opacity: 0.96, physHalfW: 0.019, pxHalfW: 1.42 },
+          16
+        );
+
+        // Straight platform tracks [-0.5, +0.5] across 0..150m + Y-turnout S-curves 150..290m -> 0.0
+        const pMin = Math.min(dPlat0, dPlat1);
+        const pMax = Math.max(dPlat0, dPlat1);
+        addSingleTurnoutRail(pMin, -0.5, pMax, -0.5, baseHex);
+        addSingleTurnoutRail(pMin, +0.5, pMax, +0.5, baseHex);
+        addSingleTurnoutRail(dPlat1, -0.5, dTurn1, 0.0, baseHex);
+        addSingleTurnoutRail(dPlat1, +0.5, dTurn1, 0.0, baseHex);
+        // Tie 290..305m cleanly into stake 4 (300m)
+        addSingleTurnoutRail(Math.min(dTurn1, dOuter), 0.0, Math.max(dTurn1, dOuter), 0.0, baseHex);
+      };
+
+      buildSingleEnd(true);
+      buildSingleEnd(false);
+    } else if (tc === 2) {
+      // Double-Track Throat Scissors Crossovers (X形交叉渡线 at [175m..365m] outside both stations!)
+      const buildDoubleXover = (dA, dB) => {
+        if (this.trainSim.sampleStake(stakes, (dA + dB) * 0.5).struct === 'tunnel') return;
+        addSingleTurnoutRail(dA, -0.5, dB, +0.5, baseHex);
+        addSingleTurnoutRail(dA, +0.5, dB, -0.5, baseHex);
+      };
+      buildDoubleXover(THROAT_XOVER_START_M, THROAT_XOVER_END_M);
+      buildDoubleXover(totalM - THROAT_XOVER_END_M, totalM - THROAT_XOVER_START_M);
+    } else if (tc === 4) {
+      // Quadruple-Track Throat Crossover Ladder + Optional 4-to-2 Tapered Roadbed & Turnouts!
+      const buildQuadThroat = (isStart, taperOuter) => {
+        const dIn = isStart ? THROAT_XOVER_START_M : totalM - THROAT_XOVER_START_M;
+        const dOut = isStart ? THROAT_XOVER_END_M : totalM - THROAT_XOVER_END_M;
+        const dMin = Math.min(dIn, dOut);
+        const dMax = Math.max(dIn, dOut);
+
+        if (taperOuter) {
+          // Tapered roadbed from 2-track (+-0.5 at station) flaring smoothly to 4-track (+-1.5 at 375m)
+          const dEdge0 = isStart ? 0 : totalM - 380;
+          const dEdge1 = isStart ? 380 : totalM;
+          const quadEnv = (_, d) => {
+            const distFromSt = isStart ? d : totalM - d;
+            if (distFromSt <= THROAT_XOVER_START_M) return 0.5;
+            if (distFromSt >= THROAT_XOVER_END_M) return 1.5;
+            const u = (distFromSt - THROAT_XOVER_START_M) / (THROAT_XOVER_END_M - THROAT_XOVER_START_M);
+            return 0.5 + 1.0 * (u * u * (3 - 2 * u));
+          };
+          addCurvedSpan(
+            dEdge0,
+            dEdge1,
+            (u, d) => -quadEnv(u, d),
+            (u, d) => +quadEnv(u, d),
+            0.18,
+            { colorHex: 0x8a8277, opacity: 0.68, physHalfW: 0.024, pxHalfW: 1.85 },
+            15
+          );
+          addCurvedSpan(
+            dEdge0,
+            dEdge1,
+            (u, d) => -quadEnv(u, d),
+            (u, d) => +quadEnv(u, d),
+            0.19,
+            { colorHex: 0xfaf8f2, opacity: 0.96, physHalfW: 0.019, pxHalfW: 1.42 },
+            16
+          );
+          // Tie outer rails from 365m to 380m (stake 5 = 375m)
+          const dTie0 = isStart ? THROAT_XOVER_END_M : totalM - 380;
+          const dTie1 = isStart ? 380 : totalM - THROAT_XOVER_END_M;
+          addSingleTurnoutRail(dTie0, -1.5, dTie1, -1.5, baseHex);
+          addSingleTurnoutRail(dTie0, +1.5, dTie1, +1.5, baseHex);
+        }
+
+        if (this.trainSim.sampleStake(stakes, (dMin + dMax) * 0.5).struct === 'tunnel') return;
+
+        // Center Express X-Scissors Crossover (-0.5 <-> +0.5)
+        addSingleTurnoutRail(dIn, -0.5, dOut, +0.5, 0xd93829);
+        addSingleTurnoutRail(dIn, +0.5, dOut, -0.5, 0xd93829);
+
+        // Fast-to-Slow Outer Turnouts (+-0.5 -> +-1.5)
+        addSingleTurnoutRail(dIn, -0.5, dOut, -1.5, baseHex);
+        addSingleTurnoutRail(dIn, +0.5, dOut, +1.5, baseHex);
+
+        // Complementary Slow-to-Fast Turnouts (+-1.5 -> +-0.5) when all 4 tracks continue into station
+        if (!taperOuter) {
+          addSingleTurnoutRail(dIn, -1.5, dOut, -0.5, baseHex);
+          addSingleTurnoutRail(dIn, +1.5, dOut, +0.5, baseHex);
+        }
+      };
+
+      buildQuadThroat(true, flags.taperQuadOuterA);
+      buildQuadThroat(false, flags.taperQuadOuterB);
     }
   }
 
@@ -1156,7 +1527,7 @@ export class RailwayScene {
     noseShape.lineTo(0.0, -1.84);
     noseShape.closePath();
     const noseGeo = new THREE.ShapeGeometry(noseShape);
-    noseGeo.rotateX(Math.PI / 2);
+    noseGeo.rotateX(-Math.PI / 2);
 
     for (const simTrain of simFleet) {
       const cls = simTrain.cls;
@@ -1293,13 +1664,19 @@ export class RailwayScene {
 
   _updateTrains(dt) {
     const isBuiltFn = lineIdx => !this.isConstructing || lineIdx < this.activeBuildLineIdx;
-    this.trainSim.update(dt, isBuiltFn);
 
     const upp = this.sharedUnitsPerPixel.value;
-    // Match exact GPU track spacing & keep train width a slender ~3.2px on screen (or 3.6m true physical width!)
+    // Match exact GPU track spacing & keep train width a slender ~2.9px on screen (or 3.6m true physical width!)
     const trackSpacing = Math.max(REAL_TRACK_SPACING, SCREEN_TRACK_SPACING_PX * upp);
-    const carWidthUnits = Math.max(0.036, 3.2 * upp);
+    const carWidthUnits = Math.min(0.45, Math.max(0.036, 2.9 * upp));
     const carSpacingM = (2.82 * carWidthUnits) / WORLD_SCALE;
+
+    // Sync current visual consist half-span before stepping physics so terminal turnbacks have 0.00mm jump
+    for (const tv of this.trainVisuals) {
+      tv.simTrain.visualHalfSpanM = 0.5 * (tv.cars.length - 1) * carSpacingM;
+    }
+
+    this.trainSim.update(dt, isBuiltFn);
 
     for (const tv of this.trainVisuals) {
       const tr = tv.simTrain;
@@ -1311,32 +1688,38 @@ export class RailwayScene {
         continue;
       }
 
+      const halfSpanM = 0.5 * (tv.cars.length - 1) * carSpacingM;
+      let headInTunnel = false;
+
       for (let ci = 0; ci < tv.cars.length; ci++) {
         const car = tv.cars[ci];
-        const d = Math.max(0, Math.min(tr.totalM, tr.posM - tr.dir * ci * carSpacingM));
-        const s = this.trainSim.sampleStake(tr.line.stakes, d);
+        // Centered consist parameterization: each car samples the exact continuous spatial rail curve
+        // (including station-throat crossovers, 4-to-2 turnouts, passing sidings & terminal stubs!)
+        const sCar = tr.centerS + tr.routeDir * (halfSpanM - ci * carSpacingM);
+        const pMid = this.trainSim.sampleRouteRailPoint(tr, sCar, trackSpacing, WORLD_SCALE);
+        const pBack = this.trainSim.sampleRouteRailPoint(tr, sCar - tr.routeDir * 3.0, trackSpacing, WORLD_SCALE);
+        const pFwd = this.trainSim.sampleRouteRailPoint(tr, sCar + tr.routeDir * 3.0, trackSpacing, WORLD_SCALE);
 
-        const nx = -s.tz;
-        const nz = s.tx;
-        const latUnits = tr.currentLane * trackSpacing;
-        const wx = s.x * WORLD_SCALE + nx * latUnits;
-        const wz = s.z * WORLD_SCALE + nz * latUnits;
+        const hdx = pFwd.wx - pBack.wx;
+        const hdz = pFwd.wz - pBack.wz;
 
         car.visible = true;
-        car.position.set(wx, 0, wz);
+        car.position.set(pMid.wx, 0, pMid.wz);
         car.scale.set(carWidthUnits, 1, carWidthUnits);
-        car.rotation.y = Math.atan2(s.tx * tr.dir, s.tz * tr.dir);
+        car.rotation.y = Math.atan2(hdx, hdz);
 
         if (ci === 0) {
-          tr.headWorld.x = wx;
+          headInTunnel = pMid.struct === 'tunnel';
+          const hLen = Math.hypot(hdx, hdz) || 1;
+          tr.headWorld.x = pMid.wx;
           tr.headWorld.y = 0;
-          tr.headWorld.z = wz;
-          tr.headWorld.tx = s.tx * tr.dir;
-          tr.headWorld.tz = s.tz * tr.dir;
+          tr.headWorld.z = pMid.wz;
+          tr.headWorld.tx = hdx / hLen;
+          tr.headWorld.tz = hdz / hLen;
         }
       }
 
-      const targetOpacity = tr.inTunnel ? 0.34 : 0.98;
+      const targetOpacity = headInTunnel ? 0.34 : 0.98;
       for (const m of tv.materials) m.opacity = targetOpacity;
 
       const isFollowed = this.followedTrainId === tr.id;

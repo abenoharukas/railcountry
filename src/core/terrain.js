@@ -284,9 +284,10 @@ export class TerrainSystem {
 
             const dist = Math.hypot(dc, dr);
             const nh = this.elevation[nid];
-            // Bias slightly downhill + momentum so rivers meander naturally
+            // Forbid sharp >75-deg turns so rivers never zig-zag or spiral in triangles on flat coastal plains!
             const dot = (dc * prevDx + dr * prevDy) / (dist || 1);
-            const score = (nh - curH) / dist - dot * 1.4;
+            if (step > 0 && dot < 0.25) continue;
+            const score = (nh - curH) / dist - dot * 1.8;
             if (score < bestScore) {
               bestScore = score;
               nextC = nc;
@@ -394,7 +395,28 @@ export class TerrainSystem {
       }
 
       if (worldPts.length >= 4) {
-        this.rivers.push(worldPts);
+        // 2 passes of Chaikin corner-rounding so 2D vector rivers form natural smooth meanders
+        let smoothedRiver = worldPts;
+        for (let pass = 0; pass < 2; pass++) {
+          const nextPts = [smoothedRiver[0]];
+          for (let k = 0; k < smoothedRiver.length - 1; k++) {
+            const p0 = smoothedRiver[k];
+            const p1 = smoothedRiver[k + 1];
+            nextPts.push({
+              x: p0.x * 0.75 + p1.x * 0.25,
+              z: p0.z * 0.75 + p1.z * 0.25,
+              flux: p0.flux * 0.75 + p1.flux * 0.25
+            });
+            nextPts.push({
+              x: p0.x * 0.25 + p1.x * 0.75,
+              z: p0.z * 0.25 + p1.z * 0.75,
+              flux: p0.flux * 0.25 + p1.flux * 0.75
+            });
+          }
+          nextPts.push(smoothedRiver[smoothedRiver.length - 1]);
+          smoothedRiver = nextPts;
+        }
+        this.rivers.push(smoothedRiver);
       }
     }
   }

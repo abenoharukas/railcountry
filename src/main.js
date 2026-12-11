@@ -320,7 +320,7 @@ class RailCountryApp {
     document.getElementById('hud-train-no').textContent = tr.trainNo;
     document.getElementById('hud-train-no').className = `hud-train-no cls-${tr.cls.code}`;
     document.getElementById('hud-train-type').textContent = `${tr.cls.typeName} (${tr.cls.carCount}节编组)`;
-    document.getElementById('hud-train-line').textContent = `${tr.line.name} · ${tr.line.fullTitle}`;
+    document.getElementById('hud-train-line').textContent = `${tr.routeTitle || tr.line.fullTitle} · 当前 ${tr.line.name}`;
     document.getElementById('hud-speed-val').textContent = String(Math.round(tr.speedKmh));
     document.getElementById('hud-status').textContent = tr.statusText;
   }
@@ -338,8 +338,10 @@ class RailCountryApp {
         if (!tr) return;
         const spdEl = card.querySelector('.js-tr-spd');
         const stEl = card.querySelector('.js-tr-status');
+        const epEl = card.querySelector('.js-tr-route');
         if (spdEl) spdEl.textContent = `${Math.round(tr.speedKmh)} km/h`;
         if (stEl) stEl.textContent = tr.statusText;
+        if (epEl) epEl.textContent = `${tr.routeTitle || tr.line.fullTitle} · 当前 ${tr.line.name}`;
       });
     }
   }
@@ -513,7 +515,7 @@ class RailCountryApp {
           <span class="corr-name"><b class="tr-inline-badge cls-${tr.cls.code}">${tr.trainNo}</b> ${tr.cls.typeName} (${tr.cls.carCount}辆)</span>
           <span class="mono-val js-tr-spd">${Math.round(tr.speedKmh)} km/h</span>
         </div>
-        <div class="corr-endpoints">${tr.line.name} · ${tr.line.fullTitle}</div>
+        <div class="corr-endpoints js-tr-route">${tr.routeTitle || tr.line.fullTitle} · 当前 ${tr.line.name}</div>
         <div class="corr-meta" style="justify-content: space-between; align-items: center;">
           <span class="js-tr-status">${tr.statusText}</span>
           <span class="follow-link">点击镜头跟车 →</span>

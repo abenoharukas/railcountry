@@ -1,5 +1,5 @@
-// Realistic Railway Train Physics, Multi-Car Consists, Block Signaling,
-// Station Platform Dwell & Single-Track Passing Siding Meet Operations
+// Realistic Multi-Corridor Through-Running Train Operations,
+// Per-Car Spatial Turnout/Crossover Rail Following, Block Signaling & Single-Track Siding Meets
 
 export const TRAIN_CLASSES = {
   express_emu: {
@@ -8,12 +8,13 @@ export const TRAIN_CLASSES = {
     typeName: '特快动车组',
     carCount: 8,
     maxSpeedKmh: 205,
-    accelKmhPerSec: 42,   // simulation-scaled acceleration
+    accelKmhPerSec: 42,
     brakeKmhPerSec: 58,
     bodyColor: 0xf4f2ec,
     stripeColor: 0xc93829,
     roofColor: 0x69757d,
-    isFreight: false
+    isFreight: false,
+    expressSkipMinor: true
   },
   intercity: {
     code: 'intercity',
@@ -26,7 +27,8 @@ export const TRAIN_CLASSES = {
     bodyColor: 0x24567e,
     stripeColor: 0xf0eadc,
     roofColor: 0x4b5a66,
-    isFreight: false
+    isFreight: false,
+    expressSkipMinor: false
   },
   freight: {
     code: 'freight',
@@ -36,11 +38,12 @@ export const TRAIN_CLASSES = {
     maxSpeedKmh: 96,
     accelKmhPerSec: 19,
     brakeKmhPerSec: 32,
-    bodyColor: 0xd46524, // Locomotive high-vis orange
+    bodyColor: 0xd46524,
     stripeColor: 0x222c33,
     roofColor: 0x37424a,
     wagonColors: [0x8c3b2b, 0x2e5b70, 0x4f6b46, 0xb58126, 0x5c6670],
-    isFreight: true
+    isFreight: true,
+    expressSkipMinor: true
   },
   regional_dmu: {
     code: 'regional_dmu',
@@ -53,99 +56,302 @@ export const TRAIN_CLASSES = {
     bodyColor: 0x296b5f,
     stripeColor: 0xe8b954,
     roofColor: 0x4d5b59,
-    isFreight: false
+    isFreight: false,
+    expressSkipMinor: false
   }
 };
 
+// Exact throat geometry constants shared 1-to-1 with RailwayScene 2D turnout/crossover renderer
+export const THROAT_XOVER_START_M = 175;
+export const THROAT_XOVER_END_M = 365;
+export const SINGLE_PLAT_END_M = 150;
+export const SINGLE_TURNOUT_END_M = 290;
+export const SIDING_HALF_LEN_M = 300; // Matches +-4 stakes * 75m = 300m in RailwayScene
+
+function smooth01(t) {
+  const c = t < 0 ? 0 : t > 1 ? 1 : t;
+  return c * c * (3 - 2 * c);
+}
+
 export class TrainSimulator {
   constructor() {
+    this.routes = [];
     this.trains = [];
-    this.simTimeMultiplier = 10.5; // Converts real km/h into crisp regional sandbox motion
+    this.simTimeMultiplier = 10.5;
   }
 
   /**
-   * Spawn realistic scheduled train fleet across all built corridors
+   * Build multi-corridor C1 through-running railway routes (贯通交路) so trains run continuously
+   * across intermediate stations instead of reversing at every station, and only turn back at
+   * true route terminals via physical station-throat crossovers.
+   * @param {Array} lines
+   */
+  _buildThroughRoutes(lines) {
+    const validIndices = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].stakes && lines[i].stakes.length >= 5) {
+        validIndices.push(i);
+      }
+    }
+    if (validIndices.length === 0) return [];
+
+    // Build station incidence lookup with throat signs (+1 / -1)
+    const byStation = new Map();
+    const addInc = (st, li, dir, throatSign) => {
+      if (!byStation.has(st.id)) byStation.set(st.id, []);
+      byStation.get(st.id).push({
+        lineIndex: li,
+        line: lines[li],
+        dir, // +1 means leaving st toward other end; -1 means leaving toStation toward fromStation
+        throatSign,
+        flow: lines[li].flow || 10,
+        tc: lines[li].trackSpec.trackCount
+      });
+    };
+
+    for (const li of validIndices) {
+      const l = lines[li];
+      addInc(l.fromStation, li, +1, l.throatSignA);
+      addInc(l.toStation, li, -1, l.throatSignB);
+    }
+
+    // Sort valid corridors by traffic flow descending so trunk corridors form long main-line routes first
+    const sortedSeeds = [...validIndices].sort((a, b) => (lines[b].flow || 0) - (lines[a].flow || 0));
+    const covered = new Set();
+    const routes = [];
+
+    const makeLegObj = (li, dir) => {
+      const l = lines[li];
+      const lenM = l.stakes[l.stakes.length - 1].distM;
+      return {
+        lineIndex: li,
+        line: l,
+        dir,
+        lengthM: lenM,
+        trackCount: l.trackSpec.trackCount,
+        startStation: dir === 1 ? l.fromStation : l.toStation,
+        endStation: dir === 1 ? l.toStation : l.fromStation,
+        leaveThroat: dir === 1 ? l.throatSignA : l.throatSignB,
+        arriveThroat: dir === 1 ? l.throatSignB : l.throatSignA
+      };
+    };
+
+    const pickContinuation = (station, requiredLeaveThroat, refTc, usedStations, usedLines, preferUncovered) => {
+      const cands = byStation.get(station.id) || [];
+      let best = null;
+      let bestScore = -Infinity;
+      for (const c of cands) {
+        if (c.throatSign !== requiredLeaveThroat) continue; // Must exit OPPOSITE throat for 0-deg C1 through-running!
+        if (usedLines.has(c.lineIndex)) continue;
+        const nextSt = c.dir === 1 ? c.line.toStation : c.line.fromStation;
+        if (usedStations.has(nextSt.id)) continue;
+
+        const isNew = !covered.has(c.lineIndex);
+        // Prefer matching track hierarchy & high traffic flow
+        const tcDiff = Math.abs(c.tc - refTc);
+        let score = c.flow * 1.2 - tcDiff * 18;
+        if (preferUncovered && isNew) score += 220;
+        if (!isNew) score -= 45;
+
+        if (score > bestScore) {
+          bestScore = score;
+          best = c;
+        }
+      }
+      return best;
+    };
+
+    for (const seedLi of sortedSeeds) {
+      if (covered.has(seedLi)) continue;
+
+      const seedLeg = makeLegObj(seedLi, +1);
+      const chain = [seedLeg];
+      const usedLines = new Set([seedLi]);
+      const usedStations = new Set([seedLeg.startStation.id, seedLeg.endStation.id]);
+      const isBranchSeed = routes.length > 0;
+      let sharedBorrowed = 0;
+      const maxBorrowed = isBranchSeed ? 2 : 0; // Let branch lines run 1-2 hops through hubs into major cities!
+
+      // Extend forward from chain tail
+      while (chain.length < 7) {
+        const tail = chain[chain.length - 1];
+        const reqLeave = -tail.arriveThroat;
+        const next = pickContinuation(tail.endStation, reqLeave, tail.trackCount, usedStations, usedLines, true);
+        if (!next) break;
+        if (covered.has(next.lineIndex)) {
+          if (sharedBorrowed >= maxBorrowed) break;
+          sharedBorrowed++;
+        }
+        const nextLeg = makeLegObj(next.lineIndex, next.dir);
+        chain.push(nextLeg);
+        usedLines.add(next.lineIndex);
+        usedStations.add(nextLeg.endStation.id);
+      }
+
+      // Extend backward from chain head
+      while (chain.length < 7) {
+        const head = chain[0];
+        // Coming into head.startStation from backward leg means backward leg arrives on -head.leaveThroat!
+        // Equivalently, leaving head.startStation backward uses throat -head.leaveThroat.
+        const reqBackwardLeave = -head.leaveThroat;
+        const prev = pickContinuation(head.startStation, reqBackwardLeave, head.trackCount, usedStations, usedLines, true);
+        if (!prev) break;
+        if (covered.has(prev.lineIndex)) {
+          if (sharedBorrowed >= maxBorrowed) break;
+          sharedBorrowed++;
+        }
+        // Reverse prev so it travels INTO head.startStation!
+        const prevLeg = makeLegObj(prev.lineIndex, -prev.dir);
+        chain.unshift(prevLeg);
+        usedLines.add(prev.lineIndex);
+        usedStations.add(prevLeg.startStation.id);
+      }
+
+      // Finalize cumulative distances along this continuous C1 route
+      let cumS = 0;
+      const stations = [chain[0].startStation];
+      const stationS = [0];
+      let maxTc = 1;
+      let minTc = 4;
+
+      chain.forEach((leg, idx) => {
+        leg.legIndex = idx;
+        leg.startS = cumS;
+        cumS += leg.lengthM;
+        leg.endS = cumS;
+        stations.push(leg.endStation);
+        stationS.push(cumS);
+        if (leg.trackCount > maxTc) maxTc = leg.trackCount;
+        if (leg.trackCount < minTc) minTc = leg.trackCount;
+        covered.add(leg.lineIndex);
+      });
+
+      const originSt = stations[0];
+      const destSt = stations[stations.length - 1];
+      const stopCountLabel = stations.length > 2 ? ` (${stations.length}站贯通)` : '';
+
+      routes.push({
+        id: `RT-${String(routes.length + 1).padStart(2, '0')}`,
+        legs: chain,
+        stations,
+        stationS,
+        totalM: cumS,
+        maxTrackCount: maxTc,
+        minTrackCount: minTc,
+        originStation: originSt,
+        destStation: destSt,
+        routeTitle: `${originSt.name} ⇄ ${destSt.name}${stopCountLabel}`
+      });
+    }
+
+    return routes;
+  }
+
+  /**
+   * Spawn realistic scheduled train fleet operating on through-running multi-corridor routes
    * @param {Array} lines
    */
   buildFleet(lines) {
     this.trains = [];
+    this.routes = this._buildThroughRoutes(lines);
     let serialNum = 101;
 
-    for (let li = 0; li < lines.length; li++) {
-      const line = lines[li];
-      if (!line.stakes || line.stakes.length < 5) continue;
+    for (let ri = 0; ri < this.routes.length; ri++) {
+      const route = this.routes[ri];
+      const totalM = route.totalM;
+      if (totalM < 1500) continue;
 
-      const totalM = line.stakes[line.stakes.length - 1].distM;
-      const tc = line.trackSpec.trackCount;
-      const isLongLine = totalM >= 18000;
+      const maxTc = route.maxTrackCount;
+      const minTc = route.minTrackCount;
+      const nLegs = route.legs.length;
 
-      const addTrain = (clsCode, trackSlot, laneBase, dir, phase, roleNote = '') => {
+      const addRouteTrain = (clsCode, preferredAbsLane, routeDir, phase, roleNote = '') => {
         const cls = TRAIN_CLASSES[clsCode];
         const codeNum = serialNum++;
         const trainNo = `${cls.prefix}${codeNum}`;
-        this.trains.push({
+        const centerS = Math.max(420, Math.min(totalM - 420, phase * totalM));
+
+        const stopIndices = this._buildStopSchedule(route, cls);
+        const nextStopIdx = this._findNextStopIndex(route, stopIndices, centerS, routeDir);
+        const legInfo = this._locateLeg(route, centerS);
+
+        const tr = {
           id: `TR-${trainNo}`,
           trainNo,
-          lineIndex: li,
-          lineId: line.id,
-          line,
+          route,
+          routeTitle: route.routeTitle,
           cls,
           roleNote: roleNote || cls.typeName,
-          trackSlot,          // logical track lane name
-          laneBase,           // dimensionless track lane index (-1.5, -0.5, +0.5, +1.5 | -0.5, +0.5 | 0)
-          currentLane: laneBase,
-          dir,                // +1 (fromStation -> toStation) | -1 (toStation -> fromStation)
-          posM: Math.max(120, Math.min(totalM - 120, phase * totalM)),
-          totalM,
-          speedKmh: cls.maxSpeedKmh * 0.65,
+          preferredAbsLane, // 0.5 (main/inner express) | 1.5 (quad outer slow/freight)
+          routeDir,         // +1 (origin -> dest) | -1 (dest -> origin)
+          centerS,
+          visualHalfSpanM: 60,
+          stopIndices,
+          nextStopIdx,
+          turnback: null,   // Active physical throat crossover state right after terminal cab reversal
+          // Corridor-level synced properties for UI & block signaling
+          lineIndex: legInfo.leg.lineIndex,
+          lineId: legInfo.leg.line.id,
+          line: legInfo.leg.line,
+          posM: legInfo.lineDistM,
+          totalM: legInfo.leg.lengthM,
+          dir: legInfo.leg.dir * routeDir,
+          trackSlot: 'main',
+          speedKmh: cls.maxSpeedKmh * 0.68,
           targetSpeedKmh: cls.maxSpeedKmh,
-          state: 'cruising',  // 'cruising' | 'braking' | 'dwelling' | 'siding_wait'
+          state: 'cruising',
           dwellTimer: 0,
+          dwellIsTerminal: false,
+          dwellStationName: '',
           inTunnel: false,
           onBridge: false,
           statusText: '区间巡航',
           headWorld: { x: 0, y: 0, z: 0, tx: 1, tz: 0 }
-        });
+        };
+        this._syncCorridorState(tr);
+        this.trains.push(tr);
       };
 
-      if (tc === 4) {
-        // QUADRUPLE TRACK (复复线 4轨):
-        // Lanes: -1.5 (Outer Up), -0.5 (Inner Express Up), +0.5 (Inner Express Down), +1.5 (Outer Down)
-        addTrain('express_emu', 'inner_up', -0.5, +1, 0.14, '快线特快');
-        addTrain('express_emu', 'inner_dn', +0.5, -1, 0.72, '快线特快');
-        addTrain('intercity', 'outer_up', -1.5, +1, 0.48, '慢线城际');
-        addTrain('freight', 'outer_dn', +1.5, -1, 0.32, '慢线货列');
+      const hasPort = route.stations.some(
+        st => st.archetype === 'port' || st.archetype === 'estuary_metro'
+      );
 
-        if (isLongLine) {
-          addTrain('express_emu', 'inner_up', -0.5, +1, 0.64, '快线特快');
-          addTrain('freight', 'outer_up', -1.5, +1, 0.86, '慢线货列');
+      if (maxTc === 4) {
+        // Quadruple-track trunk route: Inner fast G trains (0.5) + Outer slow D/Freight trains (1.5)
+        addRouteTrain('express_emu', 0.5, +1, 0.16, '快线贯通特快');
+        addRouteTrain('express_emu', 0.5, -1, 0.74, '快线贯通特快');
+        addRouteTrain('intercity', 1.5, +1, 0.46, '慢线站站停');
+        addRouteTrain('freight', 1.5, -1, 0.34, '干线重载货列');
+
+        if (totalM >= 34000) {
+          addRouteTrain('express_emu', 0.5, +1, 0.66, '快线贯通特快');
+          addRouteTrain('intercity', 1.5, -1, 0.84, '慢线城际');
         }
-      } else if (tc === 2) {
-        // DOUBLE TRACK (复线 2轨): Lanes -0.5 (Up), +0.5 (Down)
-        const hasPort =
-          line.fromStation.archetype === 'port' ||
-          line.toStation.archetype === 'port' ||
-          line.fromStation.archetype === 'estuary_metro' ||
-          line.toStation.archetype === 'estuary_metro';
+        if (totalM >= 58000) {
+          addRouteTrain('express_emu', 0.5, -1, 0.24, '快线贯通特快');
+          addRouteTrain('freight', 1.5, +1, 0.88, '干线重载货列');
+        }
+      } else if (maxTc === 2 && minTc >= 2) {
+        // Pure Double-track regional route
+        addRouteTrain('intercity', 0.5, +1, 0.20, '复线贯通城际');
+        addRouteTrain(hasPort ? 'freight' : 'intercity', 0.5, -1, 0.76, hasPort ? '临港货运列' : '复线贯通城际');
 
-        addTrain('intercity', 'up', -0.5, +1, 0.18);
-        addTrain(hasPort ? 'freight' : 'intercity', 'dn', +0.5, -1, 0.76);
-
-        if (isLongLine) {
-          addTrain('express_emu', 'up', -0.5, +1, 0.68);
-          addTrain('intercity', 'dn', +0.5, -1, 0.26);
+        if (totalM >= 28000 || nLegs >= 2) {
+          addRouteTrain('express_emu', 0.5, +1, 0.68, '直通动车组');
+          addRouteTrain('intercity', 0.5, -1, 0.30, '复线贯通城际');
         }
       } else {
-        // SINGLE TRACK (单线 1轨): Lane 0.0 (diverges to +1.15 on passing sidings!)
-        // If passing sidings exist, operate BOTH Upbound & Downbound trains meeting at passing sidings!
-        const isMountain = line.fromStation.elevation > 150 || line.toStation.elevation > 150;
-        const primaryType = isMountain ? 'regional_dmu' : 'intercity';
-        if (line.passingSidings && line.passingSidings.length > 0) {
-          const firstSidingRatio = (line.passingSidings[0].distKm * 1000) / totalM;
-          addTrain(primaryType, 'single', 0.0, +1, Math.max(0.08, firstSidingRatio - 0.18));
-          addTrain(isMountain ? 'freight' : 'regional_dmu', 'single', 0.0, -1, Math.min(0.92, firstSidingRatio + 0.22));
-        } else {
-          addTrain(primaryType, 'single', 0.0, +1, (li * 0.29) % 0.8 + 0.1);
+        // Single-track or Mixed Double+Single branch through-route
+        const isMountain = route.stations.some(st => st.elevation > 155);
+        const primaryCls = isMountain ? 'regional_dmu' : 'intercity';
+        addRouteTrain(primaryCls, 0.5, +1, 0.24, '支线直通列');
+
+        // Spawn opposing train if route has passing sidings or >=2 stations (since stations have 2-track passing loops!)
+        const hasPassing =
+          nLegs >= 2 ||
+          route.legs.some(l => l.trackCount >= 2 || (l.line.passingSidings && l.line.passingSidings.length > 0));
+        if (hasPassing) {
+          addRouteTrain(isMountain ? 'freight' : 'regional_dmu', 0.5, -1, 0.76, '支线交会列');
         }
       }
     }
@@ -153,15 +359,254 @@ export class TrainSimulator {
     return this.trains;
   }
 
+  _buildStopSchedule(route, cls) {
+    const lastIdx = route.stations.length - 1;
+    if (cls.isFreight) {
+      // Heavy freight runs non-stop between route terminals (except signal/passing waits)
+      return [0, lastIdx];
+    }
+    if (cls.expressSkipMinor && route.stations.length >= 4) {
+      // Express G-trains stop at terminals & major hubs, bypassing small 2nd-class towns at speed!
+      const stops = [0];
+      for (let i = 1; i < lastIdx; i++) {
+        const st = route.stations[i];
+        if (st.tier === '特等枢纽' || st.tier === '一等干线站') {
+          stops.push(i);
+        }
+      }
+      stops.push(lastIdx);
+      return stops;
+    }
+    return route.stations.map((_, idx) => idx);
+  }
+
+  _findNextStopIndex(route, stopIndices, centerS, routeDir) {
+    if (routeDir === 1) {
+      for (let i = 0; i < stopIndices.length; i++) {
+        const si = stopIndices[i];
+        if (route.stationS[si] > centerS + 15) return si;
+      }
+      return route.stations.length - 1;
+    } else {
+      for (let i = stopIndices.length - 1; i >= 0; i--) {
+        const si = stopIndices[i];
+        if (route.stationS[si] < centerS - 15) return si;
+      }
+      return 0;
+    }
+  }
+
+  _locateLeg(route, sVal) {
+    const legs = route.legs;
+    if (sVal <= 0) {
+      const l0 = legs[0];
+      return {
+        legIdx: 0,
+        leg: l0,
+        sInLeg: sVal, // negative on origin terminal stub track!
+        lineDistM: l0.dir === 1 ? sVal : l0.lengthM - sVal
+      };
+    }
+    if (sVal >= route.totalM) {
+      const lastIdx = legs.length - 1;
+      const lEnd = legs[lastIdx];
+      const over = sVal - route.totalM;
+      return {
+        legIdx: lastIdx,
+        leg: lEnd,
+        sInLeg: lEnd.lengthM + over, // > lengthM on destination terminal stub track!
+        lineDistM: lEnd.dir === 1 ? lEnd.lengthM + over : -over
+      };
+    }
+
+    for (let i = 0; i < legs.length; i++) {
+      const leg = legs[i];
+      if (sVal <= leg.endS || i === legs.length - 1) {
+        const sInLeg = sVal - leg.startS;
+        const lineDistM = leg.dir === 1 ? sInLeg : leg.lengthM - sInLeg;
+        return { legIdx: i, leg, sInLeg, lineDistM };
+      }
+    }
+    const l0 = legs[0];
+    return { legIdx: 0, leg: l0, sInLeg: 0, lineDistM: 0 };
+  }
+
+  _computeCruisingLaneAtS(tr, sRoute, effectiveRouteDir) {
+    const route = tr.route;
+    const { legIdx, leg, sInLeg, lineDistM } = this._locateLeg(route, sRoute);
+    const tc = leg.trackCount;
+    const baseSign = effectiveRouteDir === 1 ? -1 : 1;
+
+    if (tc === 1) {
+      const dStart = Math.max(0, sInLeg);
+      const dEnd = Math.max(0, leg.lengthM - sInLeg);
+      const dNearStation = Math.min(dStart, dEnd);
+
+      if (dNearStation <= SINGLE_PLAT_END_M) {
+        return baseSign * 0.5;
+      } else if (dNearStation < SINGLE_TURNOUT_END_M) {
+        const u = (dNearStation - SINGLE_PLAT_END_M) / (SINGLE_TURNOUT_END_M - SINGLE_PLAT_END_M);
+        return baseSign * 0.5 * (1 - smooth01(u));
+      } else {
+        const lineTravelDir = leg.dir * effectiveRouteDir;
+        const sidings = leg.line.passingSidings;
+        if (lineTravelDir === -1 && sidings && sidings.length > 0) {
+          for (let i = 0; i < sidings.length; i++) {
+            const sM = sidings[i].distKm * 1000;
+            const diff = lineDistM - (sM - SIDING_HALF_LEN_M);
+            if (diff >= 0 && diff <= SIDING_HALF_LEN_M * 2) {
+              const t = diff / (SIDING_HALF_LEN_M * 2);
+              const env = Math.sin(t * Math.PI);
+              return 1.15 * Math.min(1, env * 1.65) * leg.dir;
+            }
+          }
+        }
+        return 0.0;
+      }
+    } else if (tc === 2) {
+      return baseSign * 0.5;
+    } else {
+      if (tr.preferredAbsLane <= 0.5) {
+        return baseSign * 0.5;
+      }
+      let absLane = 1.5;
+      const dStart = Math.max(0, sInLeg);
+      const dEnd = Math.max(0, leg.lengthM - sInLeg);
+      const taperAtStart = legIdx === 0 || route.legs[legIdx - 1].trackCount < 4;
+      const taperAtEnd = legIdx === route.legs.length - 1 || route.legs[legIdx + 1].trackCount < 4;
+
+      if (taperAtStart && dStart < THROAT_XOVER_END_M) {
+        const u = (dStart - THROAT_XOVER_START_M) / (THROAT_XOVER_END_M - THROAT_XOVER_START_M);
+        absLane = Math.min(absLane, 0.5 + 1.0 * smooth01(u));
+      }
+      if (taperAtEnd && dEnd < THROAT_XOVER_END_M) {
+        const u = (dEnd - THROAT_XOVER_START_M) / (THROAT_XOVER_END_M - THROAT_XOVER_START_M);
+        absLane = Math.min(absLane, 0.5 + 1.0 * smooth01(u));
+      }
+      return baseSign * absLane;
+    }
+  }
+
   /**
-   * Step train kinematics, station stops, grade resistance, block headway & single-track siding meets
-   * @param {number} dt - frame delta seconds
-   * @param {function} isLineBuiltFn - (lineIndex) => boolean
+   * Deterministic spatial track lane function `routeLane(s)` matching all rendered 2D rails,
+   * station 2-track passing loops, 4-to-2 turnouts, mid-line passing sidings & terminal crossovers!
+   */
+  computeRouteLaneAtS(tr, sRoute) {
+    const cruisingLane = this._computeCruisingLaneAtS(tr, sRoute, tr.routeDir);
+
+    if (tr.turnback) {
+      const route = tr.route;
+      const dFromTerm = tr.turnback.end === 'start' ? sRoute : route.totalM - sRoute;
+      const termTc =
+        tr.turnback.end === 'start'
+          ? route.legs[0].trackCount
+          : route.legs[route.legs.length - 1].trackCount;
+
+      const baseStart = termTc === 1 ? SINGLE_PLAT_END_M : THROAT_XOVER_START_M;
+      const spanLen = termTc === 1
+        ? SINGLE_TURNOUT_END_M - SINGLE_PLAT_END_M
+        : THROAT_XOVER_END_M - THROAT_XOVER_START_M;
+
+      const x0 = Math.max(baseStart, tr.turnback.minStartD);
+      const x1 = x0 + spanLen;
+
+      if (dFromTerm < x1) {
+        const inboundLane = this._computeCruisingLaneAtS(tr, sRoute, -tr.routeDir);
+        if (dFromTerm <= x0) return inboundLane;
+        const sm = smooth01((dFromTerm - x0) / (x1 - x0));
+        return inboundLane + (cruisingLane - inboundLane) * sm;
+      }
+    }
+
+    return cruisingLane;
+  }
+
+  /**
+   * Sample exact 2D world position on the rail for any longitudinal car coordinate `sRoute`
+   * (including negative / >totalM terminal platform stub extensions!)
+   */
+  sampleRouteRailPoint(tr, sRoute, trackSpacingUnits, worldScale) {
+    const route = tr.route;
+    const { leg, lineDistM } = this._locateLeg(route, sRoute);
+    const stakes = leg.line.stakes;
+    const lineLen = stakes[stakes.length - 1].distM;
+
+    let x, z, tx, tz, struct;
+    if (lineDistM < 0) {
+      const s0 = stakes[0];
+      const tLen = Math.hypot(s0.tx, s0.tz) || 1;
+      tx = s0.tx / tLen;
+      tz = s0.tz / tLen;
+      x = s0.x + tx * lineDistM;
+      z = s0.z + tz * lineDistM;
+      struct = 'ground';
+    } else if (lineDistM > lineLen) {
+      const sEnd = stakes[stakes.length - 1];
+      const tLen = Math.hypot(sEnd.tx, sEnd.tz) || 1;
+      tx = sEnd.tx / tLen;
+      tz = sEnd.tz / tLen;
+      const over = lineDistM - lineLen;
+      x = sEnd.x + tx * over;
+      z = sEnd.z + tz * over;
+      struct = 'ground';
+    } else {
+      const st = this.sampleStake(stakes, lineDistM);
+      const tLen = Math.hypot(st.tx, st.tz) || 1;
+      tx = st.tx / tLen;
+      tz = st.tz / tLen;
+      x = st.x;
+      z = st.z;
+      struct = st.struct;
+    }
+
+    // Route-oriented forward tangent & right-hand normal (100% C1 continuous across all through-stations!)
+    const rtx = tx * leg.dir;
+    const rtz = tz * leg.dir;
+    const rnx = -rtz;
+    const rnz = rtx;
+
+    const routeLane = this.computeRouteLaneAtS(tr, sRoute);
+    const latUnits = routeLane * trackSpacingUnits;
+
+    return {
+      wx: x * worldScale + rnx * latUnits,
+      wz: z * worldScale + rnz * latUnits,
+      rtx,
+      rtz,
+      routeLane,
+      struct
+    };
+  }
+
+  _syncCorridorState(tr) {
+    const info = this._locateLeg(tr.route, tr.centerS);
+    tr.lineIndex = info.leg.lineIndex;
+    tr.lineId = info.leg.line.id;
+    tr.line = info.leg.line;
+    tr.posM = Math.max(0, Math.min(info.leg.lengthM, info.lineDistM));
+    tr.totalM = info.leg.lengthM;
+    tr.dir = info.leg.dir * tr.routeDir;
+
+    const rLane = this.computeRouteLaneAtS(tr, tr.centerS);
+    const lineLane = rLane * info.leg.dir;
+    if (info.leg.trackCount === 1) {
+      tr.trackSlot = 'single';
+    } else {
+      const absSlot = Math.abs(lineLane) > 1.0 ? 'outer' : 'inner';
+      tr.trackSlot = `${absSlot}_${tr.dir === 1 ? 'up' : 'dn'}`;
+    }
+  }
+
+  /**
+   * Step train kinematics, through-station stops, terminal crossover turnbacks, grade limits & block signaling
+   * @param {number} dt
+   * @param {function} isLineBuiltFn
    */
   update(dt, isLineBuiltFn) {
-    // Group active trains by lineIndex for fast headway & single-track passing checks
+    // Sync active corridor occupancy map for block headway & single-track meet protection
     const byLine = new Map();
     for (const tr of this.trains) {
+      this._syncCorridorState(tr);
       if (isLineBuiltFn && !isLineBuiltFn(tr.lineIndex)) continue;
       if (!byLine.has(tr.lineIndex)) byLine.set(tr.lineIndex, []);
       byLine.get(tr.lineIndex).push(tr);
@@ -170,36 +615,60 @@ export class TrainSimulator {
     for (const tr of this.trains) {
       if (isLineBuiltFn && !isLineBuiltFn(tr.lineIndex)) continue;
 
-      // 1. Station platform dwell timer
+      const route = tr.route;
+
+      // Clear turnback state once the trailing car has completely exited the throat crossover zone
+      if (tr.turnback) {
+        const tailDistFromTerm =
+          tr.turnback.end === 'start'
+            ? tr.centerS - tr.visualHalfSpanM
+            : route.totalM - (tr.centerS + tr.visualHalfSpanM);
+        const clearDist = Math.max(THROAT_XOVER_END_M, tr.turnback.minStartD + 210) + 30;
+        if (tailDistFromTerm > clearDist) {
+          tr.turnback = null;
+        }
+      }
+
+      // 1. Station platform dwell (either intermediate through-stop OR terminal cab-reversal!)
       if (tr.state === 'dwelling') {
         tr.speedKmh = 0;
         tr.dwellTimer -= dt;
-        const atStation = tr.dir === 1 ? tr.line.toStation : tr.line.fromStation;
-        tr.statusText = `${atStation.name} 停站办客`;
+        tr.statusText = tr.dwellIsTerminal
+          ? `${tr.dwellStationName} 终到换端`
+          : `${tr.dwellStationName} 停站办客`;
 
         if (tr.dwellTimer <= 0) {
-          // Reverse direction at terminal & switch directional track on Double/Quadruple lines!
-          tr.dir = -tr.dir;
-          if (tr.line.trackSpec.trackCount >= 2) {
-            tr.laneBase = -tr.laneBase;
-            tr.currentLane = tr.laneBase;
-            if (tr.trackSlot.endsWith('_up')) tr.trackSlot = tr.trackSlot.replace('_up', '_dn');
-            else if (tr.trackSlot.endsWith('_dn')) tr.trackSlot = tr.trackSlot.replace('_dn', '_up');
-            else tr.trackSlot = tr.dir === 1 ? 'up' : 'dn';
+          if (tr.dwellIsTerminal) {
+            // TERMINAL TURNBACK (终到换端折返):
+            // Keep centerS & arriving platform track unchanged (0.000mm car jump!),
+            // flip routeDir (driver changes cab), and glide out via the station-throat crossover!
+            const arrivingLane = this.computeRouteLaneAtS(tr, tr.centerS);
+            const atStart = tr.centerS <= 50;
+            tr.turnback = {
+              end: atStart ? 'start' : 'end',
+              fromLane: arrivingLane,
+              // Guarantees zero lateral twitch even when zoomed out to 80km macro schematic scale!
+              minStartD: Math.max(0, tr.visualHalfSpanM + 12)
+            };
+            tr.routeDir = -tr.routeDir;
           }
+          // Advance target stop along routeDir (continuing straight through if intermediate station!)
+          tr.nextStopIdx = this._findNextStopIndex(route, tr.stopIndices, tr.centerS, tr.routeDir);
           tr.state = 'cruising';
+          this._syncCorridorState(tr);
         }
         continue;
       }
 
-      // 2. Sample local stake geometry (grade, curvature, tunnel/bridge)
-      const stake = this.sampleStake(tr.line.stakes, tr.posM);
+      // 2. Sample current corridor geometry (grade, curvature, tunnel/bridge)
+      const legInfo = this._locateLeg(route, tr.centerS);
+      const clampedLineDist = Math.max(0, Math.min(legInfo.leg.lengthM, legInfo.lineDistM));
+      const stake = this.sampleStake(legInfo.leg.line.stakes, clampedLineDist);
       tr.inTunnel = stake.struct === 'tunnel';
       tr.onBridge = stake.struct === 'bridge';
 
-      // Calculate physical max speed allowed by local mountain grade & horizontal curve radius
-      let localMaxKmh = tr.cls.maxSpeedKmh;
-      const signedGrade = stake.signedGradePermille * tr.dir; // >0 means climbing uphill!
+      let localMaxKmh = Math.min(tr.cls.maxSpeedKmh, legInfo.leg.line.trackSpec.designSpeedKmh * 1.08);
+      const signedGrade = stake.signedGradePermille * tr.dir;
       if (signedGrade > 5) {
         const gradeFactor = tr.cls.isFreight ? 1.85 : 0.95;
         localMaxKmh = Math.max(48, localMaxKmh - (signedGrade - 5) * gradeFactor);
@@ -208,29 +677,26 @@ export class TrainSimulator {
         const curveCap = Math.max(65, Math.sqrt(stake.curvatureRadiusM) * 5.2);
         localMaxKmh = Math.min(localMaxKmh, curveCap);
       }
+      // Realistic turnout speed limit (65-80 km/h) while traversing a terminal throat crossover!
+      if (tr.turnback) {
+        localMaxKmh = Math.min(localMaxKmh, 78);
+      }
 
-      // 3. Distance remaining to terminal station platform
-      const remDistM = tr.dir === 1 ? tr.totalM - tr.posM : tr.posM;
-
-      // 4. Check same-track headway & single-track passing siding meets!
+      // 3. Check block headway & single-track passing meets on the active corridor
       let signalTargetKmh = localMaxKmh;
-      let targetLane = tr.laneBase;
       let statusOverride = '';
-
       const peers = byLine.get(tr.lineIndex) || [];
-      if (tr.line.trackSpec.trackCount === 1) {
-        // Single-track passing siding logic!
-        const sidingInfo = this._evaluateSingleTrackSiding(tr, peers);
-        targetLane = sidingInfo.lane;
+
+      if (legInfo.leg.trackCount === 1) {
+        const sidingInfo = this._evaluateSingleTrackMeet(tr, legInfo, peers);
         if (sidingInfo.mustWait) {
           signalTargetKmh = 0;
-          statusOverride = `${sidingInfo.sidingLabel} 会让待避`;
-        } else if (sidingInfo.inSiding) {
-          signalTargetKmh = Math.min(signalTargetKmh, 65);
-          statusOverride = `${sidingInfo.sidingLabel} 侧线交会`;
+          statusOverride = `${sidingInfo.label} 会让待避`;
+        } else if (sidingInfo.inTurnout) {
+          signalTargetKmh = Math.min(signalTargetKmh, 68);
+          if (sidingInfo.label) statusOverride = `${sidingInfo.label} 侧线交会`;
         }
       } else {
-        // Multi-track same-lane block headway protection
         for (const other of peers) {
           if (other === tr || other.dir !== tr.dir || other.trackSlot !== tr.trackSlot) continue;
           const aheadM = (other.posM - tr.posM) * tr.dir;
@@ -244,51 +710,75 @@ export class TrainSimulator {
         }
       }
 
-      // Smoothly transition turnout lane offset (for single-track passing loops)
-      tr.currentLane += (targetLane - tr.currentLane) * Math.min(1, dt * 4.5);
+      // If next corridor ahead is still under progressive construction, hold cleanly at junction station
+      if (isLineBuiltFn) {
+        const nextLegIdx = legInfo.legIdx + tr.routeDir;
+        if (nextLegIdx >= 0 && nextLegIdx < route.legs.length) {
+          const nextLeg = route.legs[nextLegIdx];
+          if (!isLineBuiltFn(nextLeg.lineIndex)) {
+            const distToBoundary =
+              tr.routeDir === 1 ? legInfo.leg.endS - tr.centerS : tr.centerS - legInfo.leg.startS;
+            if (distToBoundary < 900) {
+              signalTargetKmh = Math.min(signalTargetKmh, Math.max(0, ((distToBoundary - 80) / 820) * 60));
+              statusOverride = '前方区间铺轨待命';
+            }
+          }
+        }
+      }
 
-      // 5. Terminal station braking curve: v^2 = 2 * a * d
-      // Convert simulation velocity: worldMps = (speedKmh / 3.6) * simTimeMultiplier
+      // 4. Braking curve toward upcoming scheduled station stop (centered right at station platform!)
+      const stopIdx = tr.nextStopIdx;
+      const stopS = route.stationS[stopIdx];
+      const stopSt = route.stations[stopIdx];
+      const isTerminalStop = stopIdx === 0 || stopIdx === route.stations.length - 1;
+      const remDistM = (stopS - tr.centerS) * tr.routeDir;
+
       const brakeWorldMps2 = (tr.cls.brakeKmhPerSec / 3.6) * this.simTimeMultiplier;
       const curWorldMps = (tr.speedKmh / 3.6) * this.simTimeMultiplier;
-      const neededBrakeDistM = (curWorldMps * curWorldMps) / (2 * brakeWorldMps2) + 85;
+      const neededBrakeDistM = (curWorldMps * curWorldMps) / (2 * brakeWorldMps2) + 65;
 
       if (remDistM <= neededBrakeDistM) {
         tr.state = 'braking';
-        const allowedWorldMps = Math.sqrt(Math.max(0, 2 * brakeWorldMps2 * Math.max(0, remDistM - 35)));
+        const allowedWorldMps = Math.sqrt(Math.max(0, 2 * brakeWorldMps2 * Math.max(0, remDistM)));
         const allowedKmh = (allowedWorldMps / this.simTimeMultiplier) * 3.6;
-        signalTargetKmh = Math.min(signalTargetKmh, Math.max(12, allowedKmh));
-        const destSt = tr.dir === 1 ? tr.line.toStation : tr.line.fromStation;
-        statusOverride = `${destSt.name} 进站制动`;
+        signalTargetKmh = Math.min(signalTargetKmh, Math.max(10, allowedKmh));
+        statusOverride = `${stopSt.name} ${isTerminalStop ? '终到进站' : '进站制动'}`;
       } else {
         tr.state = signalTargetKmh < 5 ? 'siding_wait' : 'cruising';
       }
 
       tr.targetSpeedKmh = signalTargetKmh;
 
-      // Integrate speed smoothly
       if (tr.speedKmh < tr.targetSpeedKmh) {
         tr.speedKmh = Math.min(tr.targetSpeedKmh, tr.speedKmh + tr.cls.accelKmhPerSec * dt);
       } else if (tr.speedKmh > tr.targetSpeedKmh) {
         tr.speedKmh = Math.max(tr.targetSpeedKmh, tr.speedKmh - tr.cls.brakeKmhPerSec * dt);
       }
 
-      // Advance train along track alignment
       const stepM = (tr.speedKmh / 3.6) * this.simTimeMultiplier * dt;
-      tr.posM += tr.dir * stepM;
+      tr.centerS += tr.routeDir * stepM;
 
-      // Check station arrival!
-      if ((tr.dir === 1 && tr.posM >= tr.totalM - 38) || (tr.dir === -1 && tr.posM <= 38)) {
-        tr.posM = tr.dir === 1 ? tr.totalM - 35 : 35;
+      // Check exact arrival at scheduled stop platform center
+      if ((stopS - tr.centerS) * tr.routeDir <= Math.max(4, stepM * 1.05)) {
+        tr.centerS = stopS;
         tr.speedKmh = 0;
         tr.state = 'dwelling';
-        tr.dwellTimer = 2.6 + (tr.cls.isFreight ? 1.4 : 0.6);
+        tr.dwellIsTerminal = isTerminalStop;
+        tr.dwellStationName = stopSt.name;
+        tr.dwellTimer = isTerminalStop
+          ? 2.8 + (tr.cls.isFreight ? 1.2 : 0.6)
+          : 1.7 + (tr.cls.isFreight ? 0.5 : 0.3);
+        this._syncCorridorState(tr);
         continue;
       }
 
-      // Compose live operational telemetry label
+      this._syncCorridorState(tr);
+
+      // 5. Live operational telemetry text
       if (statusOverride) {
         tr.statusText = statusOverride;
+      } else if (tr.turnback) {
+        tr.statusText = '咽喉渡线转轨中';
       } else if (tr.inTunnel) {
         tr.statusText = '穿山隧道运行';
       } else if (tr.onBridge) {
@@ -296,19 +786,50 @@ export class TrainSimulator {
       } else if (signedGrade > 10) {
         tr.statusText = `爬坡运行 (${signedGrade.toFixed(0)}‰)`;
       } else {
-        const destSt = tr.dir === 1 ? tr.line.toStation : tr.line.fromStation;
-        tr.statusText = `开往 ${destSt.name}`;
+        const finalDest = tr.routeDir === 1 ? route.destStation : route.originStation;
+        if (!isTerminalStop && stopSt.id !== finalDest.id) {
+          tr.statusText = `开往 ${finalDest.name} (前方 ${stopSt.name})`;
+        } else {
+          tr.statusText = `直达 ${finalDest.name}`;
+        }
       }
     }
   }
 
-  _evaluateSingleTrackSiding(tr, peers) {
-    const sidings = tr.line.passingSidings;
-    if (!sidings || sidings.length === 0) {
-      return { lane: 0, inSiding: false, mustWait: false, sidingLabel: '' };
+  _evaluateSingleTrackMeet(tr, legInfo, peers) {
+    const line = legInfo.leg.line;
+    const dStart = legInfo.sInLeg;
+    const dEnd = legInfo.leg.lengthM - legInfo.sInLeg;
+
+    // Check if an opposing train is on this single-track corridor ahead
+    let opposingNear = false;
+    for (const other of peers) {
+      if (other === tr || other.dir === tr.dir) continue;
+      const oncomingDist = (other.posM - tr.posM) * tr.dir;
+      if (oncomingDist > -260 && oncomingDist < 6000) {
+        opposingNear = true;
+        break;
+      }
     }
 
-    // Find nearest passing siding
+    // 1. Single-track station 2-track platform passing loop protection (hold at station exit signal if oncoming!)
+    if (dStart < SINGLE_PLAT_END_M && tr.routeDir === 1 && opposingNear) {
+      if (dStart > 25) {
+        return { mustWait: true, inTurnout: true, label: legInfo.leg.startStation.name };
+      }
+    }
+    if (dEnd < SINGLE_PLAT_END_M && tr.routeDir === -1 && opposingNear) {
+      if (dEnd > 25) {
+        return { mustWait: true, inTurnout: true, label: legInfo.leg.endStation.name };
+      }
+    }
+
+    // 2. Mid-corridor passing sidings (会让站)
+    const sidings = line.passingSidings;
+    if (!sidings || sidings.length === 0) {
+      return { mustWait: false, inTurnout: false, label: '' };
+    }
+
     let nearest = null;
     let bestDist = Infinity;
     for (const s of sidings) {
@@ -319,37 +840,16 @@ export class TrainSimulator {
         nearest = { ...s, sM };
       }
     }
-
-    if (!nearest) return { lane: 0, inSiding: false, mustWait: false, sidingLabel: '' };
-
-    // Convention on single-track passing loop: Downbound (dir === -1) takes lateral lane +1.15,
-    // Upbound (dir === +1) holds straight main lane 0.0!
-    const loopHalfLenM = 380;
-    const insideLoop = bestDist <= loopHalfLenM;
-    const lane = insideLoop && tr.dir === -1
-      ? 1.15 * Math.sin(((loopHalfLenM - bestDist) / loopHalfLenM) * (Math.PI * 0.5))
-      : 0.0;
-
-    // Check if an opposing train is approaching this siding within 5.5 km ahead!
-    let opposingNear = false;
-    for (const other of peers) {
-      if (other === tr || other.dir === tr.dir) continue;
-      const oncomingDist = (other.posM - tr.posM) * tr.dir;
-      if (oncomingDist > -250 && oncomingDist < 6200) {
-        opposingNear = true;
-        break;
-      }
+    if (!nearest || bestDist > SIDING_HALF_LEN_M) {
+      return { mustWait: false, inTurnout: false, label: '' };
     }
 
     const distPastCenter = (tr.posM - nearest.sM) * tr.dir;
-    const atExitSignal = distPastCenter > -60 && distPastCenter < 220;
-    const mustWait = insideLoop && atExitSignal && opposingNear;
-
+    const atExitSignal = distPastCenter > -50 && distPastCenter < 190;
     return {
-      lane: tr.dir === -1 && insideLoop ? Math.max(lane, 1.05) : 0.0,
-      inSiding: insideLoop && tr.dir === -1,
-      mustWait,
-      sidingLabel: nearest.label
+      mustWait: atExitSignal && opposingNear,
+      inTurnout: tr.dir === -1,
+      label: nearest.label
     };
   }
 
