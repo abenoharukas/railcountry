@@ -1,6 +1,10 @@
 import * as THREE from 'three';
 import { buildTopographicCanvas } from './mapTexture.js';
 import {
+  createArchitecturalGeometries,
+  createArchitecturalBuildingMaterial
+} from './archGeometries.js';
+import {
   TrainSimulator,
   THROAT_XOVER_START_M,
   THROAT_XOVER_END_M,
@@ -117,7 +121,7 @@ export class RailwayScene {
     // Shared GPU uniforms for perspective zoom-adaptive track & highway shaders
     this.sharedTanHalfFov = { value: Math.tan((this.fovDeg * 0.5) * DEG2RAD) };
     this.sharedViewportH = { value: 900 };
-    this.sharedFogColor = { value: new THREE.Color(0xd5e5f0) };
+    this.sharedFogColor = { value: new THREE.Color(0xeae3d9) };
 
     // Progressive automated construction animation state
     this.constructionSpeed = 3.5;
@@ -180,8 +184,8 @@ export class RailwayScene {
     this.sharedViewportH.value = h;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0xcfe1ee);
-    this.scene.fog = new THREE.FogExp2(0xd5e5f0, 0.00034);
+    this.scene.background = new THREE.Color(0xe8e1d6);
+    this.scene.fog = new THREE.FogExp2(0xeae3d9, 0.00032);
 
     this.camera = new THREE.PerspectiveCamera(this.fovDeg, aspect, 0.2, 3500);
     this._syncCameraTransform();
@@ -196,17 +200,17 @@ export class RailwayScene {
     this.container.appendChild(this.renderer.domElement);
     this.renderer.domElement.style.cursor = 'grab';
 
-    // Crisp Natural Daylight Illumination (Warm Sun + Cool Sky Hemisphere — Zero Bloom!)
-    const hemiLight = new THREE.HemisphereLight(0xf3f8ff, 0x9aa694, 1.18);
+    // Warm Sunlit Architectural Miniature Illumination (Golden Daylight + Soft Sky Bounce — Zero Bloom!)
+    const hemiLight = new THREE.HemisphereLight(0xf7f5f0, 0xb2aba0, 1.12);
     hemiLight.position.set(0, 300, 0);
     this.scene.add(hemiLight);
 
-    const sunLight = new THREE.DirectionalLight(0xfff6e8, 1.32);
-    sunLight.position.set(-280, 390, 220);
+    const sunLight = new THREE.DirectionalLight(0xfff5e4, 1.42);
+    sunLight.position.set(-290, 370, 230);
     this.scene.add(sunLight);
 
-    const fillLight = new THREE.DirectionalLight(0xd4e6f7, 0.42);
-    fillLight.position.set(240, 210, -260);
+    const fillLight = new THREE.DirectionalLight(0xdce7f2, 0.46);
+    fillLight.position.set(250, 220, -260);
     this.scene.add(fillLight);
 
     this.scene.add(this.frameGroup);
@@ -795,13 +799,13 @@ export class RailwayScene {
     const seaGeo = new THREE.PlaneGeometry(wUnits, hUnits, 1, 1);
     seaGeo.rotateX(-Math.PI / 2);
     const seaMat = new THREE.MeshPhongMaterial({
-      color: 0x7cb8de,
-      emissive: 0x163850,
-      emissiveIntensity: 0.16,
-      specular: 0xd9eeff,
-      shininess: 68,
+      color: 0x91bec7,
+      emissive: 0x1e464f,
+      emissiveIntensity: 0.12,
+      specular: 0xe6f2f5,
+      shininess: 54,
       transparent: true,
-      opacity: 0.72,
+      opacity: 0.76,
       depthWrite: false
     });
     this.seaMesh = new THREE.Mesh(seaGeo, seaMat);
@@ -1182,81 +1186,106 @@ export class RailwayScene {
       }
     }
 
-    // 5. 3D Extruded Architectural Buildings, Podium+Tower High-Rises & Station Terminals/Canopies!
+    // 5. 3D Sculpted Architectural Miniature City (European Classical + Modern Setback Skyscrapers + Pitched 一户建)
+    const archGeos = createArchitecturalGeometries();
     const unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
-    unitBoxGeo.translate(0, 0.5, 0); // Base anchored at y = 0 so scale.y grows upward cleanly!
+    unitBoxGeo.translate(0, 0.5, 0);
 
     const bldgList = urbanData.buildings || [];
     const stationStructList = urbanData.stationStructures || [];
 
-    // 5a. Main building volumes (houses, manshon apartments, commercial/office bases & harbor piers)
     if (bldgList.length > 0) {
-      const bldgMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
-      const bldgInst = new THREE.InstancedMesh(unitBoxGeo, bldgMat, bldgList.length);
-      const col = new THREE.Color();
+      const buckets = {};
+      for (const k of Object.keys(archGeos)) buckets[k] = [];
+      const pierItems = [];
 
-      const highRises = [];
       for (let i = 0; i < bldgList.length; i++) {
         const b = bldgList[i];
         const ux = b.x * WORLD_SCALE;
         const uz = b.z * WORLD_SCALE;
-        const isPier = b.category === 'pier';
-        const baseY = isPier ? 0.0 : Math.max(0.005, this._sampleTerrainMeshY(ux, uz));
+        if (b.category === 'pier') {
+          pierItems.push({ ux, uz, sw: b.w * WORLD_SCALE, sd: b.d * WORLD_SCALE, h: Math.max(0.04, b.h * BLDG_H_SCALE), rotY: b.angle, colorHex: b.colorHex });
+          continue;
+        }
+        const baseY = Math.max(0.005, this._sampleTerrainMeshY(ux, uz));
         const sw = b.w * WORLD_SCALE;
         const sd = b.d * WORLD_SCALE;
-        const fullH = Math.max(0.055, b.h * BLDG_H_SCALE);
-        // For high-rises, main instance is the wide commercial podium (38% height), topped by slender tower!
-        const podiumH = b.isHighRise ? Math.max(0.14, fullH * 0.36) : fullH;
+        const fullH = Math.max(0.058, b.h * BLDG_H_SCALE);
+        const rotY = b.angle + Math.PI * 0.5;
+        const shapeKey = archGeos[b.shape] ? b.shape : 'ikkodate_gable';
 
-        this._dummy.position.set(ux, baseY - 0.012, uz);
-        this._dummy.rotation.set(0, b.angle, 0);
-        this._dummy.scale.set(sw, podiumH + 0.012, sd);
-        this._dummy.updateMatrix();
-        bldgInst.setMatrixAt(i, this._dummy.matrix);
-
-        col.setHex(b.colorHex);
-        bldgInst.setColorAt(i, col);
-
-        if (b.isHighRise) {
-          highRises.push({ b, ux, uz, baseY, sw, sd, fullH });
-        }
+        buckets[shapeKey].push({
+          ux,
+          uz,
+          baseY,
+          sw,
+          sd,
+          h: fullH,
+          rotY,
+          colorHex: b.colorHex,
+          roofColorHex: b.roofColorHex ?? b.towerColorHex ?? 0x767f88
+        });
       }
-      if (bldgInst.instanceColor) bldgInst.instanceColor.needsUpdate = true;
-      this.urbanGroup.add(bldgInst);
 
-      // 5b. Slender High-Rise Upper Towers + Rooftop Mechanical Penthouse Crowns
-      if (highRises.length > 0) {
-        const towerMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
-        const towerInst = new THREE.InstancedMesh(unitBoxGeo, towerMat, highRises.length);
-        const tCol = new THREE.Color();
+      const archMat = createArchitecturalBuildingMaterial();
+      const wallCol = new THREE.Color();
+      const roofCol = new THREE.Color();
 
-        for (let i = 0; i < highRises.length; i++) {
-          const hr = highRises[i];
-          this._dummy.position.set(hr.ux, hr.baseY, hr.uz);
-          this._dummy.rotation.set(0, hr.b.angle, 0);
-          this._dummy.scale.set(hr.sw * 0.66, hr.fullH, hr.sd * 0.66);
+      for (const [key, items] of Object.entries(buckets)) {
+        if (items.length === 0) continue;
+        const geo = archGeos[key].clone();
+        const roofArr = new Float32Array(items.length * 3);
+        const inst = new THREE.InstancedMesh(geo, archMat, items.length);
+
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i];
+          this._dummy.position.set(it.ux, it.baseY - 0.012, it.uz);
+          this._dummy.rotation.set(0, it.rotY, 0);
+          this._dummy.scale.set(it.sw, it.h + 0.012, it.sd);
           this._dummy.updateMatrix();
-          towerInst.setMatrixAt(i, this._dummy.matrix);
+          inst.setMatrixAt(i, this._dummy.matrix);
 
-          tCol.setHex(hr.b.towerColorHex || hr.b.colorHex);
-          towerInst.setColorAt(i, tCol);
+          wallCol.setHex(it.colorHex);
+          inst.setColorAt(i, wallCol);
+
+          roofCol.setHex(it.roofColorHex);
+          roofArr[i * 3] = roofCol.r;
+          roofArr[i * 3 + 1] = roofCol.g;
+          roofArr[i * 3 + 2] = roofCol.b;
         }
-        if (towerInst.instanceColor) towerInst.instanceColor.needsUpdate = true;
-        this.urbanGroup.add(towerInst);
+        geo.setAttribute('aRoofColor', new THREE.InstancedBufferAttribute(roofArr, 3));
+        if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+        this.urbanGroup.add(inst);
+      }
+
+      if (pierItems.length > 0) {
+        const pierMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+        const pierInst = new THREE.InstancedMesh(unitBoxGeo, pierMat, pierItems.length);
+        for (let i = 0; i < pierItems.length; i++) {
+          const it = pierItems[i];
+          this._dummy.position.set(it.ux, 0.0, it.uz);
+          this._dummy.rotation.set(0, it.rotY, 0);
+          this._dummy.scale.set(it.sw, it.h, it.sd);
+          this._dummy.updateMatrix();
+          pierInst.setMatrixAt(i, this._dummy.matrix);
+          wallCol.setHex(it.colorHex);
+          pierInst.setColorAt(i, wallCol);
+        }
+        if (pierInst.instanceColor) pierInst.instanceColor.needsUpdate = true;
+        this.urbanGroup.add(pierInst);
       }
     }
 
-    // 5c. 3D Station Over-Track Canopies (floating cleanly over platform rails!) & Ekimae Station Terminals
+    // 5c. 3D Station Over-Track Canopies (floating cleanly over platform rails!) & Grand Chateau Station Terminals!
     if (stationStructList.length > 0) {
       const canopies = stationStructList.filter(s => s.kind === 'canopy');
       const terminals = stationStructList.filter(s => s.kind !== 'canopy');
 
       if (canopies.length > 0) {
-        // Floating station roof slab so trains visibly glide underneath into the platforms!
         const roofGeo = new THREE.BoxGeometry(1, 1, 1);
         roofGeo.translate(0, 0.5, 0);
         const roofMat = new THREE.MeshLambertMaterial({
-          color: 0xeaf0f5,
+          color: 0xeef1f4,
           transparent: true,
           opacity: 0.88
         });
@@ -1282,9 +1311,12 @@ export class RailwayScene {
       }
 
       if (terminals.length > 0) {
-        const termMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
-        const termInst = new THREE.InstancedMesh(unitBoxGeo, termMat, terminals.length);
+        const termGeo = archGeos.euro_chateau.clone();
+        const termMat = createArchitecturalBuildingMaterial();
+        const termInst = new THREE.InstancedMesh(termGeo, termMat, terminals.length);
+        const roofArr = new Float32Array(terminals.length * 3);
         const col = new THREE.Color();
+        const rCol = new THREE.Color(0x31746b); // Iconic oxidized-copper station terminal spires!
 
         for (let i = 0; i < terminals.length; i++) {
           const t = terminals[i];
@@ -1293,17 +1325,21 @@ export class RailwayScene {
           const baseY = Math.max(0.01, this._sampleTerrainMeshY(ux, uz));
           const sw = t.w * WORLD_SCALE;
           const sd = t.d * WORLD_SCALE;
-          const sh = Math.max(0.14, t.h * BLDG_H_SCALE);
+          const sh = Math.max(0.18, Math.min(0.75, t.h * BLDG_H_SCALE * 0.72));
 
           this._dummy.position.set(ux, baseY - 0.01, uz);
-          this._dummy.rotation.set(0, t.angle, 0);
-          this._dummy.scale.set(sw, sh + 0.01, sd);
+          this._dummy.rotation.set(0, t.angle + Math.PI * 0.5, 0);
+          this._dummy.scale.set(sd, sh + 0.01, sw);
           this._dummy.updateMatrix();
           termInst.setMatrixAt(i, this._dummy.matrix);
 
-          col.setHex(t.towerColorHex || t.colorHex);
+          col.setHex(0xf3ede1);
           termInst.setColorAt(i, col);
+          roofArr[i * 3] = rCol.r;
+          roofArr[i * 3 + 1] = rCol.g;
+          roofArr[i * 3 + 2] = rCol.b;
         }
+        termGeo.setAttribute('aRoofColor', new THREE.InstancedBufferAttribute(roofArr, 3));
         if (termInst.instanceColor) termInst.instanceColor.needsUpdate = true;
         this.urbanGroup.add(termInst);
       }
@@ -1340,8 +1376,8 @@ export class RailwayScene {
       const len = Math.hypot(dx, dz) || 1;
       const nx = (-dz / len) * halfWidth;
       const nz = (dx / len) * halfWidth;
-      const ex = (dx / len) * halfWidth * 0.55;
-      const ez = (dz / len) * halfWidth * 0.55;
+      const ex = (dx / len) * halfWidth * 0.85;
+      const ez = (dz / len) * halfWidth * 0.85;
 
       for (let k = 0; k < subs; k++) {
         const t0 = k / subs;

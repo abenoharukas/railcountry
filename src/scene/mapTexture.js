@@ -42,22 +42,22 @@ function samplePalette(stops, val) {
 }
 
 const SEA_STOPS = [
-  [-160, [142, 191, 226]],
-  [-70,  [158, 203, 234]],
-  [-25,  [174, 214, 240]],
-  [-6,   [190, 224, 245]],
-  [0,    [198, 229, 247]]
+  [-160, [138, 184, 196]],
+  [-70,  [152, 196, 206]],
+  [-25,  [168, 208, 216]],
+  [-6,   [184, 218, 224]],
+  [0,    [194, 224, 229]]
 ];
 
 const LAND_STOPS = [
-  [0,    [243, 240, 232]],
-  [45,   [236, 241, 228]],
-  [120,  [223, 235, 213]],
-  [260,  [211, 227, 201]],
-  [460,  [219, 225, 198]],
-  [700,  [227, 220, 197]],
-  [980,  [222, 213, 198]],
-  [1320, [238, 236, 232]]
+  [0,    [237, 232, 223]],
+  [45,   [228, 234, 219]],
+  [120,  [214, 227, 205]],
+  [260,  [203, 220, 195]],
+  [460,  [214, 221, 196]],
+  [700,  [224, 217, 197]],
+  [980,  [220, 212, 198]],
+  [1320, [238, 235, 230]]
 ];
 
 export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
@@ -214,16 +214,26 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
             }
           }
           if (maxUrban > 0) {
-            const uBlend = Math.min(0.86, maxUrban * 1.18);
-            landRgb[0] = lerp(landRgb[0], 237, uBlend);
-            landRgb[1] = lerp(landRgb[1], 233, uBlend);
-            landRgb[2] = lerp(landRgb[2], 225, uBlend);
+            // Subtle celadon-green neighborhood park lawns woven organically into suburban fabric
+            const parkField =
+              0.5 + 0.5 * Math.sin(worldX * 0.0048 + 0.9) * Math.cos(worldZ * 0.0052 - 0.6);
+            const isParkPatch = inTodCore < 0.15 && parkField > 0.78;
+            const uBlend = Math.min(0.90, maxUrban * 1.22);
+            if (isParkPatch) {
+              landRgb[0] = lerp(landRgb[0], 202, uBlend * 0.85);
+              landRgb[1] = lerp(landRgb[1], 221, uBlend * 0.85);
+              landRgb[2] = lerp(landRgb[2], 198, uBlend * 0.85);
+            } else {
+              landRgb[0] = lerp(landRgb[0], 240, uBlend);
+              landRgb[1] = lerp(landRgb[1], 234, uBlend);
+              landRgb[2] = lerp(landRgb[2], 225, uBlend);
+            }
           }
           if (inTodCore > 0) {
-            const cBlend = Math.min(0.65, 0.24 + inTodCore * 0.54);
-            landRgb[0] = lerp(landRgb[0], 238, cBlend);
-            landRgb[1] = lerp(landRgb[1], 221, cBlend);
-            landRgb[2] = lerp(landRgb[2], 208, cBlend);
+            const cBlend = Math.min(0.72, 0.26 + inTodCore * 0.56);
+            landRgb[0] = lerp(landRgb[0], 236, cBlend);
+            landRgb[1] = lerp(landRgb[1], 226, cBlend);
+            landRgb[2] = lerp(landRgb[2], 214, cBlend);
           }
         }
 

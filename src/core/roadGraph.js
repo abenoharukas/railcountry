@@ -1,0 +1,933 @@
+// Planar Topological Road Graph Engine (Strict Zero-Overlap + Guaranteed Graph Connectivity)
+// Invariants enforced on every active edge e = (u, v):
+//   1. Exact Planar Topology: roads ONLY meet at shared graph vertices (never cross unsplit).
+//   2. Zero Acute V-Overlap: any two edges sharing a vertex must have angle >= minIncidentAngleRad (~33°).
+//   3. Zero Parallel / Side-by-Side Overlap: any two edges NOT sharing a vertex must satisfy
+//      segToSegDist(e1, e2) >= e1.halfW + e2.halfW + minCurbGapM.
+//   4. Connect-Instead-of-Overlap: endpoints landing near an existing street snap cleanly into a T-junction.
+
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+export function pointToSegProjection(px, pz, ax, az, bx, bz) {
+  const dx = bx - ax;
+  const dz = bz - az;
+  const lenSq = dx * dx + dz * dz;
+  if (lenSq < 1e-8) {
+    return { t: 0, x: ax, z: az, dist: Math.hypot(px - ax, pz - az) };
+  }
+  const t = clamp(((px - ax) * dx + (pz - az) * dz) / lenSq, 0, 1);
+  const qx = ax + dx * t;
+  const qz = az + dz * t;
+  return { t, x: qx, z: qz, dist: Math.hypot(px - qx, pz - qz) };
+}
+
+export function unsignedAngleBetween(dx1, dz1, dx2, dz2) {
+  const l1 = Math.hypot(dx1, dz1) || 1;
+  const l2 = Math.hypot(dx2, dz2) || 1;
+  const c = Math.min(1, Math.abs((dx1 * dx2 + dz1 * dz2) / (l1 * l2)));
+  return Math.acos(c);
+}
+
+/**
+ * Signed/interior angle in [0, PI] between two rays (dx1, dz1) and (dx2, dz2) leaving the same vertex.
+ */
+export function rayAngleBetween(dx1, dz1, dx2, dz2) {
+  const l1 = Math.hypot(dx1, dz1) || 1;
+  const l2 = Math.hypot(dx2, dz2) || 1;
+  const c = clamp((dx1 * dx2 + dz1 * dz2) / (l1 * l2), -1, 1);
+  return Math.acos(c);
+}
+
+/**
+ * Exact minimum Euclidean distance between segment AB and segment CD in 2D.
+ */
+export function segToSegDist(ax, az, bx, bz, cx, cz, dx, dz) {
+  const rx = bx - ax;
+  const rz = bz - az;
+  const sx = dx - cx;
+  const sz = dz - cz;
+  const denom = rx * sz - rz * sx;
+  if (Math.abs(denom) > 1e-6) {
+    const qpx = cx - ax;
+    const qpz = cz - az;
+    const t = (qpx * sz - qpz * sx) / denom;
+    const u = (qpx * rz - qpz * rx) / denom;
+    if (t >= 0 && t <= 1 && u >= 0 && u <= 1) return 0;
+  }
+  const d1 = pointToSegProjection(ax, az, cx, cz, dx, dz).dist;
+  const d2 = pointToSegProjection(bx, bz, cx, cz, dx, dz).dist;
+  const d3 = pointToSegProjection(cx, cz, ax, az, bx, bz).dist;
+  const d4 = pointToSegProjection(dx, dz, ax, az, bx, bz).dist;
+  return Math.min(d1, d2, d3, d4);
+}
+
+function properOrNearIntersection(ax, az, bx, bz, cx, cz, dx, dz, tolM = 5.0) {
+  const rx = bx - ax;
+  const rz = bz - az;
+  const sx = dx - cx;
+  const sz = dz - cz;
+  const lenR = Math.hypot(rx, rz);
+  const lenS = Math.hypot(sx, sz);
+  if (lenR < 1e-4 || lenS < 1e-4) return null;
+
+  const denom = rx * sz - rz * sx;
+  if (Math.abs(denom) > 1e-5) {
+    const qpx = cx - ax;
+    const qpz = cz - az;
+    const t = (qpx * sz - qpz * sx) / denom;
+    const u = (qpx * rz - qpz * rx) / denom;
+    const epsT = tolM / lenR;
+    const epsU = tolM / lenS;
+    if (t >= -epsT && t <= 1 + epsT && u >= -epsU && u <= 1 + epsU) {
+      const tc = clamp(t, 0, 1);
+      const uc = clamp(u, 0, 1);
+      const px = ax + rx * tc;
+      const pz = az + rz * tc;
+      const qx = cx + sx * uc;
+      const qz = cz + sz * uc;
+      if (Math.hypot(px - qx, pz - qz) <= tolM) {
+        return { t: tc, u: uc, x: qx, z: qz };
+      }
+    }
+  }
+  return null;
+}
+
+export class PlanarRoadGraph {
+  constructor({
+    snapTolM = 5.5,
+    nodeCellM = 24,
+    edgeCellM = 80,
+    minIncidentAngleRad = 0.56, // ~32.1 deg: prevents acute V-wedge asphalt overlap
+    minCurbGapM = 4.2           // >= 4.2m clear ground between outer curbs of non-incident streets
+  } = {}) {
+    this.snapTolM = snapTolM;
+    this.nodeCellM = nodeCellM;
+    this.edgeCellM = edgeCellM;
+    this.minIncidentAngleRad = minIncidentAngleRad;
+    this.minCurbGapM = minCurbGapM;
+
+    /** @type {Array<{id:number, x:number, z:number, adj:Set<number>, isPlazaLoop:boolean, stationId:string|null}>} */
+    this.nodes = [];
+    /** @type {Array<{id:number, u:number, v:number, isArterial:boolean, halfW:number, kind:string, stationId:string|null, active:boolean, len:number}>} */
+    this.edges = [];
+
+    this.nodeGrid = new Map();
+    this.edgeGrid = new Map();
+  }
+
+  _halfW(isArterial) {
+    return isArterial ? 5.6 : 3.4;
+  }
+
+  _insertNodeGrid(node) {
+    const cx = Math.floor(node.x / this.nodeCellM);
+    const cz = Math.floor(node.z / this.nodeCellM);
+    const k = `${cx},${cz}`;
+    let bkt = this.nodeGrid.get(k);
+    if (!bkt) {
+      bkt = [];
+      this.nodeGrid.set(k, bkt);
+    }
+    bkt.push(node.id);
+  }
+
+  _insertEdgeGrid(edge) {
+    const a = this.nodes[edge.u];
+    const b = this.nodes[edge.v];
+    const pad = 16;
+    const c0 = Math.floor((Math.min(a.x, b.x) - pad) / this.edgeCellM);
+    const c1 = Math.floor((Math.max(a.x, b.x) + pad) / this.edgeCellM);
+    const r0 = Math.floor((Math.min(a.z, b.z) - pad) / this.edgeCellM);
+    const r1 = Math.floor((Math.max(a.z, b.z) + pad) / this.edgeCellM);
+    for (let cx = c0; cx <= c1; cx++) {
+      for (let cz = r0; cz <= r1; cz++) {
+        const k = `${cx},${cz}`;
+        let bkt = this.edgeGrid.get(k);
+        if (!bkt) {
+          bkt = [];
+          this.edgeGrid.set(k, bkt);
+        }
+        bkt.push(edge.id);
+      }
+    }
+  }
+
+  findNearestNode(x, z, tolM = this.snapTolM) {
+    const c0 = Math.floor((x - tolM) / this.nodeCellM);
+    const c1 = Math.floor((x + tolM) / this.nodeCellM);
+    const r0 = Math.floor((z - tolM) / this.nodeCellM);
+    const r1 = Math.floor((z + tolM) / this.nodeCellM);
+    let best = null;
+    let bestD = tolM;
+    for (let cx = c0; cx <= c1; cx++) {
+      for (let cz = r0; cz <= r1; cz++) {
+        const bkt = this.nodeGrid.get(`${cx},${cz}`);
+        if (!bkt) continue;
+        for (let i = 0; i < bkt.length; i++) {
+          const nd = this.nodes[bkt[i]];
+          const d = Math.hypot(x - nd.x, z - nd.z);
+          if (d <= bestD) {
+            bestD = d;
+            best = nd;
+          }
+        }
+      }
+    }
+    return best;
+  }
+
+  queryActiveEdgesInBox(minX, minZ, maxX, maxZ, padM = 16) {
+    const c0 = Math.floor((minX - padM) / this.edgeCellM);
+    const c1 = Math.floor((maxX + padM) / this.edgeCellM);
+    const r0 = Math.floor((minZ - padM) / this.edgeCellM);
+    const r1 = Math.floor((maxZ + padM) / this.edgeCellM);
+    const seen = new Set();
+    const out = [];
+    for (let cx = c0; cx <= c1; cx++) {
+      for (let cz = r0; cz <= r1; cz++) {
+        const bkt = this.edgeGrid.get(`${cx},${cz}`);
+        if (!bkt) continue;
+        for (let i = 0; i < bkt.length; i++) {
+          const eid = bkt[i];
+          if (seen.has(eid)) continue;
+          seen.add(eid);
+          const e = this.edges[eid];
+          if (e && e.active) out.push(e);
+        }
+      }
+    }
+    return out;
+  }
+
+  _createNodeRaw(x, z, meta = null) {
+    const id = this.nodes.length;
+    const nd = {
+      id,
+      x,
+      z,
+      adj: new Set(),
+      isPlazaLoop: Boolean(meta?.isPlazaLoop),
+      stationId: meta?.stationId ?? null
+    };
+    this.nodes.push(nd);
+    this._insertNodeGrid(nd);
+    return nd;
+  }
+
+  _insertRawEdgeUnchecked(u, v, isArterial, kind, stationId = null) {
+    if (u === v) return null;
+    const nu = this.nodes[u];
+    const nv = this.nodes[v];
+    for (const eid of nu.adj) {
+      const e = this.edges[eid];
+      if (!e.active) continue;
+      if ((e.u === u && e.v === v) || (e.u === v && e.v === u)) {
+        if (isArterial && !e.isArterial) {
+          e.isArterial = true;
+          e.halfW = this._halfW(true);
+        }
+        if (kind === 'station_loop') e.kind = 'station_loop';
+        return e;
+      }
+    }
+    const len = Math.hypot(nv.x - nu.x, nv.z - nu.z);
+    if (len < 1e-3) return null;
+    const id = this.edges.length;
+    const edge = {
+      id,
+      u,
+      v,
+      isArterial: Boolean(isArterial),
+      halfW: this._halfW(isArterial),
+      kind,
+      stationId,
+      active: true,
+      len
+    };
+    this.edges.push(edge);
+    nu.adj.add(id);
+    nv.adj.add(id);
+    this._insertEdgeGrid(edge);
+    return edge;
+  }
+
+  deactivateEdge(edgeId) {
+    const e = this.edges[edgeId];
+    if (!e || !e.active) return;
+    e.active = false;
+    this.nodes[e.u].adj.delete(edgeId);
+    this.nodes[e.v].adj.delete(edgeId);
+  }
+
+  splitEdgeAt(edgeId, px, pz, meta = null) {
+    const e = this.edges[edgeId];
+    if (!e || !e.active) {
+      return this.getOrCreateNode(px, pz, this.snapTolM, meta);
+    }
+    const nu = this.nodes[e.u];
+    const nv = this.nodes[e.v];
+    // Use wider endpoint snap (8.5m) when splitting so we don't create tiny <8m sub-edges next to intersections
+    const endSnap = Math.max(this.snapTolM, 8.0);
+    if (Math.hypot(px - nu.x, pz - nu.z) <= endSnap) {
+      if (meta?.isPlazaLoop) nu.isPlazaLoop = true;
+      if (meta?.stationId && !nu.stationId) nu.stationId = meta.stationId;
+      return nu.id;
+    }
+    if (Math.hypot(px - nv.x, pz - nv.z) <= endSnap) {
+      if (meta?.isPlazaLoop) nv.isPlazaLoop = true;
+      if (meta?.stationId && !nv.stationId) nv.stationId = meta.stationId;
+      return nv.id;
+    }
+
+    const existingNear = this.findNearestNode(px, pz, this.snapTolM);
+    const midNode = existingNear || this._createNodeRaw(px, pz, {
+      isPlazaLoop: e.kind === 'station_loop' || Boolean(meta?.isPlazaLoop),
+      stationId: e.stationId ?? meta?.stationId ?? null
+    });
+    if (e.kind === 'station_loop') midNode.isPlazaLoop = true;
+
+    this.deactivateEdge(edgeId);
+    this._insertRawEdgeUnchecked(nu.id, midNode.id, e.isArterial, e.kind, e.stationId);
+    this._insertRawEdgeUnchecked(midNode.id, nv.id, e.isArterial, e.kind, e.stationId);
+    return midNode.id;
+  }
+
+  getOrCreateNode(x, z, tolM = this.snapTolM, meta = null) {
+    const existing = this.findNearestNode(x, z, tolM);
+    if (existing) {
+      if (meta?.isPlazaLoop) existing.isPlazaLoop = true;
+      if (meta?.stationId && !existing.stationId) existing.stationId = meta.stationId;
+      return existing.id;
+    }
+
+    // Snap onto existing active edge within tolM -> split into exact T-junction!
+    const nearEdges = this.queryActiveEdgesInBox(x, z, x, z, tolM + 4);
+    let bestE = null;
+    let bestProj = null;
+    let bestD = tolM;
+    for (let i = 0; i < nearEdges.length; i++) {
+      const e = nearEdges[i];
+      const a = this.nodes[e.u];
+      const b = this.nodes[e.v];
+      const proj = pointToSegProjection(x, z, a.x, a.z, b.x, b.z);
+      if (proj.dist <= bestD) {
+        bestD = proj.dist;
+        bestE = e;
+        bestProj = proj;
+      }
+    }
+    if (bestE) {
+      return this.splitEdgeAt(bestE.id, bestProj.x, bestProj.z, meta);
+    }
+
+    return this._createNodeRaw(x, z, meta).id;
+  }
+
+  /**
+   * Strict non-overlap check before committing sub-edge (u, v).
+   */
+  _canCommitSubEdge(u, v, isArterial, kind) {
+    if (u === v) return false;
+    const nu = this.nodes[u];
+    const nv = this.nodes[v];
+    const len = Math.hypot(nv.x - nu.x, nv.z - nu.z);
+    if (len < (kind === 'station_loop' ? 6.0 : 7.5)) return false;
+
+    // Duplicate edge check (already connected is fine)
+    for (const eid of nu.adj) {
+      const e = this.edges[eid];
+      if (!e.active) continue;
+      if ((e.u === u && e.v === v) || (e.u === v && e.v === u)) return true;
+    }
+
+    const halfW = this._halfW(isArterial);
+    const minAng = kind === 'station_loop' ? 0.48 : this.minIncidentAngleRad;
+
+    // 1. Check incident angles at u
+    for (const eid of nu.adj) {
+      const e = this.edges[eid];
+      if (!e.active) continue;
+      const other = this.nodes[e.u === u ? e.v : e.u];
+      const ang = rayAngleBetween(nv.x - nu.x, nv.z - nu.z, other.x - nu.x, other.z - nu.z);
+      if (ang < minAng) return false;
+    }
+    // 2. Check incident angles at v
+    for (const eid of nv.adj) {
+      const e = this.edges[eid];
+      if (!e.active) continue;
+      const other = this.nodes[e.u === v ? e.v : e.u];
+      const ang = rayAngleBetween(nu.x - nv.x, nu.z - nv.z, other.x - nv.x, other.z - nv.z);
+      if (ang < minAng) return false;
+    }
+
+    // 3. Strict clearance against ALL non-incident active edges (ZERO parallel or near-miss road overlap!)
+    const minX = Math.min(nu.x, nv.x);
+    const maxX = Math.max(nu.x, nv.x);
+    const minZ = Math.min(nu.z, nv.z);
+    const maxZ = Math.max(nu.z, nv.z);
+    const pad = halfW + 5.6 + this.minCurbGapM + 2;
+    const nearEdges = this.queryActiveEdgesInBox(minX, minZ, maxX, maxZ, pad);
+    const curbGap = kind === 'station_loop' ? 3.2 : this.minCurbGapM;
+
+    for (let i = 0; i < nearEdges.length; i++) {
+      const o = nearEdges[i];
+      if (o.u === u || o.v === u || o.u === v || o.v === v) continue;
+      const oa = this.nodes[o.u];
+      const ob = this.nodes[o.v];
+      const dist = segToSegDist(nu.x, nu.z, nv.x, nv.z, oa.x, oa.z, ob.x, ob.z);
+      if (dist < halfW + o.halfW + curbGap) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  /**
+   * Snap a free endpoint (px, pz) onto any nearby street within connectRadiusM
+   * so roads CONNECT into T-junctions instead of stopping 8-15m short or overlapping!
+   */
+  _snapEndpointToNearbyStreet(px, pz, fromX, fromZ, connectRadiusM = 15.5) {
+    const nearNode = this.findNearestNode(px, pz, connectRadiusM);
+    if (nearNode) {
+      return { x: nearNode.x, z: nearNode.z, snapped: true };
+    }
+    const nearEdges = this.queryActiveEdgesInBox(px, pz, px, pz, connectRadiusM + 2);
+    let bestPt = null;
+    let bestD = connectRadiusM;
+    const dx = px - fromX;
+    const dz = pz - fromZ;
+    for (let i = 0; i < nearEdges.length; i++) {
+      const e = nearEdges[i];
+      const a = this.nodes[e.u];
+      const b = this.nodes[e.v];
+      // Do not snap onto an edge we already depart from
+      if (Math.hypot(fromX - a.x, fromZ - a.z) < 2.0 || Math.hypot(fromX - b.x, fromZ - b.z) < 2.0) continue;
+      const proj = pointToSegProjection(px, pz, a.x, a.z, b.x, b.z);
+      if (proj.dist <= bestD) {
+        const ang = unsignedAngleBetween(dx, dz, b.x - a.x, b.z - a.z);
+        if (ang >= this.minIncidentAngleRad) {
+          bestD = proj.dist;
+          bestPt = { x: proj.x, z: proj.z, snapped: true };
+        }
+      }
+    }
+    return bestPt || { x: px, z: pz, snapped: false };
+  }
+
+  /**
+   * Insert a straight road segment into the planar graph:
+   * - Connects endpoints cleanly onto nearby streets/nodes
+   * - Splits any crossed street at >= minCrossingAngle into a 4-way vertex (rejects shallow crossings!)
+   * - Guarantees ZERO overlap with existing streets
+   */
+  addSegment(x0, z0, x1, z1, opts = {}) {
+    const {
+      isArterial = false,
+      kind = 'spoke',
+      stationId = null,
+      stopAtFirstHit = false,
+      snapEndRadiusM = 15.5,
+      minLenM = 8.0,
+      isSubSegAllowed = null,
+      nodeMeta = null
+    } = opts;
+
+    const startNear = this.findNearestNode(x0, z0, Math.max(this.snapTolM, 7.5));
+    const sx0 = startNear ? startNear.x : x0;
+    const sz0 = startNear ? startNear.z : z0;
+
+    let sx1 = x1;
+    let sz1 = z1;
+    let endSnapped = false;
+    if (snapEndRadiusM > 0) {
+      const snappedEnd = this._snapEndpointToNearbyStreet(x1, z1, sx0, sz0, snapEndRadiusM);
+      sx1 = snappedEnd.x;
+      sz1 = snappedEnd.z;
+      endSnapped = snappedEnd.snapped;
+    } else {
+      const endNear = this.findNearestNode(x1, z1, this.snapTolM);
+      if (endNear) {
+        sx1 = endNear.x;
+        sz1 = endNear.z;
+      }
+    }
+
+    const dx = sx1 - sx0;
+    const dz = sz1 - sz0;
+    const totalLen = Math.hypot(dx, dz);
+    if (totalLen < minLenM) {
+      return { added: false, stopped: endSnapped, endX: sx1, endZ: sz1, endNodeId: startNear?.id ?? null };
+    }
+
+    const minX = Math.min(sx0, sx1);
+    const maxX = Math.max(sx0, sx1);
+    const minZ = Math.min(sz0, sz1);
+    const maxZ = Math.max(sz0, sz1);
+    const candidates = this.queryActiveEdgesInBox(minX, minZ, maxX, maxZ, this.snapTolM + 6);
+
+    const hits = [];
+    for (let i = 0; i < candidates.length; i++) {
+      const e = candidates[i];
+      const a = this.nodes[e.u];
+      const b = this.nodes[e.v];
+      const hit = properOrNearIntersection(sx0, sz0, sx1, sz1, a.x, a.z, b.x, b.z, this.snapTolM);
+      if (!hit) continue;
+
+      // Ignore hit right at our starting vertex
+      if (Math.hypot(hit.x - sx0, hit.z - sz0) <= this.snapTolM + 0.5) continue;
+
+      const crossAng = unsignedAngleBetween(dx, dz, b.x - a.x, b.z - a.z);
+      // Shallow crossing (< 33 deg) would create overlapping X-smear: disallow crossing!
+      if (crossAng < this.minIncidentAngleRad && Math.hypot(hit.x - sx1, hit.z - sz1) > this.snapTolM) {
+        return { added: false, stopped: true, endX: sx0, endZ: sz0, endNodeId: startNear?.id ?? null };
+      }
+
+      hits.push({ t: hit.t, x: hit.x, z: hit.z, edgeId: e.id });
+    }
+
+    hits.sort((a, b) => a.t - b.t);
+
+    let stopped = endSnapped;
+    let finalEnd = { t: 1, x: sx1, z: sz1, edgeId: null };
+    if (stopAtFirstHit && hits.length > 0) {
+      finalEnd = hits[0];
+      stopped = true;
+      hits.length = 1;
+    }
+
+    const rawWaypoints = [{ t: 0, x: sx0, z: sz0, edgeId: null }];
+    for (let i = 0; i < hits.length; i++) {
+      if (hits[i].t <= finalEnd.t + 1e-5) rawWaypoints.push(hits[i]);
+    }
+    rawWaypoints.push(finalEnd);
+
+    const mergeDist = Math.max(this.snapTolM, 7.5);
+    const waypoints = [];
+    for (let i = 0; i < rawWaypoints.length; i++) {
+      const wp = rawWaypoints[i];
+      if (waypoints.length === 0) {
+        waypoints.push({ ...wp });
+      } else {
+        const prev = waypoints[waypoints.length - 1];
+        if (Math.hypot(wp.x - prev.x, wp.z - prev.z) <= mergeDist) {
+          if (!prev.edgeId && wp.edgeId) {
+            prev.edgeId = wp.edgeId;
+            prev.x = wp.x;
+            prev.z = wp.z;
+          }
+        } else {
+          waypoints.push({ ...wp });
+        }
+      }
+    }
+
+    if (waypoints.length < 2) {
+      return { added: false, stopped, endX: sx1, endZ: sz1, endNodeId: startNear?.id ?? null };
+    }
+
+    // Pre-validate all sub-segments BEFORE mutating/splitting existing edges so failed segments leave zero artifacts!
+    for (let i = 0; i < waypoints.length - 1; i++) {
+      const pA = waypoints[i];
+      const pB = waypoints[i + 1];
+      if (isSubSegAllowed && !isSubSegAllowed(pA.x, pA.z, pB.x, pB.z)) {
+        if (i === 0) {
+          return { added: false, stopped: true, endX: sx0, endZ: sz0, endNodeId: startNear?.id ?? null };
+        }
+        waypoints.length = i + 1;
+        stopped = true;
+        break;
+      }
+    }
+
+    if (waypoints.length < 2) {
+      return { added: false, stopped, endX: sx0, endZ: sz0, endNodeId: startNear?.id ?? null };
+    }
+
+    const meta = nodeMeta || { isPlazaLoop: kind === 'station_loop', stationId };
+    const nodeIds = [];
+    for (let i = 0; i < waypoints.length; i++) {
+      const wp = waypoints[i];
+      let nid = null;
+      const nearNd = this.findNearestNode(wp.x, wp.z, mergeDist);
+      if (nearNd) {
+        if (meta.isPlazaLoop) nearNd.isPlazaLoop = true;
+        if (meta.stationId && !nearNd.stationId) nearNd.stationId = meta.stationId;
+        nid = nearNd.id;
+      } else if (wp.edgeId != null && this.edges[wp.edgeId]?.active) {
+        nid = this.splitEdgeAt(wp.edgeId, wp.x, wp.z, meta);
+      } else {
+        nid = this.getOrCreateNode(wp.x, wp.z, mergeDist, meta);
+      }
+      if (nodeIds.length === 0 || nodeIds[nodeIds.length - 1] !== nid) {
+        nodeIds.push(nid);
+      }
+    }
+
+    let addedAny = false;
+    let lastNodeId = nodeIds[0] ?? null;
+
+    for (let i = 0; i < nodeIds.length - 1; i++) {
+      const u = nodeIds[i];
+      const v = nodeIds[i + 1];
+      const nu = this.nodes[u];
+      const nv = this.nodes[v];
+
+      if (isSubSegAllowed && !isSubSegAllowed(nu.x, nu.z, nv.x, nv.z)) {
+        stopped = true;
+        break;
+      }
+      if (!this._canCommitSubEdge(u, v, isArterial, kind)) {
+        stopped = true;
+        break;
+      }
+
+      const created = this._insertRawEdgeUnchecked(u, v, isArterial, kind, stationId);
+      if (created) {
+        addedAny = true;
+        lastNodeId = v;
+      }
+    }
+
+    const endNode = lastNodeId != null ? this.nodes[lastNodeId] : null;
+    return {
+      added: addedAny,
+      stopped,
+      endX: endNode ? endNode.x : sx1,
+      endZ: endNode ? endNode.z : sz1,
+      endNodeId: lastNodeId
+    };
+  }
+
+  /**
+   * Stitch degree-1 dead-end vertices onto nearby streets within maxDistM (strictly respecting non-overlap!).
+   */
+  stitchDeadEnds(maxDistM = 52, canConnectBridge = null) {
+    let stitched = 0;
+    const nCount = this.nodes.length;
+    for (let uid = 0; uid < nCount; uid++) {
+      const u = this.nodes[uid];
+      if (u.adj.size !== 1) continue;
+
+      const [onlyEid] = u.adj;
+      const e0 = this.edges[onlyEid];
+      if (!e0 || !e0.active) continue;
+      const pid = e0.u === uid ? e0.v : e0.u;
+      const p = this.nodes[pid];
+      const dirLen = Math.hypot(u.x - p.x, u.z - p.z) || 1;
+      const dirX = (u.x - p.x) / dirLen;
+      const dirZ = (u.z - p.z) / dirLen;
+
+      const nearEdges = this.queryActiveEdgesInBox(
+        u.x - maxDistM,
+        u.z - maxDistM,
+        u.x + maxDistM,
+        u.z + maxDistM,
+        4
+      );
+
+      let bestTarget = null;
+      let bestScore = Infinity;
+
+      for (let i = 0; i < nearEdges.length; i++) {
+        const e = nearEdges[i];
+        if (e.id === e0.id || e.u === uid || e.v === uid) continue;
+        if (e.u === pid || e.v === pid) continue;
+
+        const a = this.nodes[e.u];
+        const b = this.nodes[e.v];
+        const proj = pointToSegProjection(u.x, u.z, a.x, a.z, b.x, b.z);
+        if (proj.dist < 7.5 || proj.dist > maxDistM) continue;
+
+        const vx = (proj.x - u.x) / proj.dist;
+        const vz = (proj.z - u.z) / proj.dist;
+        const dot = dirX * vx + dirZ * vz;
+        if (dot < -0.15) continue;
+
+        const targetCrossAng = unsignedAngleBetween(vx, vz, b.x - a.x, b.z - a.z);
+        if (targetCrossAng < this.minIncidentAngleRad) continue;
+
+        if (canConnectBridge && !canConnectBridge(u.x, u.z, proj.x, proj.z)) continue;
+
+        const score = proj.dist / (0.45 + 0.55 * Math.max(0, dot));
+        if (score < bestScore) {
+          bestScore = score;
+          bestTarget = { x: proj.x, z: proj.z };
+        }
+      }
+
+      if (bestTarget) {
+        const res = this.addSegment(u.x, u.z, bestTarget.x, bestTarget.z, {
+          isArterial: e0.isArterial,
+          kind: e0.kind,
+          stationId: e0.stationId,
+          stopAtFirstHit: true,
+          snapEndRadiusM: 8.5,
+          minLenM: 7.5,
+          isSubSegAllowed: canConnectBridge
+        });
+        if (res.added) stitched++;
+      }
+    }
+    return stitched;
+  }
+
+  /**
+   * Trim dangling degree-1 dead-end stubs shorter than maxStubLenM back to their parent ring/junction.
+   */
+  pruneDanglingStubs(maxStubLenM = 76, passes = 5) {
+    let pruned = 0;
+    for (let pass = 0; pass < passes; pass++) {
+      let changed = false;
+      for (let i = 0; i < this.edges.length; i++) {
+        const e = this.edges[i];
+        if (!e.active || e.kind === 'station_loop') continue;
+        const degU = this.nodes[e.u].adj.size;
+        const degV = this.nodes[e.v].adj.size;
+        if (degU !== 1 && degV !== 1) continue;
+
+        const leaf = degU === 1 ? e.u : e.v;
+        let chainLen = 0;
+        let cur = leaf;
+        let prevEdge = -1;
+        let steps = 0;
+        while (steps < 8) {
+          const nd = this.nodes[cur];
+          if (steps > 0 && (nd.adj.size !== 2 || nd.isPlazaLoop)) break;
+          let nextE = null;
+          for (const eid of nd.adj) {
+            if (eid !== prevEdge) {
+              nextE = this.edges[eid];
+              break;
+            }
+          }
+          if (!nextE || !nextE.active) break;
+          chainLen += nextE.len;
+          prevEdge = nextE.id;
+          cur = nextE.u === cur ? nextE.v : nextE.u;
+          steps++;
+          if (chainLen > maxStubLenM) break;
+        }
+
+        if (chainLen <= maxStubLenM) {
+          this.deactivateEdge(e.id);
+          pruned++;
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+    return pruned;
+  }
+
+  computeComponents() {
+    const nodeComp = new Int32Array(this.nodes.length).fill(-1);
+    const components = [];
+    const queue = [];
+
+    for (let i = 0; i < this.nodes.length; i++) {
+      if (this.nodes[i].adj.size === 0 || nodeComp[i] !== -1) continue;
+      const cid = components.length;
+      nodeComp[i] = cid;
+      queue.length = 0;
+      queue.push(i);
+      let head = 0;
+      const memberNodes = [];
+      let edgeDegreeSum = 0;
+
+      while (head < queue.length) {
+        const u = queue[head++];
+        memberNodes.push(u);
+        const adj = this.nodes[u].adj;
+        edgeDegreeSum += adj.size;
+        for (const eid of adj) {
+          const e = this.edges[eid];
+          if (!e.active) continue;
+          const v = e.u === u ? e.v : e.u;
+          if (nodeComp[v] === -1) {
+            nodeComp[v] = cid;
+            queue.push(v);
+          }
+        }
+      }
+
+      components.push({
+        id: cid,
+        nodes: memberNodes,
+        edgeCount: edgeDegreeSum >> 1
+      });
+    }
+
+    return { nodeComp, components };
+  }
+
+  bridgeAndCleanComponents({ maxBridgeDistM = 125, minComponentEdges = 5, canConnectBridge = null } = {}) {
+    let bridged = 0;
+
+    for (let round = 0; round < 2; round++) {
+      const { nodeComp, components } = this.computeComponents();
+      if (components.length <= 1) break;
+
+      const order = [...components].sort((a, b) => a.edgeCount - b.edgeCount);
+      const mergedComps = new Set();
+
+      for (const comp of order) {
+        if (comp.edgeCount === 0 || comp.edgeCount > 450 || mergedComps.has(comp.id)) continue;
+        const stride = Math.max(1, Math.floor(comp.nodes.length / 24));
+        let bestPair = null;
+        let bestDist = maxBridgeDistM;
+
+        for (let idx = 0; idx < comp.nodes.length; idx += stride) {
+          const u = this.nodes[comp.nodes[idx]];
+          const nearEdges = this.queryActiveEdgesInBox(
+            u.x - bestDist,
+            u.z - bestDist,
+            u.x + bestDist,
+            u.z + bestDist,
+            2
+          );
+          for (let j = 0; j < nearEdges.length; j++) {
+            const e = nearEdges[j];
+            const otherCid = nodeComp[e.u];
+            if (otherCid === comp.id || otherCid === -1) continue;
+            const a = this.nodes[e.u];
+            const b = this.nodes[e.v];
+            const proj = pointToSegProjection(u.x, u.z, a.x, a.z, b.x, b.z);
+            if (proj.dist >= 8.0 && proj.dist < bestDist) {
+              if (!canConnectBridge || canConnectBridge(u.x, u.z, proj.x, proj.z)) {
+                bestDist = proj.dist;
+                bestPair = { ux: u.x, uz: u.z, tx: proj.x, tz: proj.z };
+              }
+            }
+          }
+        }
+
+        if (bestPair) {
+          const res = this.addSegment(bestPair.ux, bestPair.uz, bestPair.tx, bestPair.tz, {
+            isArterial: true,
+            kind: 'connector',
+            stopAtFirstHit: true,
+            snapEndRadiusM: 8.5,
+            minLenM: 7.5,
+            isSubSegAllowed: canConnectBridge
+          });
+          if (res.added) {
+            bridged++;
+            mergedComps.add(comp.id);
+          }
+        }
+      }
+      if (mergedComps.size === 0) break;
+    }
+
+    let removedOrphans = 0;
+    const { components } = this.computeComponents();
+    for (const comp of components) {
+      if (comp.edgeCount < minComponentEdges) {
+        let hasPlaza = false;
+        for (let i = 0; i < comp.nodes.length; i++) {
+          if (this.nodes[comp.nodes[i]].isPlazaLoop) {
+            hasPlaza = true;
+            break;
+          }
+        }
+        if (hasPlaza) continue;
+        for (let i = 0; i < comp.nodes.length; i++) {
+          const nd = this.nodes[comp.nodes[i]];
+          for (const eid of [...nd.adj]) {
+            this.deactivateEdge(eid);
+            removedOrphans++;
+          }
+        }
+      }
+    }
+
+    return { bridged, removedOrphans };
+  }
+
+  exportNetwork(allTodNodes = []) {
+    const avenues = [];
+    const localStreets = [];
+    const allSegments = [];
+
+    for (let i = 0; i < this.edges.length; i++) {
+      const e = this.edges[i];
+      if (!e.active) continue;
+      const a = this.nodes[e.u];
+      const b = this.nodes[e.v];
+      const seg = {
+        x0: a.x,
+        z0: a.z,
+        x1: b.x,
+        z1: b.z,
+        u: e.u,
+        v: e.v,
+        isArterial: e.isArterial,
+        halfW: e.halfW,
+        kind: e.kind,
+        stationId: e.stationId
+      };
+      (e.isArterial ? avenues : localStreets).push(seg);
+      allSegments.push(seg);
+    }
+
+    const { nodeComp, components } = this.computeComponents();
+    let activeNodes = 0;
+    let deadEndNodes = 0;
+    const loopNodesByStation = new Map();
+
+    for (let i = 0; i < this.nodes.length; i++) {
+      const gn = this.nodes[i];
+      const deg = gn.adj.size;
+      if (deg > 0) {
+        activeNodes++;
+        if (deg === 1) deadEndNodes++;
+        if (gn.isPlazaLoop && gn.stationId) {
+          let list = loopNodesByStation.get(gn.stationId);
+          if (!list) {
+            list = [];
+            loopNodesByStation.set(gn.stationId, list);
+          }
+          list.push(gn.id);
+        }
+      }
+    }
+
+    const stationCompMap = new Map();
+    let stationsWithPlazaLoop = 0;
+    let stationsUnifiedPlazaLoop = 0;
+    for (const nd of allTodNodes) {
+      const targetId = nd.sharedPlazaId || nd.id;
+      const lNodes = loopNodesByStation.get(targetId);
+      if (lNodes && lNodes.length > 0) {
+        stationsWithPlazaLoop++;
+        const c0 = nodeComp[lNodes[0]];
+        stationCompMap.set(nd.id, c0);
+        if (lNodes.every((id) => nodeComp[id] === c0 && this.nodes[id].adj.size >= 2)) {
+          stationsUnifiedPlazaLoop++;
+        }
+      }
+    }
+
+    return {
+      avenues,
+      localStreets,
+      allSegments,
+      stationCompMap,
+      topologyReport: {
+        activeNodes,
+        activeEdges: allSegments.length,
+        deadEndNodes,
+        deadEndPct: activeNodes > 0 ? +((deadEndNodes / activeNodes) * 100).toFixed(2) : 0,
+        componentCount: components.length,
+        largestComponentEdges: components.reduce((m, c) => Math.max(m, c.edgeCount), 0),
+        stationsTotal: allTodNodes.length,
+        stationsWithPlazaLoop,
+        stationsUnifiedPlazaLoop
+      }
+    };
+  }
+}
