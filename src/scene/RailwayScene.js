@@ -75,7 +75,7 @@ export class RailwayScene {
     this.targetCenter = { x: 0, z: 0 };
     this.viewHeight = 540;
     this.targetViewHeight = 540;
-    this.minViewHeight = 3.2;    // Zoom all the way down to 320m street closeup!
+    this.minViewHeight = 1.8;    // Zoom seamlessly down to 180m street-level closeup!
     this.maxViewHeight = 1150;
 
     // Shared GPU uniform updated every frame with current world-units-per-screen-pixel
@@ -96,12 +96,15 @@ export class RailwayScene {
     this.frameGroup = new THREE.Group();
     this.hydroGroup = new THREE.Group();
     this.urbanGroup = new THREE.Group();
+    this.urbanRailGroup = new THREE.Group();
     this.railwayGroup = new THREE.Group();
     this.stationGroup = new THREE.Group();
     this.trainGroup = new THREE.Group();
     this.surveyCursorMesh = null;
 
+    this.urbanRailData = null;
     this.stationMarkerHolders = [];
+    this.wardMarkerHolders = [];
     this.lineRenderRecords = [];
     this.labelElements = [];
 
@@ -143,6 +146,7 @@ export class RailwayScene {
     this.scene.add(this.frameGroup);
     this.scene.add(this.hydroGroup);
     this.scene.add(this.urbanGroup);
+    this.scene.add(this.urbanRailGroup);
     this.scene.add(this.railwayGroup);
     this.scene.add(this.stationGroup);
     this.scene.add(this.trainGroup);
@@ -270,12 +274,30 @@ export class RailwayScene {
     this.camera.lookAt(this.mapCenter.x, 0, this.mapCenter.z);
     this.camera.updateProjectionMatrix();
 
-    // Keep station circle markers at a neat constant screen radius (~6-9px) until street closeup!
+    // Keep station circle markers at a neat constant screen radius until street closeup!
     const upp = this.sharedUnitsPerPixel.value;
     for (const item of this.stationMarkerHolders) {
       const pxRad = item.isHub ? 7.5 : item.isMajor ? 6.0 : 4.8;
-      const r = Math.max(0.14, pxRad * upp);
+      const r = Math.max(0.09, pxRad * upp);
       item.holder.scale.set(r, 1, r);
+    }
+    for (const wItem of this.wardMarkerHolders) {
+      const maxVH =
+        wItem.isTransfer || wItem.tier === 'commuter_town' ? 390 :
+        wItem.tier === 'subcenter' || wItem.tier === 'ward' ? 270 :
+        175;
+      const vis = this.viewHeight <= maxVH;
+      wItem.holder.visible = vis;
+      if (vis) {
+        const pxRad =
+          wItem.isTransfer ? 4.9 :
+          wItem.tier === 'commuter_town' ? 4.4 :
+          wItem.tier === 'subcenter' ? 4.2 :
+          wItem.tier === 'ward' ? 3.5 : 2.9;
+        const minPhys = wItem.isTransfer ? 0.072 : 0.054;
+        const r = Math.max(minPhys, pxRad * upp);
+        wItem.holder.scale.set(r, 1, r);
+      }
     }
   }
 
@@ -359,6 +381,13 @@ export class RailwayScene {
     }
   }
 
+  focusPoint(wx, wz, targetViewH = 38) {
+    this.followTrain(null);
+    this.targetCenter.x = wx * WORLD_SCALE;
+    this.targetCenter.z = wz * WORLD_SCALE;
+    this.targetViewHeight = Math.max(this.minViewHeight, Math.min(this.maxViewHeight, targetViewH));
+  }
+
   followTrain(trainId) {
     this.followedTrainId = trainId;
     if (trainId) {
@@ -406,11 +435,12 @@ export class RailwayScene {
     }
   }
 
-  setWorld(terrain, stations, lines, urbanData, opts = { animateConstruction: true }) {
+  setWorld(terrain, stations, lines, urbanData, urbanRailData = null, opts = { animateConstruction: true }) {
     this.terrain = terrain;
     this.stations = stations;
     this.lines = lines;
     this.urbanData = urbanData;
+    this.urbanRailData = urbanRailData;
 
     this._buildFlat2DBaseMap(terrain, urbanData);
     this._buildVectorRiversAndCoastline(terrain);
@@ -671,11 +701,12 @@ export class RailwayScene {
       this.urbanGroup.add(caseMesh, fillMesh);
     }
 
-    // 4b. 400m Station TOD Core Catchment Dashed Rings
+    // 4b. Station TOD Core Catchment Dashed Rings (400m Main Hub Core & 280-300m Subcenter/Town Core)
     if (urbanData.todCircles && urbanData.todCircles.length > 0) {
       for (const tc of urbanData.todCircles) {
+        const isMain = tc.tier === 'main_city';
         const rUnits = tc.radiusM * WORLD_SCALE;
-        const segs = 64;
+        const segs = isMain ? 64 : 44;
         const dashPts = [];
         for (let s = 0; s < segs; s += 2) {
           const a0 = (s / segs) * Math.PI * 2;
@@ -687,9 +718,9 @@ export class RailwayScene {
         }
         const ringGeo = new THREE.BufferGeometry().setFromPoints(dashPts);
         const ringMat = new THREE.LineBasicMaterial({
-          color: 0xc9533b,
+          color: isMain ? 0xc9533b : 0xb86b52,
           transparent: true,
-          opacity: 0.48
+          opacity: isMain ? 0.46 : 0.22
         });
         const ringLines = new THREE.LineSegments(ringGeo, ringMat);
         ringLines.renderOrder = 13;
@@ -833,15 +864,18 @@ export class RailwayScene {
     this.lines = lines;
 
     this._clearGroup(this.stationGroup);
+    this._clearGroup(this.urbanRailGroup);
     this._clearGroup(this.railwayGroup);
     this._clearGroup(this.trainGroup);
     this._clearLabels();
 
     this.stationMarkerHolders = [];
+    this.wardMarkerHolders = [];
     this.lineRenderRecords = [];
     this.trainVisuals = [];
 
     this._build2DStationSymbols(stations);
+    this._build2DUrbanRailways(this.urbanRailData);
     this._buildZoomInvariant2DRailways(lines);
     this._build2DTrains(lines);
     this._syncOrthoFrustum();
@@ -913,8 +947,15 @@ export class RailwayScene {
       const el = document.createElement('div');
       el.className = `map-station-label ${isHub ? 'tier-hub' : isMajor ? 'tier-major' : 'tier-local'}`;
       el.innerHTML = `<span class="st-dot"></span><span class="st-name">${st.name}</span><span class="st-elev">${st.populationWan}万</span>`;
+      el.style.pointerEvents = 'auto';
+      el.style.cursor = 'pointer';
+      el.title = '点击放大查看该城市市内轨道网与 1km TOD 街区';
+      el.addEventListener('click', e => {
+        e.stopPropagation();
+        this.focusPoint(st.x, st.z, 34);
+      });
       this.overlayEl.appendChild(el);
-      this.labelElements.push({ el, type: 'station', x, z });
+      this.labelElements.push({ el, type: 'station', priority: 100, approxW: 96, approxH: 22, x, z });
     }
 
     if (this.urbanData && this.urbanData.todPois) {
@@ -926,6 +967,9 @@ export class RailwayScene {
         this.labelElements.push({
           el: pel,
           type: 'poi',
+          priority: 15,
+          approxW: 34,
+          approxH: 15,
           x: poi.x * WORLD_SCALE,
           z: poi.z * WORLD_SCALE
         });
@@ -1129,6 +1173,9 @@ export class RailwayScene {
         this.labelElements.push({
           el: badge,
           type: 'line',
+          priority: 90,
+          approxW: 84,
+          approxH: 20,
           lineId: line.id,
           x: midStake.x * WORLD_SCALE,
           z: midStake.z * WORLD_SCALE
@@ -1492,8 +1539,221 @@ export class RailwayScene {
   /**
    * Build crisp flat 2D Top-Down Articulated Multi-Car Trains (unit normalized size, scaled zoom-invariantly!)
    */
+  _build2DUrbanRailways(urbanRailData) {
+    if (!urbanRailData) return;
+    const { urbanLines = [], wardStations = [] } = urbanRailData;
+
+    // 1. Render intra-city loops, subways, coastal scenic railways & short branch lines at true rail gauge proportions
+    for (const uLine of urbanLines) {
+      const stakes = uLine.stakes;
+      if (!stakes || stakes.length < 3) continue;
+      const isTram = uLine.spec.code === 'urban_tram';
+      const isLoop = uLine.spec.code === 'urban_loop';
+      const isCoastal = uLine.spec.code === 'coastal_rail';
+      const isBranch = Boolean(uLine.isBranch);
+      const physSpacing = isTram ? 0.034 : isCoastal ? 0.042 : 0.040;
+      const pxSpacing = isTram || isBranch ? 2.25 : isCoastal ? 2.85 : 2.65;
+      const lanes = uLine.trackCount >= 2 ? [-0.5, 0.5] : [0.0];
+      const minL = lanes[0];
+      const maxL = lanes[lanes.length - 1];
+
+      // Open-air ballast edge casing for coastal scenic lines, elevated loops & surface tramways
+      if (isLoop || isTram || isCoastal) {
+        const caseGeo = this._createZoomRibbonGeometry(stakes, 0, stakes.length - 1, minL, maxL, 0.140);
+        const caseMat = this._createZoomRibbonMaterial({
+          colorHex: isCoastal ? 0x4b6b82 : 0x7d868f,
+          opacity: isCoastal ? 0.78 : 0.72,
+          physSpacing,
+          pxSpacing,
+          physHalfW: isTram || isBranch ? 0.019 : 0.023,
+          pxHalfW: isTram || isBranch ? 1.55 : 1.92
+        });
+        const caseMesh = new THREE.Mesh(caseGeo, caseMat);
+        caseMesh.renderOrder = 12;
+        this.urbanRailGroup.add(caseMesh);
+      }
+
+      const bedGeo = this._createZoomRibbonGeometry(stakes, 0, stakes.length - 1, minL, maxL, 0.146);
+      const bedMat = this._createZoomRibbonMaterial({
+        colorHex: 0xfaf8f2,
+        opacity: 0.95,
+        physSpacing,
+        pxSpacing,
+        physHalfW: isTram || isBranch ? 0.015 : 0.019,
+        pxHalfW: isTram || isBranch ? 1.24 : 1.54
+      });
+      const bedMesh = new THREE.Mesh(bedGeo, bedMat);
+      bedMesh.renderOrder = 13;
+      this.urbanRailGroup.add(bedMesh);
+
+      for (const lane of lanes) {
+        const tGeo = this._createZoomRibbonGeometry(stakes, 0, stakes.length - 1, lane, lane, 0.156);
+        const tMat = this._createZoomRibbonMaterial({
+          colorHex: uLine.colorHex,
+          opacity: 0.98,
+          physSpacing,
+          pxSpacing,
+          physHalfW: isTram ? 0.0088 : 0.0102,
+          pxHalfW: isTram || isBranch ? 0.74 : isCoastal ? 0.88 : 0.82
+        });
+        const tMesh = new THREE.Mesh(tGeo, tMat);
+        tMesh.renderOrder = 14;
+        this.urbanRailGroup.add(tMesh);
+      }
+
+      // Map callout badge for Coastal Scenic Trunk Lines so seaside corridors are clearly labeled along bays!
+      if (isCoastal && !isBranch) {
+        const midS = stakes[Math.floor(stakes.length * 0.52)];
+        if (midS) {
+          const cBadge = document.createElement('div');
+          cBadge.className = 'map-line-badge spec-coastal';
+          cBadge.innerHTML = `<span class="badge-tag">海岸线</span><span>${uLine.name}</span>`;
+          cBadge.title = '点击放大查看海岸观光铁道与海滨站点';
+          cBadge.addEventListener('click', e => {
+            e.stopPropagation();
+            this.focusPoint(midS.x, midS.z, 36);
+          });
+          this.overlayEl.appendChild(cBadge);
+          this.labelElements.push({
+            el: cBadge,
+            type: 'coastal_line',
+            priority: 85,
+            approxW: 112,
+            approxH: 20,
+            x: midS.x * WORLD_SCALE,
+            z: midS.z * WORLD_SCALE
+          });
+        }
+      }
+    }
+
+    // 2. Render Tokyo-style Interchange Bullseyes (◎), Suburban Town Rings & Ward Station Nodes
+    const xferRimGeo = new THREE.CircleGeometry(1.26, 24);
+    xferRimGeo.rotateX(-Math.PI / 2);
+    const xferMidGeo = new THREE.CircleGeometry(0.92, 24);
+    xferMidGeo.rotateX(-Math.PI / 2);
+    const xferCoreGeo = new THREE.CircleGeometry(0.52, 20);
+    xferCoreGeo.rotateX(-Math.PI / 2);
+
+    const townRimGeo = new THREE.CircleGeometry(1.08, 22);
+    townRimGeo.rotateX(-Math.PI / 2);
+    const outerGeo = new THREE.CircleGeometry(1.0, 20);
+    outerGeo.rotateX(-Math.PI / 2);
+    const innerGeo = new THREE.CircleGeometry(0.62, 20);
+    innerGeo.rotateX(-Math.PI / 2);
+
+    for (const w of wardStations) {
+      const x = w.x * WORLD_SCALE;
+      const z = w.z * WORLD_SCALE;
+      const isXfer = Boolean(w.isTransfer);
+      const isTown = w.tier === 'commuter_town';
+      const holder = new THREE.Group();
+      holder.position.set(x, isXfer ? 0.36 : 0.34, z);
+
+      if (isXfer) {
+        const rim = new THREE.Mesh(
+          xferRimGeo,
+          new THREE.MeshBasicMaterial({ color: 0x1a252e, depthTest: false })
+        );
+        rim.renderOrder = 34;
+        holder.add(rim);
+
+        const mid = new THREE.Mesh(
+          xferMidGeo,
+          new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: false })
+        );
+        mid.renderOrder = 35;
+        holder.add(mid);
+
+        const core = new THREE.Mesh(
+          xferCoreGeo,
+          new THREE.MeshBasicMaterial({ color: w.colorHex, depthTest: false })
+        );
+        core.renderOrder = 36;
+        holder.add(core);
+      } else if (isTown) {
+        const rim = new THREE.Mesh(
+          townRimGeo,
+          new THREE.MeshBasicMaterial({ color: 0x24333f, depthTest: false })
+        );
+        rim.renderOrder = 33;
+        holder.add(rim);
+
+        const mid = new THREE.Mesh(
+          innerGeo,
+          new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: false })
+        );
+        mid.renderOrder = 34;
+        holder.add(mid);
+
+        const core = new THREE.Mesh(
+          xferCoreGeo,
+          new THREE.MeshBasicMaterial({ color: w.colorHex, depthTest: false })
+        );
+        core.renderOrder = 35;
+        holder.add(core);
+      } else {
+        const outer = new THREE.Mesh(
+          outerGeo,
+          new THREE.MeshBasicMaterial({ color: w.colorHex, depthTest: false })
+        );
+        outer.renderOrder = 33;
+        holder.add(outer);
+
+        const inner = new THREE.Mesh(
+          innerGeo,
+          new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: false })
+        );
+        inner.renderOrder = 34;
+        holder.add(inner);
+      }
+
+      this.urbanRailGroup.add(holder);
+      this.wardMarkerHolders.push({ holder, tier: w.tier, isTransfer: isXfer });
+
+      const isCoastSt = Boolean(w.isCoastal);
+      const wel = document.createElement('div');
+      const extraCls = `${isXfer ? ' ward-transfer' : ''}${isCoastSt && !isXfer ? ' ward-coastal' : ''}`;
+      wel.className = `map-ward-label ward-${w.tier}${extraCls}`;
+      const lineCount = w.lineIds ? w.lineIds.length : 1;
+      if (isXfer) {
+        const xferTxt = lineCount >= 3 ? `${lineCount}线` : '换乘';
+        wel.innerHTML = `<span class="wd-xfer-icon" style="border-color:${w.colorHex}"></span><span>${w.name}</span><span class="wd-xfer-tag">${xferTxt}</span>`;
+      } else if (isTown) {
+        wel.innerHTML = `<span class="wd-dot" style="background:${w.colorHex}"></span><span>${w.name}</span><span class="wd-pop">${w.populationWan || 12}万</span>`;
+      } else {
+        wel.innerHTML = `<span class="wd-dot" style="background:${w.colorHex}"></span><span>${w.name}</span>`;
+      }
+      wel.addEventListener('click', e => {
+        e.stopPropagation();
+        this.focusPoint(w.x, w.z, isXfer || isTown ? 18 : 13);
+      });
+      this.overlayEl.appendChild(wel);
+
+      const priority =
+        isXfer ? 76 :
+        isTown ? 72 :
+        isCoastSt ? 62 :
+        w.tier === 'subcenter' ? 58 :
+        w.tier === 'ward' ? 42 : 28;
+      const approxW = isXfer ? 78 : isTown ? 74 : isCoastSt ? 64 : 56;
+      this.labelElements.push({
+        el: wel,
+        type: 'ward',
+        wardTier: w.tier,
+        isTransfer: isXfer,
+        isCoastal: isCoastSt,
+        priority,
+        approxW,
+        approxH: 18,
+        x,
+        z
+      });
+    }
+  }
+
   _build2DTrains(lines) {
-    const simFleet = this.trainSim.buildFleet(lines);
+    const simFleet = this.trainSim.buildFleet(lines, this.urbanRailData?.urbanLines || []);
 
     // Normalized unit car: width = 1.0, length = 2.65
     const outlineGeo = new THREE.PlaneGeometry(1.0, 2.65);
@@ -1504,6 +1764,9 @@ export class RailwayScene {
 
     const stripeGeo = new THREE.PlaneGeometry(0.32, 2.10);
     stripeGeo.rotateX(-Math.PI / 2);
+
+    const urbanStripeGeo = new THREE.PlaneGeometry(0.58, 2.28);
+    urbanStripeGeo.rotateX(-Math.PI / 2);
 
     const noseShape = new THREE.Shape();
     noseShape.moveTo(-0.38, -1.18);
@@ -1557,7 +1820,7 @@ export class RailwayScene {
             depthTest: false
           });
           materials.push(stMat);
-          const stMesh = new THREE.Mesh(stripeGeo, stMat);
+          const stMesh = new THREE.Mesh(simTrain.isUrban ? urbanStripeGeo : stripeGeo, stMat);
           stMesh.position.y = 0.33;
           stMesh.renderOrder = 32;
           carHolder.add(stMesh);
@@ -1650,21 +1913,32 @@ export class RailwayScene {
     const isBuiltFn = lineIdx => !this.isConstructing || lineIdx < this.activeBuildLineIdx;
 
     const upp = this.sharedUnitsPerPixel.value;
-    // Match exact GPU track spacing & keep train width a slender ~2.9px on screen (or 3.6m true physical width!)
+    // Match exact GPU track spacing & true physical car widths (3.6m intercity, 3.0m metro/loop, 2.5m tram)
     const trackSpacing = Math.max(REAL_TRACK_SPACING, SCREEN_TRACK_SPACING_PX * upp);
+    const urbanTrackSpacing = Math.max(0.040, 2.65 * upp);
+    const tramTrackSpacing = Math.max(0.034, 2.25 * upp);
     const carWidthUnits = Math.min(0.45, Math.max(0.036, 2.9 * upp));
+    const urbanCarWidthUnits = Math.min(0.42, Math.max(0.030, 2.75 * upp));
+    const tramCarWidthUnits = Math.min(0.36, Math.max(0.025, 2.45 * upp));
     const carSpacingM = (2.82 * carWidthUnits) / WORLD_SCALE;
+    const urbanCarSpacingM = (2.78 * urbanCarWidthUnits) / WORLD_SCALE;
+    const tramCarSpacingM = (2.74 * tramCarWidthUnits) / WORLD_SCALE;
 
     // Sync current visual consist half-span before stepping physics so terminal turnbacks have 0.00mm jump
     for (const tv of this.trainVisuals) {
-      tv.simTrain.visualHalfSpanM = 0.5 * (tv.cars.length - 1) * carSpacingM;
+      const isTram = tv.simTrain.cls.code === 'urban_tram';
+      const spM = isTram ? tramCarSpacingM : tv.simTrain.isUrban ? urbanCarSpacingM : carSpacingM;
+      tv.simTrain.visualHalfSpanM = 0.5 * (tv.cars.length - 1) * spM;
     }
 
     this.trainSim.update(dt, isBuiltFn);
 
+    const showUrbanTrainBadges = this.viewHeight <= 145;
+    const showCoastalTrainBadges = this.viewHeight <= 310;
+
     for (const tv of this.trainVisuals) {
       const tr = tv.simTrain;
-      const built = isBuiltFn(tr.lineIndex);
+      const built = tr.isUrban ? !this.isConstructing : isBuiltFn(tr.lineIndex);
 
       if (!built) {
         for (const c of tv.cars) c.visible = false;
@@ -1672,24 +1946,27 @@ export class RailwayScene {
         continue;
       }
 
-      const halfSpanM = 0.5 * (tv.cars.length - 1) * carSpacingM;
+      const isTram = tr.cls.code === 'urban_tram';
+      const isCoastalTrain = tr.cls.code === 'coastal_scenic';
+      const activeSpacing = isTram ? tramTrackSpacing : tr.isUrban ? urbanTrackSpacing : trackSpacing;
+      const activeCarW = isTram ? tramCarWidthUnits : tr.isUrban ? urbanCarWidthUnits : carWidthUnits;
+      const activeCarSpacingM = isTram ? tramCarSpacingM : tr.isUrban ? urbanCarSpacingM : carSpacingM;
+      const halfSpanM = 0.5 * (tv.cars.length - 1) * activeCarSpacingM;
       let headInTunnel = false;
 
       for (let ci = 0; ci < tv.cars.length; ci++) {
         const car = tv.cars[ci];
-        // Centered consist parameterization: each car samples the exact continuous spatial rail curve
-        // (including station-throat crossovers, 4-to-2 turnouts, passing sidings & terminal stubs!)
-        const sCar = tr.centerS + tr.routeDir * (halfSpanM - ci * carSpacingM);
-        const pMid = this.trainSim.sampleRouteRailPoint(tr, sCar, trackSpacing, WORLD_SCALE);
-        const pBack = this.trainSim.sampleRouteRailPoint(tr, sCar - tr.routeDir * 3.0, trackSpacing, WORLD_SCALE);
-        const pFwd = this.trainSim.sampleRouteRailPoint(tr, sCar + tr.routeDir * 3.0, trackSpacing, WORLD_SCALE);
+        const sCar = tr.centerS + tr.routeDir * (halfSpanM - ci * activeCarSpacingM);
+        const pMid = this.trainSim.sampleRouteRailPoint(tr, sCar, activeSpacing, WORLD_SCALE);
+        const pBack = this.trainSim.sampleRouteRailPoint(tr, sCar - tr.routeDir * 3.0, activeSpacing, WORLD_SCALE);
+        const pFwd = this.trainSim.sampleRouteRailPoint(tr, sCar + tr.routeDir * 3.0, activeSpacing, WORLD_SCALE);
 
         const hdx = pFwd.wx - pBack.wx;
         const hdz = pFwd.wz - pBack.wz;
 
         car.visible = true;
         car.position.set(pMid.wx, 0, pMid.wz);
-        car.scale.set(carWidthUnits, 1, carWidthUnits);
+        car.scale.set(activeCarW, 1, activeCarW);
         car.rotation.y = Math.atan2(hdx, hdz);
 
         if (ci === 0) {
@@ -1707,7 +1984,9 @@ export class RailwayScene {
       for (const m of tv.materials) m.opacity = targetOpacity;
 
       const isFollowed = this.followedTrainId === tr.id;
-      if (!this.showTrainBadges && !isFollowed) {
+      const badgeAllowed = isCoastalTrain ? showCoastalTrainBadges : showUrbanTrainBadges;
+      const hideUrbanBadge = tr.isUrban && !badgeAllowed && !isFollowed;
+      if ((!this.showTrainBadges && !isFollowed) || hideUrbanBadge) {
         tv.badgeEl.style.display = 'none';
       } else {
         const scr = this.worldToScreen2D(tr.headWorld.x, tr.headWorld.z);
@@ -1735,31 +2014,74 @@ export class RailwayScene {
   }
 
   _updateLabels() {
-    const showTodPois = this.viewHeight <= 95;
+    if (!this._labelsSorted) {
+      this.labelElements.sort((a, b) => (b.priority || 0) - (a.priority || 0));
+      this._labelsSorted = true;
+    }
+
+    const vh = this.viewHeight;
+    const closeStreetZoom = vh <= 26;
+    const placedBoxes = [];
 
     for (const item of this.labelElements) {
-      if (item.type === 'poi' && !showTodPois) {
+      let allow = true;
+      if (item.type === 'poi') {
+        allow = vh <= 82;
+      } else if (item.type === 'coastal_line') {
+        allow = vh <= 480;
+      } else if (item.type === 'ward') {
+        const maxVH =
+          item.isTransfer ? 245 :
+          item.wardTier === 'commuter_town' ? 260 :
+          item.isCoastal ? 195 :
+          item.wardTier === 'subcenter' ? 175 :
+          item.wardTier === 'ward' ? 135 : 88;
+        allow = vh <= maxVH;
+      } else if (item.type === 'line' && this.isConstructing) {
+        const idx = this.lines.findIndex(l => l.id === item.lineId);
+        if (idx > this.activeBuildLineIdx) allow = false;
+      }
+
+      if (!allow) {
         item.el.style.display = 'none';
         continue;
-      }
-      if (item.type === 'line' && this.isConstructing) {
-        const idx = this.lines.findIndex(l => l.id === item.lineId);
-        if (idx > this.activeBuildLineIdx) {
-          item.el.style.display = 'none';
-          continue;
-        }
       }
 
       const scr = this.worldToScreen2D(item.x, item.z);
       if (!scr.visible) {
         item.el.style.display = 'none';
-      } else {
-        item.el.style.display = '';
-        const yOff = item.type === 'poi' ? -3 : -8;
-        item.el.style.transform = `translate(-50%, -100%) translate(${scr.sx.toFixed(1)}px, ${(scr.sy + yOff).toFixed(1)}px)`;
-        if (item.type === 'line') {
-          item.el.classList.toggle('is-selected', item.lineId === this.selectedLineId);
+        continue;
+      }
+
+      const yOff = item.type === 'poi' ? -3 : -8;
+      const halfW = (item.approxW || 64) * 0.5;
+      const boxH = item.approxH || 18;
+      const x0 = scr.sx - halfW;
+      const x1 = scr.sx + halfW;
+      const y1 = scr.sy + yOff;
+      const y0 = y1 - boxH;
+
+      let collided = false;
+      if (item.type !== 'station' && !(closeStreetZoom && item.type === 'ward')) {
+        for (let i = 0; i < placedBoxes.length; i++) {
+          const b = placedBoxes[i];
+          if (x0 < b.x1 && x1 > b.x0 && y0 < b.y1 && y1 > b.y0) {
+            collided = true;
+            break;
+          }
         }
+      }
+
+      if (collided) {
+        item.el.style.display = 'none';
+        continue;
+      }
+
+      placedBoxes.push({ x0, y0, x1, y1 });
+      item.el.style.display = '';
+      item.el.style.transform = `translate(-50%, -100%) translate(${scr.sx.toFixed(1)}px, ${y1.toFixed(1)}px)`;
+      if (item.type === 'line') {
+        item.el.classList.toggle('is-selected', item.lineId === this.selectedLineId);
       }
     }
   }
@@ -1926,6 +2248,7 @@ export class RailwayScene {
   _clearLabels() {
     if (this.overlayEl) this.overlayEl.innerHTML = '';
     this.labelElements = [];
+    this._labelsSorted = false;
   }
 
   _clearGroup(group) {

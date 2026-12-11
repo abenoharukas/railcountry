@@ -1140,3 +1140,179 @@ input[type="range"] {
   font-size: 14px;
   text-align: center;
 }
+
+/* Intra-City Urban Rail (Tokyo 23-Ward Style Loop / Metro / Tram & Ward Stations) */
+.sw-urban-loop {
+  background: linear-gradient(180deg, #6cb33f 0 36%, transparent 36% 64%, #6cb33f 64% 100%);
+}
+
+.sw-urban-metro {
+  background: linear-gradient(180deg, #009bbf 0 36%, transparent 36% 64%, #f39700 64% 100%);
+}
+
+.sw-urban-tram {
+  height: 3px;
+  background: #8b5cf6;
+}
+
+.chip-urban {
+  background: #3d7a37;
+}
+
+.map-ward-label {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1.5px 5.5px;
+  border-radius: 3px;
+  background: rgba(252, 250, 245, 0.91);
+  border: 1px solid rgba(40, 56, 66, 0.30);
+  color: #263540;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: auto;
+  cursor: pointer;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+  z-index: 12;
+  will-change: transform;
+}
+
+.map-ward-label:hover {
+  background: #fff9e6;
+  border-color: #b87c09;
+  z-index: 22;
+}
+
+.map-ward-label.ward-subcenter {
+  border-color: rgba(74, 128, 42, 0.55);
+  font-size: 10.5px;
+}
+
+.map-ward-label.ward-transfer {
+  background: rgba(255, 253, 247, 0.96);
+  border: 1.5px solid #1e2b34;
+  color: #162028;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1.5px 6px;
+  box-shadow: 0 2px 5px rgba(15, 23, 30, 0.22);
+  z-index: 13;
+}
+
+.map-ward-label.ward-commuter_town {
+  background: rgba(251, 247, 238, 0.94);
+  border: 1px solid rgba(122, 52, 38, 0.48);
+  font-size: 10.5px;
+}
+
+.map-ward-label .wd-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.map-ward-label .wd-xfer-icon {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 2px solid #009bbf;
+  background: #fff;
+  box-shadow: 0 0 0 1px #1a252e;
+  flex-shrink: 0;
+}
+
+.map-ward-label .wd-xfer-tag {
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  padding: 0 3px;
+  border-radius: 2px;
+  background: #1f2d37;
+  color: #fbf7ee;
+}
+
+.map-ward-label .wd-pop {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 500;
+  color: #5a6872;
+}
+
+.sw-xfer {
+  width: 11px;
+  height: 11px;
+  margin: 0 6.5px;
+  border-radius: 50%;
+  background: #009bbf;
+  border: 2px solid #fff;
+  box-shadow: 0 0 0 1.5px #1a252e;
+}
+
+.cls-metro_loop .tr-no,
+.tr-inline-badge.cls-metro_loop,
+.hud-train-no.cls-metro_loop {
+  background: #4e8c28;
+}
+
+.cls-metro_subway .tr-no,
+.tr-inline-badge.cls-metro_subway,
+.hud-train-no.cls-metro_subway {
+  background: #0082a3;
+}
+
+.cls-urban_tram .tr-no,
+.tr-inline-badge.cls-urban_tram,
+.hud-train-no.cls-urban_tram {
+  background: #7c4de0;
+}
+
+.train-card.tr-border-metro_loop { border-left-color: #6cb33f; }
+.train-card.tr-border-metro_subway { border-left-color: #009bbf; }
+.train-card.tr-border-urban_tram { border-left-color: #8b5cf6; }
+.train-card.tr-border-coastal_scenic { border-left-color: #0b6bcb; }
+
+.cls-coastal_scenic .tr-no,
+.tr-inline-badge.cls-coastal_scenic,
+.hud-train-no.cls-coastal_scenic {
+  background: #0b6bcb;
+}
+
+.map-line-badge.spec-coastal {
+  background: rgba(242, 250, 255, 0.94);
+  border-color: rgba(11, 107, 203, 0.58);
+}
+
+.map-line-badge.spec-coastal .badge-tag {
+  background: #0b6bcb;
+}
+
+.map-ward-label.ward-coastal {
+  background: rgba(244, 251, 255, 0.94);
+  border-color: rgba(11, 107, 203, 0.45);
+  color: #133b5c;
+}
+
+.corridor-card.branch-card {
+  margin-left: 14px;
+  padding: 5.5px 8px;
+  background: rgba(250, 246, 237, 0.86);
+  border-left-width: 3px;
+}
+
+.corridor-card.branch-card .corr-name {
+  font-size: 11.5px;
+}
+
+.corridor-card.coastal-card {
+  background: linear-gradient(90deg, rgba(232, 245, 255, 0.65) 0%, rgba(253, 250, 243, 0.95) 48%);
+}
+
+.sw-coastal {
+  background: linear-gradient(180deg, #0b6bcb 0 36%, transparent 36% 64%, #228be6 64% 100%);
+}
+

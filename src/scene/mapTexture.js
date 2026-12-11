@@ -126,6 +126,26 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
   }
 
   const districts = urbanData?.districts || [];
+  // Bucket station catchment districts into a coarse 2.5km spatial grid for O(1) per-pixel lookup
+  const dCellM = 2500;
+  const dCols = Math.max(1, Math.ceil(terrain.widthM / dCellM));
+  const dRows = Math.max(1, Math.ceil(terrain.heightM / dCellM));
+  const dBuckets = Array.from({ length: dCols * dRows }, () => []);
+  const halfWM = terrain.widthM * 0.5;
+  const halfHM = terrain.heightM * 0.5;
+  for (let di = 0; di < districts.length; di++) {
+    const d = districts[di];
+    const c0 = Math.max(0, Math.floor((d.x - d.radiusM + halfWM) / dCellM));
+    const c1 = Math.min(dCols - 1, Math.floor((d.x + d.radiusM + halfWM) / dCellM));
+    const r0 = Math.max(0, Math.floor((d.z - d.radiusM + halfHM) / dCellM));
+    const r1 = Math.min(dRows - 1, Math.floor((d.z + d.radiusM + halfHM) / dCellM));
+    for (let r = r0; r <= r1; r++) {
+      for (let c = c0; c <= c1; c++) {
+        dBuckets[r * dCols + c].push(d);
+      }
+    }
+  }
+
   const pixelSizeM = terrain.cellSizeM / scale;
   const sunX = -0.62;
   const sunY = -0.62;
@@ -135,6 +155,7 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
     const yPrev = Math.max(0, py - 1);
     const yNext = Math.min(h - 1, py + 1);
     const worldZ = ((py + 0.5) / h - 0.5) * terrain.heightM;
+    const dRow = Math.max(0, Math.min(dRows - 1, Math.floor((worldZ + halfHM) / dCellM)));
 
     for (let px = 0; px < w; px++) {
       const xPrev = Math.max(0, px - 1);
@@ -170,12 +191,14 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
       if (sdfCoastPx > -1.25) {
         landRgb = samplePalette(LAND_STOPS, Math.max(0, z));
 
-        if (districts.length > 0 && z < 280) {
+        if (districts.length > 0 && z < 340) {
           const worldX = ((px + 0.5) / w - 0.5) * terrain.widthM;
+          const dCol = Math.max(0, Math.min(dCols - 1, Math.floor((worldX + halfWM) / dCellM)));
+          const cellDistricts = dBuckets[dRow * dCols + dCol];
           let maxUrban = 0;
           let inTodCore = 0;
-          for (let di = 0; di < districts.length; di++) {
-            const d = districts[di];
+          for (let di = 0; di < cellDistricts.length; di++) {
+            const d = cellDistricts[di];
             const dx = worldX - d.x;
             const dz = worldZ - d.z;
             const dist2 = dx * dx + dz * dz;
@@ -184,20 +207,20 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
               const dist = Math.sqrt(dist2);
               const u = 1.0 - dist / d.radiusM;
               if (u > maxUrban) maxUrban = u;
-              const todR = d.todRadiusM || 400;
+              const todR = d.todRadiusM || 300;
               if (dist <= todR * 1.08) {
                 inTodCore = Math.max(inTodCore, 1.0 - dist / (todR * 1.08));
               }
             }
           }
           if (maxUrban > 0) {
-            const uBlend = Math.min(0.84, maxUrban * 1.15);
+            const uBlend = Math.min(0.86, maxUrban * 1.18);
             landRgb[0] = lerp(landRgb[0], 237, uBlend);
             landRgb[1] = lerp(landRgb[1], 233, uBlend);
             landRgb[2] = lerp(landRgb[2], 225, uBlend);
           }
           if (inTodCore > 0) {
-            const cBlend = Math.min(0.65, 0.25 + inTodCore * 0.55);
+            const cBlend = Math.min(0.65, 0.24 + inTodCore * 0.54);
             landRgb[0] = lerp(landRgb[0], 238, cBlend);
             landRgb[1] = lerp(landRgb[1], 221, cBlend);
             landRgb[2] = lerp(landRgb[2], 208, cBlend);

@@ -1,5 +1,6 @@
 import { TerrainSystem } from './core/terrain.js';
 import { RailwayAutoPlanner, TRACK_SPECS } from './core/planner.js';
+import { UrbanRailPlanner } from './core/metro.js';
 import { UrbanWorldGenerator } from './core/urban.js';
 import { RailwayScene } from './scene/RailwayScene.js';
 import { ElevationChart } from './ui/ElevationChart.js';
@@ -24,6 +25,8 @@ class RailCountryApp {
 
     this.terrain = null;
     this.planner = null;
+    this.urbanRailPlanner = null;
+    this.urbanRailData = null;
     this.urbanGen = null;
     this.urbanData = null;
     this.stations = [];
@@ -195,6 +198,7 @@ class RailCountryApp {
         const tab = btn.dataset.tab;
         this.state.activeRightTab = tab;
         document.getElementById('tab-pane-lines').classList.toggle('hidden', tab !== 'lines');
+        document.getElementById('tab-pane-urban').classList.toggle('hidden', tab !== 'urban');
         document.getElementById('tab-pane-trains').classList.toggle('hidden', tab !== 'trains');
         if (tab === 'trains') this._renderTrainRosterUI();
       });
@@ -249,6 +253,7 @@ class RailCountryApp {
     });
 
     this.planner = new RailwayAutoPlanner(this.terrain);
+    this.urbanRailPlanner = new UrbanRailPlanner(this.terrain);
     this.urbanGen = new UrbanWorldGenerator(this.terrain);
 
     if (regenerateStations) {
@@ -268,16 +273,19 @@ class RailCountryApp {
     this.lines = result.lines;
     this.summary = result.summary;
 
-    // Generate cities, street grids, intercity highways, houses, harbor piers & forests respecting railway corridors!
-    this.urbanData = this.urbanGen.generate(this.stations, this.lines);
+    // Plan Tokyo 23-ward style intra-city loops, subways, streetcars & 2.5km suburban railway towns
+    this.urbanRailData = this.urbanRailPlanner.planAllCities(this.stations, this.lines);
+
+    // Generate cities, 1km TOD station neighborhoods, intercity highways & forests respecting all rail corridors!
+    this.urbanData = this.urbanGen.generate(this.stations, this.lines, this.urbanRailData);
 
     const areaKm2 = (this.state.widthKm * this.state.heightKm).toLocaleString();
     const bldgCount = (this.urbanData.buildings.length + this.urbanData.stationStructures.length).toLocaleString();
-    const hwyCount = this.urbanData.highways.length;
+    const uSum = this.urbanRailData.summary;
     document.getElementById('region-subtitle').textContent =
-      `幅面 ${this.state.widthKm} × ${this.state.heightKm} km (${areaKm2} km²) · 城镇 ${this.stations.length} 座 · 房屋建筑 ${bldgCount} 栋 · 城际公路 ${hwyCount} 条`;
+      `幅面 ${this.state.widthKm} × ${this.state.heightKm} km (${areaKm2} km²) · ${uSum.totalStationNodes} 座车站 · 主线 ${this.lines.length + uSum.trunkLineCount} 条 + 支线 ${uSum.branchLineCount} 条 (含海岸线 ${uSum.coastalLineCount} 条) · 建筑 ${bldgCount} 栋`;
 
-    this.scene.setWorld(this.terrain, this.stations, this.lines, this.urbanData, { animateConstruction });
+    this.scene.setWorld(this.terrain, this.stations, this.lines, this.urbanData, this.urbanRailData, { animateConstruction });
     if (resetCamera) {
       this.scene.resetCameraOverview();
     }
@@ -451,9 +459,11 @@ class RailCountryApp {
 
   _renderLedgerUI() {
     const sum = this.summary;
+    const uSum = this.urbanRailData?.summary || { lineCount: 0, totalKm: 0, wardCount: 0 };
     const trainCount = this.scene.trainSim.trains.length;
+    const combinedRouteKm = Number((sum.totalRouteKm + uSum.totalKm).toFixed(1));
 
-    document.getElementById('kpi-route-km').innerHTML = `${sum.totalRouteKm} <small>km</small>`;
+    document.getElementById('kpi-route-km').innerHTML = `${combinedRouteKm} <small>km</small>`;
     document.getElementById('kpi-track-km').innerHTML = `${sum.totalTrackKm} <small>km</small>`;
     document.getElementById('kpi-bt-ratio').innerHTML = `${sum.bridgeTunnelRatio} <small>%</small>`;
     document.getElementById('kpi-train-cnt').innerHTML = `${trainCount} <small>列</small>`;
@@ -461,6 +471,10 @@ class RailCountryApp {
     document.getElementById('cnt-quad').textContent = String(sum.quadCount);
     document.getElementById('cnt-double').textContent = String(sum.doubleCount);
     document.getElementById('cnt-single').textContent = String(sum.singleCount);
+    const cntUrbanEl = document.getElementById('cnt-urban');
+    if (cntUrbanEl) cntUrbanEl.textContent = String(uSum.lineCount);
+
+    this._renderUrbanLedgerUI();
 
     const listEl = document.getElementById('corridor-list');
     listEl.innerHTML = '';
@@ -494,6 +508,61 @@ class RailCountryApp {
 
       card.addEventListener('click', () => {
         this.handleSelectLine(line.id === this.state.selectedLineId ? null : line.id);
+      });
+      listEl.appendChild(card);
+    }
+  }
+
+  _renderUrbanLedgerUI() {
+    const listEl = document.getElementById('urban-corridor-list');
+    if (!listEl) return;
+    listEl.innerHTML = '';
+    const urbanLines = this.urbanRailData?.urbanLines || [];
+    for (const ul of urbanLines) {
+      const isBranch = Boolean(ul.isBranch);
+      const card = document.createElement('div');
+      card.className = `corridor-card urban-card${isBranch ? ' branch-card' : ''}${ul.isCoastal ? ' coastal-card' : ''}`;
+      card.style.borderLeftColor = ul.colorHex;
+
+      if (isBranch) {
+        const newStops = ul.stops.slice(1);
+        const branchStopNames = newStops.map(s => s.name).join(' · ');
+        card.innerHTML = `
+          <div class="corr-top">
+            <span class="corr-name">↳ ${ul.name}</span>
+            <span class="corr-tag" style="background:${ul.colorHex};color:#fff;">${ul.spec.shortLabel} · ${newStops.length}站</span>
+          </div>
+          <div class="corr-endpoints">自 <b>${ul.junctionName || ul.stops[0]?.name}</b> 分岐 → ${branchStopNames}</div>
+          <div class="corr-meta">
+            <span>${ul.lengthKm}km</span>
+            <span>${ul.trackCount === 1 ? '单线折返支线' : '双轨分岐支线'}</span>
+            <span class="follow-link">定位支线 →</span>
+          </div>
+        `;
+      } else {
+        const xferCount = ul.stops.filter(s => s.isHub || s.ward?.isTransfer).length;
+        const stopNames = ul.stops.slice(0, 4).map(s => s.name).join(' · ') + (ul.stops.length > 4 ? ' …' : '');
+        const modeDesc =
+          ul.isCoastal ? '海滨观光铁道 (C列车)' :
+          ul.isLoop ? '双向环状本线 (外/内环)' :
+          ul.spec.code === 'urban_tram' ? '路面电铁本线' :
+          '双轨地铁本线';
+        card.innerHTML = `
+          <div class="corr-top">
+            <span class="corr-name">${ul.name}</span>
+            <span class="corr-tag" style="background:${ul.colorHex};color:#fff;">${ul.spec.shortLabel} · ${ul.stops.length}站</span>
+          </div>
+          <div class="corr-endpoints">${ul.cityName} · 共 ${ul.stops.length} 站 / 换乘×${xferCount} (${stopNames})</div>
+          <div class="corr-meta">
+            <span>${ul.lengthKm}km</span>
+            <span>${modeDesc}</span>
+            <span class="follow-link">定位本线 →</span>
+          </div>
+        `;
+      }
+
+      card.addEventListener('click', () => {
+        this.scene.focusPoint(ul.cityX, ul.cityZ, isBranch ? 22 : 36);
       });
       listEl.appendChild(card);
     }

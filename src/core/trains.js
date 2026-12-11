@@ -58,6 +58,67 @@ export const TRAIN_CLASSES = {
     roofColor: 0x4d5b59,
     isFreight: false,
     expressSkipMinor: false
+  },
+  metro_loop: {
+    code: 'metro_loop',
+    prefix: 'Y',
+    typeName: '环状电车',
+    carCount: 6,
+    maxSpeedKmh: 85,
+    accelKmhPerSec: 46,
+    brakeKmhPerSec: 62,
+    bodyColor: 0xf1f5f0,
+    stripeColor: 0x6cb33f,
+    roofColor: 0x6b776e,
+    isFreight: false,
+    isUrban: true,
+    expressSkipMinor: false
+  },
+  metro_subway: {
+    code: 'metro_subway',
+    prefix: 'M',
+    typeName: '市内地铁',
+    carCount: 5,
+    maxSpeedKmh: 90,
+    accelKmhPerSec: 48,
+    brakeKmhPerSec: 64,
+    bodyColor: 0xe8eef2,
+    stripeColor: 0x009bbf,
+    roofColor: 0x5c6b75,
+    isFreight: false,
+    isUrban: true,
+    expressSkipMinor: false
+  },
+  urban_tram: {
+    code: 'urban_tram',
+    prefix: 'T',
+    typeName: '路面电车',
+    carCount: 2,
+    maxSpeedKmh: 55,
+    accelKmhPerSec: 36,
+    brakeKmhPerSec: 54,
+    bodyColor: 0xf6f0dc,
+    stripeColor: 0x8b5cf6,
+    roofColor: 0x675b78,
+    isFreight: false,
+    isUrban: true,
+    expressSkipMinor: false
+  },
+  coastal_scenic: {
+    code: 'coastal_scenic',
+    prefix: 'C',
+    typeName: '海岸观光列',
+    carCount: 4,
+    maxSpeedKmh: 78,
+    accelKmhPerSec: 40,
+    brakeKmhPerSec: 58,
+    bodyColor: 0xfdfaf0,
+    stripeColor: 0x0b6bcb,
+    roofColor: 0x4d687d,
+    isFreight: false,
+    isUrban: true,
+    isCoastal: true,
+    expressSkipMinor: false
   }
 };
 
@@ -207,20 +268,36 @@ export class TrainSimulator {
         usedStations.add(prevLeg.startStation.id);
       }
 
-      // Finalize cumulative distances along this continuous C1 route
+      // Finalize cumulative distances along this continuous C1 route (including 2.4km suburban commuter towns!)
       let cumS = 0;
       const stations = [chain[0].startStation];
       const stationS = [0];
+      let majorStopCount = 1;
       let maxTc = 1;
       let minTc = 4;
 
       chain.forEach((leg, idx) => {
         leg.legIndex = idx;
         leg.startS = cumS;
+
+        // Include intermediate 2.4km suburban railway towns on double & quad corridors
+        if (leg.trackCount >= 2 && leg.line.commuterStops && leg.line.commuterStops.length > 0) {
+          const orderedTowns =
+            leg.dir === 1 ? leg.line.commuterStops : [...leg.line.commuterStops].reverse();
+          for (const cs of orderedTowns) {
+            const sInLeg = leg.dir === 1 ? cs.distM : leg.lengthM - cs.distM;
+            if (sInLeg > 450 && sInLeg < leg.lengthM - 450) {
+              stations.push(cs);
+              stationS.push(cumS + sInLeg);
+            }
+          }
+        }
+
         cumS += leg.lengthM;
         leg.endS = cumS;
         stations.push(leg.endStation);
         stationS.push(cumS);
+        majorStopCount++;
         if (leg.trackCount > maxTc) maxTc = leg.trackCount;
         if (leg.trackCount < minTc) minTc = leg.trackCount;
         covered.add(leg.lineIndex);
@@ -228,7 +305,13 @@ export class TrainSimulator {
 
       const originSt = stations[0];
       const destSt = stations[stations.length - 1];
-      const stopCountLabel = stations.length > 2 ? ` (${stations.length}站贯通)` : '';
+      const townStopCount = stations.length - majorStopCount;
+      const stopCountLabel =
+        townStopCount > 0
+          ? ` (${majorStopCount}城+${townStopCount}町站)`
+          : majorStopCount > 2
+            ? ` (${majorStopCount}站贯通)`
+            : '';
 
       routes.push({
         id: `RT-${String(routes.length + 1).padStart(2, '0')}`,
@@ -251,7 +334,7 @@ export class TrainSimulator {
    * Spawn realistic scheduled train fleet operating on through-running multi-corridor routes
    * @param {Array} lines
    */
-  buildFleet(lines) {
+  buildFleet(lines, urbanLines = []) {
     this.trains = [];
     this.routes = this._buildThroughRoutes(lines);
     let serialNum = 101;
@@ -356,7 +439,120 @@ export class TrainSimulator {
       }
     }
 
+    if (urbanLines && urbanLines.length > 0) {
+      this._appendUrbanFleet(urbanLines);
+    }
     return this.trains;
+  }
+
+  _appendUrbanFleet(urbanLines) {
+    let loopSeq = 201;
+    let metroSeq = 301;
+    let tramSeq = 401;
+    let coastSeq = 501;
+
+    for (const uLine of urbanLines) {
+      if (!uLine.stakes || uLine.stakes.length < 4 || uLine.totalM < 350) continue;
+      const isLoop = uLine.isLoop;
+      const isBranch = Boolean(uLine.isBranch);
+      const code =
+        isLoop ? 'metro_loop' :
+        uLine.spec.code === 'coastal_rail' ? 'coastal_scenic' :
+        uLine.spec.code === 'urban_tram' ? 'urban_tram' :
+        'metro_subway';
+      const baseCls = TRAIN_CLASSES[code];
+      const lineStripeHex = parseInt(uLine.colorHex.replace('#', ''), 16);
+      const branchCarCount = isBranch
+        ? (uLine.trackCount === 1 ? 2 : Math.min(3, baseCls.carCount))
+        : baseCls.carCount;
+      const cls = {
+        ...baseCls,
+        carCount: branchCarCount,
+        typeName: isBranch ? `${baseCls.typeName}(支线)` : baseCls.typeName,
+        stripeColor: lineStripeHex
+      };
+
+      const pairsPerDir = isBranch
+        ? 1
+        : isLoop
+          ? (uLine.totalM >= 11500 ? 4 : 3)
+          : code === 'coastal_scenic'
+            ? (uLine.totalM >= 10000 ? 3 : 2)
+            : code === 'urban_tram'
+              ? 2
+              : (uLine.totalM >= 9500 ? 3 : 2);
+      const spawnSpecs = [];
+      for (let p = 0; p < pairsPerDir; p++) {
+        const phPos = ((p + 0.16) / pairsPerDir) % 1;
+        const phNeg = ((p + 0.63) / pairsPerDir) % 1;
+        spawnSpecs.push({ dir: +1, phase: phPos });
+        if (uLine.trackCount >= 2 || isLoop) {
+          spawnSpecs.push({ dir: -1, phase: phNeg });
+        }
+      }
+
+      for (const sp of spawnSpecs) {
+        const num =
+          code === 'metro_loop' ? loopSeq++ :
+          code === 'coastal_scenic' ? coastSeq++ :
+          code === 'metro_subway' ? metroSeq++ :
+          tramSeq++;
+        const trainNo = `${cls.prefix}${num}`;
+        const centerS = isLoop
+          ? sp.phase * uLine.totalM
+          : Math.max(80, Math.min(uLine.totalM - 80, sp.phase * uLine.totalM));
+
+        const stops = uLine.stops || [];
+        let nextStopIdx = 0;
+        if (stops.length > 0) {
+          if (sp.dir === 1) {
+            const idx = stops.findIndex(s => s.distM > centerS + 20);
+            nextStopIdx = idx >= 0 ? idx : isLoop ? 0 : stops.length - 1;
+          } else {
+            let idx = -1;
+            for (let k = stops.length - 1; k >= 0; k--) {
+              if (stops[k].distM < centerS - 20) { idx = k; break; }
+            }
+            nextStopIdx = idx >= 0 ? idx : isLoop ? stops.length - 1 : 0;
+          }
+        }
+
+        const dirTag = isLoop ? (sp.dir === 1 ? ' (外环)' : ' (内环)') : '';
+        this.trains.push({
+          id: `TR-${trainNo}`,
+          trainNo,
+          isUrban: true,
+          isLoop,
+          urbanLine: uLine,
+          stops,
+          nextStopIdx,
+          route: null,
+          routeTitle: `${uLine.cityName} · ${uLine.name}${dirTag}`,
+          cls,
+          roleNote: cls.typeName,
+          routeDir: sp.dir,
+          centerS,
+          visualHalfSpanM: 28,
+          lineIndex: -1,
+          lineId: uLine.id,
+          line: { id: uLine.id, name: uLine.name, fullTitle: `${uLine.cityName} · ${uLine.name}` },
+          posM: centerS,
+          totalM: uLine.totalM,
+          dir: sp.dir,
+          trackSlot: 'urban',
+          speedKmh: cls.maxSpeedKmh * 0.65,
+          targetSpeedKmh: cls.maxSpeedKmh,
+          state: 'cruising',
+          dwellTimer: 0,
+          dwellIsTerminal: false,
+          dwellStationName: '',
+          inTunnel: false,
+          onBridge: false,
+          statusText: `${uLine.name} 市内运行`,
+          headWorld: { x: 0, y: 0, z: 0, tx: 1, tz: 0 }
+        });
+      }
+    }
   }
 
   _buildStopSchedule(route, cls) {
@@ -365,8 +561,8 @@ export class TrainSimulator {
       // Heavy freight runs non-stop between route terminals (except signal/passing waits)
       return [0, lastIdx];
     }
-    if (cls.expressSkipMinor && route.stations.length >= 4) {
-      // Express G-trains stop at terminals & major hubs, bypassing small 2nd-class towns at speed!
+    if (cls.expressSkipMinor && route.stations.length >= 3) {
+      // Express G-trains stop ONLY at terminals & prime hubs, overtaking commuter D-trains at 2.4km towns!
       const stops = [0];
       for (let i = 1; i < lastIdx; i++) {
         const st = route.stations[i];
@@ -526,6 +722,28 @@ export class TrainSimulator {
    * (including negative / >totalM terminal platform stub extensions!)
    */
   sampleRouteRailPoint(tr, sRoute, trackSpacingUnits, worldScale) {
+    if (tr.isUrban) {
+      const uLine = tr.urbanLine;
+      const totalM = uLine.totalM;
+      let s = tr.isLoop ? ((sRoute % totalM) + totalM) % totalM : Math.max(0, Math.min(totalM, sRoute));
+      const st = this.sampleStake(uLine.stakes, s);
+      const tLen = Math.hypot(st.tx, st.tz) || 1;
+      const rtx = st.tx / tLen;
+      const rtz = st.tz / tLen;
+      const rnx = -rtz;
+      const rnz = rtx;
+      const routeLane = uLine.trackCount === 1 ? 0.0 : tr.routeDir === 1 ? -0.5 : 0.5;
+      const latUnits = routeLane * trackSpacingUnits;
+      return {
+        wx: st.x * worldScale + rnx * latUnits,
+        wz: st.z * worldScale + rnz * latUnits,
+        rtx,
+        rtz,
+        routeLane,
+        struct: st.struct
+      };
+    }
+
     const route = tr.route;
     const { leg, lineDistM } = this._locateLeg(route, sRoute);
     const stakes = leg.line.stakes;
@@ -606,6 +824,7 @@ export class TrainSimulator {
     // Sync active corridor occupancy map for block headway & single-track meet protection
     const byLine = new Map();
     for (const tr of this.trains) {
+      if (tr.isUrban) continue;
       this._syncCorridorState(tr);
       if (isLineBuiltFn && !isLineBuiltFn(tr.lineIndex)) continue;
       if (!byLine.has(tr.lineIndex)) byLine.set(tr.lineIndex, []);
@@ -613,6 +832,10 @@ export class TrainSimulator {
     }
 
     for (const tr of this.trains) {
+      if (tr.isUrban) {
+        this._updateUrbanTrain(tr, dt);
+        continue;
+      }
       if (isLineBuiltFn && !isLineBuiltFn(tr.lineIndex)) continue;
 
       const route = tr.route;
@@ -851,6 +1074,83 @@ export class TrainSimulator {
       inTurnout: tr.dir === -1,
       label: nearest.label
     };
+  }
+
+  _updateUrbanTrain(tr, dt) {
+    const uLine = tr.urbanLine;
+    const totalM = uLine.totalM;
+    const stops = tr.stops;
+    if (!stops || stops.length < 2) return;
+
+    if (tr.state === 'dwelling') {
+      tr.speedKmh = 0;
+      tr.dwellTimer -= dt;
+      tr.statusText = `${tr.dwellStationName} 停站上下客`;
+      if (tr.dwellTimer <= 0) {
+        if (!tr.isLoop && tr.dwellIsTerminal) {
+          tr.routeDir = -tr.routeDir;
+          tr.dir = tr.routeDir;
+        }
+        if (tr.isLoop) {
+          tr.nextStopIdx = (tr.nextStopIdx + tr.routeDir + stops.length) % stops.length;
+        } else {
+          tr.nextStopIdx = Math.max(0, Math.min(stops.length - 1, tr.nextStopIdx + tr.routeDir));
+        }
+        tr.state = 'cruising';
+      }
+      return;
+    }
+
+    const targetStop = stops[tr.nextStopIdx];
+    let remDistM;
+    if (tr.isLoop) {
+      remDistM = tr.routeDir === 1
+        ? ((targetStop.distM - tr.centerS) % totalM + totalM) % totalM
+        : ((tr.centerS - targetStop.distM) % totalM + totalM) % totalM;
+    } else {
+      remDistM = (targetStop.distM - tr.centerS) * tr.routeDir;
+    }
+
+    const brakeWorldMps2 = (tr.cls.brakeKmhPerSec / 3.6) * this.simTimeMultiplier;
+    const curWorldMps = (tr.speedKmh / 3.6) * this.simTimeMultiplier;
+    const neededBrakeDistM = (curWorldMps * curWorldMps) / (2 * brakeWorldMps2) + 32;
+
+    let targetKmh = tr.cls.maxSpeedKmh;
+    if (remDistM <= neededBrakeDistM) {
+      tr.state = 'braking';
+      const allowedMps = Math.sqrt(Math.max(0, 2 * brakeWorldMps2 * Math.max(0, remDistM)));
+      targetKmh = Math.min(targetKmh, Math.max(8, (allowedMps / this.simTimeMultiplier) * 3.6));
+      tr.statusText = `进站 ${targetStop.name}`;
+    } else {
+      tr.state = 'cruising';
+      tr.statusText = `开往 ${targetStop.name}`;
+    }
+
+    if (tr.speedKmh < targetKmh) {
+      tr.speedKmh = Math.min(targetKmh, tr.speedKmh + tr.cls.accelKmhPerSec * dt);
+    } else if (tr.speedKmh > targetKmh) {
+      tr.speedKmh = Math.max(targetKmh, tr.speedKmh - tr.cls.brakeKmhPerSec * dt);
+    }
+
+    const stepM = (tr.speedKmh / 3.6) * this.simTimeMultiplier * dt;
+    if (remDistM <= Math.max(4, stepM * 1.15)) {
+      tr.centerS = targetStop.distM;
+      tr.posM = tr.centerS;
+      tr.speedKmh = 0;
+      tr.state = 'dwelling';
+      tr.dwellStationName = targetStop.name;
+      tr.dwellIsTerminal = !tr.isLoop && (tr.nextStopIdx === 0 || tr.nextStopIdx === stops.length - 1);
+      tr.dwellTimer = tr.dwellIsTerminal ? 1.8 : 1.05;
+      return;
+    }
+
+    tr.centerS += tr.routeDir * stepM;
+    if (tr.isLoop) {
+      tr.centerS = ((tr.centerS % totalM) + totalM) % totalM;
+    } else {
+      tr.centerS = Math.max(0, Math.min(totalM, tr.centerS));
+    }
+    tr.posM = tr.centerS;
   }
 
   sampleStake(stakes, distM) {

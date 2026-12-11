@@ -592,8 +592,9 @@ export class TerrainSystem {
     // Assign realistic names, population, and station classification
     const usedNames = new Set();
     const pickName = (pool, suffix) => {
-      for (let tries = 0; tries < 24; tries++) {
+      for (let tries = 0; tries < 28; tries++) {
         const base = pool[Math.floor(rng() * pool.length)];
+        if (suffix && (base === suffix || base.endsWith(suffix))) continue;
         const name = base + suffix;
         if (!usedNames.has(base)) {
           usedNames.add(base);
