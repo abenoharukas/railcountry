@@ -1098,22 +1098,6 @@ export class RailwayScene {
               group.add(tMesh);
               progressiveGeometries.push({ geo: tGeo, startR: stakeStartRatio, endR: stakeEndRatio });
             }
-
-            // Classic 2D map alternating white ticks on open Single Track
-            if (trackCount === 1) {
-              const whiteDashesGeo = this._createZoomRibbonGeometry(stakes, s0, s1, 0, 0, 0.22, true);
-              const whiteDashesMat = this._createZoomRibbonMaterial({
-                colorHex: 0xffffff,
-                opacity: 0.95,
-                physHalfW: REAL_RAIL_HALF_W * 0.68,
-                pxHalfW: SCREEN_RAIL_HALF_W_PX * 0.68
-              });
-              dimmableMaterials.push(whiteDashesMat);
-              const whiteDashesMesh = new THREE.Mesh(whiteDashesGeo, whiteDashesMat);
-              whiteDashesMesh.renderOrder = 21;
-              group.add(whiteDashesMesh);
-              progressiveGeometries.push({ geo: whiteDashesGeo, startR: stakeStartRatio, endR: stakeEndRatio });
-            }
           }
         }
       }

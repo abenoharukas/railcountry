@@ -883,23 +883,22 @@ export class RailwayAutoPlanner {
           }
 
           // River crossing bridge cost (encourages running parallel along river banks & crossing cleanly once)
-          if (maxRiver > 0.32) {
-            surfaceCost += 3.4 + maxRiver * 1.4;
-          }
+          const riverCost = maxRiver > 0.32 ? 3.4 + maxRiver * 1.4 : 0;
+          surfaceCost += riverCost;
 
-          // Mountain tunnel bore cost along underlying valley-floor base envelope
+          // Cut-and-cover / portal / mountain tunnel bore cost along underlying valley-floor base envelope.
+          // Always available as an alternative to steep hillside slopes so tunnel portals aren't blocked by
+          // extreme surface-grade penalties on hill flanks, and scaled by track class + user tunnelPreference.
           const midH = (curH + nextH) * 0.5;
           const midBase = (curBase + nextBase) * 0.5;
-          const overburden = midH - (midBase + 22);
+          const effOverburden = Math.max(0, midH - (midBase + 14));
+          const baseGrad = (Math.abs(nextBase - curBase) / distM) * 1000;
+          const baseTunnelUnit = spec.trackCount === 4 ? 2.55 : spec.trackCount === 2 ? 3.45 : 4.65;
+          const prefFactor = Math.pow(tunnelPref, 2.6);
+          const tunnelCost =
+            (baseTunnelUnit + Math.min(8.0, effOverburden * 0.018) + baseGrad * 0.065) * prefFactor + riverCost;
 
-          if (overburden > 6) {
-            const baseGrad = (Math.abs(nextBase - curBase) / distM) * 1000;
-            const tunnelCost =
-              (4.75 + Math.min(7.5, overburden * 0.0145) + baseGrad * 0.075) * tunnelPref;
-            stepUnitCost = Math.min(surfaceCost, tunnelCost);
-          } else {
-            stepUnitCost = surfaceCost;
-          }
+          stepUnitCost = Math.min(surfaceCost, tunnelCost);
         }
 
         const tentativeG = curG + distM * (stepUnitCost + turnCostFactor * 0.12);
