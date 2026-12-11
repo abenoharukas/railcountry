@@ -1,9 +1,25 @@
 // Clean 2D Digital Map Base Cartography (OSM / Apple Maps / OpenRailwayMap Style)
-// Renders crisp ocean bathymetry, urban built-up landuse tint, soft stepped elevation
-// hypsometric bands, subtle relief shading, and clean 100m/300m contour lines.
+// Uses Bicubic Catmull-Rom elevation interpolation + analytical sub-pixel SDF coastline
+// anti-aliasing so shorelines and contours remain silky smooth when zoomed in.
 
 function lerp(a, b, t) {
   return a + (b - a) * t;
+}
+
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function smoothstep(e0, e1, x) {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+function cubicHermite(p0, p1, p2, p3, t) {
+  const a = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3;
+  const b = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+  const c = -0.5 * p0 + 0.5 * p2;
+  return ((a * t + b) * t + c) * t + p1;
 }
 
 function samplePalette(stops, val) {
@@ -25,32 +41,30 @@ function samplePalette(stops, val) {
   return [...last[1]];
 }
 
-// Crisp digital map water blues
 const SEA_STOPS = [
   [-160, [142, 191, 226]],
   [-70,  [158, 203, 234]],
   [-25,  [174, 214, 240]],
   [-6,   [190, 224, 245]],
-  [0,    [202, 231, 248]]
+  [0,    [198, 229, 247]]
 ];
 
-// Clean 2D GIS / topographic map land tints
 const LAND_STOPS = [
-  [0,    [243, 240, 232]], // Coastal lowland ivory
-  [45,   [236, 241, 228]], // Gentle plain
-  [120,  [223, 235, 213]], // Low green hills
-  [260,  [211, 227, 201]], // Forested hills
-  [460,  [219, 225, 198]], // Mid mountain
-  [700,  [227, 220, 197]], // High ridge warm buff
-  [980,  [222, 213, 198]], // Alpine crest
-  [1320, [238, 236, 232]]  // Summit
+  [0,    [243, 240, 232]],
+  [45,   [236, 241, 228]],
+  [120,  [223, 235, 213]],
+  [260,  [211, 227, 201]],
+  [460,  [219, 225, 198]],
+  [700,  [227, 220, 197]],
+  [980,  [222, 213, 198]],
+  [1320, [238, 236, 232]]
 ];
 
 export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
   const showContours = opts.showContours ?? true;
 
-  // Target ~2200px width for razor-sharp 2D coastlines & contours
-  const scale = Math.max(4, Math.min(6, Math.round(2200 / terrain.cols)));
+  // High-DPI 2500px+ cartographic canvas with bicubic smooth upsampling
+  const scale = Math.max(5, Math.min(7, Math.round(2560 / terrain.cols)));
   const w = terrain.cols * scale;
   const h = terrain.rows * scale;
 
@@ -65,31 +79,52 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
   const rows = terrain.rows;
   const elev = terrain.elevation;
 
-  const sampleGridH = (gx, gy) => {
-    const x0 = Math.max(0, Math.min(cols - 1, Math.floor(gx)));
-    const y0 = Math.max(0, Math.min(rows - 1, Math.floor(gy)));
-    const x1 = Math.min(cols - 1, x0 + 1);
-    const y1 = Math.min(rows - 1, y0 + 1);
-    const tx = Math.max(0, Math.min(1, gx - x0));
-    const ty = Math.max(0, Math.min(1, gy - y0));
-    const h00 = elev[y0 * cols + x0];
-    const h10 = elev[y0 * cols + x1];
-    const h01 = elev[y1 * cols + x0];
-    const h11 = elev[y1 * cols + x1];
-    return (h00 * (1 - tx) + h10 * tx) * (1 - ty) + (h01 * (1 - tx) + h11 * tx) * ty;
+  const getCell = (c, r) => {
+    const cc = c < 0 ? 0 : c >= cols ? cols - 1 : c;
+    const rr = r < 0 ? 0 : r >= rows ? rows - 1 : r;
+    return elev[rr * cols + cc];
+  };
+
+  // Separable 2-pass Bicubic Catmull-Rom upsampling (fast & completely eliminates grid square facets!)
+  const horiz = new Float32Array(w * rows);
+  for (let r = 0; r < rows; r++) {
+    const rOff = r * w;
+    for (let px = 0; px < w; px++) {
+      const gx = (px + 0.5) / scale - 0.5;
+      const c1 = Math.floor(gx);
+      const tx = gx - c1;
+      horiz[rOff + px] = cubicHermite(
+        getCell(c1 - 1, r),
+        getCell(c1, r),
+        getCell(c1 + 1, r),
+        getCell(c1 + 2, r),
+        tx
+      );
+    }
+  }
+
+  const getHoriz = (px, r) => {
+    const rr = r < 0 ? 0 : r >= rows ? rows - 1 : r;
+    return horiz[rr * w + px];
   };
 
   const pixH = new Float32Array(w * h);
   for (let py = 0; py < h; py++) {
     const gy = (py + 0.5) / scale - 0.5;
+    const r1 = Math.floor(gy);
+    const ty = gy - r1;
     const rowOff = py * w;
     for (let px = 0; px < w; px++) {
-      const gx = (px + 0.5) / scale - 0.5;
-      pixH[rowOff + px] = sampleGridH(gx, gy);
+      pixH[rowOff + px] = cubicHermite(
+        getHoriz(px, r1 - 1),
+        getHoriz(px, r1),
+        getHoriz(px, r1 + 1),
+        getHoriz(px, r1 + 2),
+        ty
+      );
     }
   }
 
-  // Precompute urban built-up tint lookup per pixel row/col if districts exist
   const districts = urbanData?.districts || [];
   const pixelSizeM = terrain.cellSizeM / scale;
   const sunX = -0.62;
@@ -112,23 +147,29 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
       const zU = pixH[yPrev * w + px];
       const zD = pixH[yNext * w + px];
 
-      let rgb;
-      if (z < 0) {
-        rgb = samplePalette(SEA_STOPS, z);
+      const gradPx = Math.max(0.04, Math.hypot(zR - zL, zD - zU) * 0.5);
+      // Signed pixel distance to 0m shoreline for silky anti-aliased coastlines
+      const sdfCoastPx = z / gradPx;
 
+      let seaRgb = null;
+      let landRgb = null;
+
+      if (sdfCoastPx < 1.25) {
+        seaRgb = samplePalette(SEA_STOPS, Math.min(0, z));
         if (showContours && z < -6) {
           const bathyStep = 30;
           const b0 = Math.floor(z / bathyStep);
           if (b0 !== Math.floor(zR / bathyStep) || b0 !== Math.floor(zD / bathyStep)) {
-            rgb[0] = lerp(rgb[0], 112, 0.22);
-            rgb[1] = lerp(rgb[1], 164, 0.22);
-            rgb[2] = lerp(rgb[2], 204, 0.22);
+            seaRgb[0] = lerp(seaRgb[0], 112, 0.20);
+            seaRgb[1] = lerp(seaRgb[1], 164, 0.20);
+            seaRgb[2] = lerp(seaRgb[2], 204, 0.20);
           }
         }
-      } else {
-        rgb = samplePalette(LAND_STOPS, z);
+      }
 
-        // Urban built-up zone warm neutral map tint + Japanese 400m Ekimae TOD Commercial Zone tint
+      if (sdfCoastPx > -1.25) {
+        landRgb = samplePalette(LAND_STOPS, Math.max(0, z));
+
         if (districts.length > 0 && z < 280) {
           const worldX = ((px + 0.5) / w - 0.5) * terrain.widthM;
           let maxUrban = 0;
@@ -151,20 +192,18 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
           }
           if (maxUrban > 0) {
             const uBlend = Math.min(0.84, maxUrban * 1.15);
-            rgb[0] = lerp(rgb[0], 237, uBlend);
-            rgb[1] = lerp(rgb[1], 233, uBlend);
-            rgb[2] = lerp(rgb[2], 225, uBlend);
+            landRgb[0] = lerp(landRgb[0], 237, uBlend);
+            landRgb[1] = lerp(landRgb[1], 233, uBlend);
+            landRgb[2] = lerp(landRgb[2], 225, uBlend);
           }
           if (inTodCore > 0) {
-            // Soft OSM/Zenrin commercial zone peach-sand tint inside 400m station core
             const cBlend = Math.min(0.65, 0.25 + inTodCore * 0.55);
-            rgb[0] = lerp(rgb[0], 238, cBlend);
-            rgb[1] = lerp(rgb[1], 221, cBlend);
-            rgb[2] = lerp(rgb[2], 208, cBlend);
+            landRgb[0] = lerp(landRgb[0], 238, cBlend);
+            landRgb[1] = lerp(landRgb[1], 221, cBlend);
+            landRgb[2] = lerp(landRgb[2], 208, cBlend);
           }
         }
 
-        // Subtle, clean 2D cartographic relief shading (gentle so map always stays bright & flat-looking)
         const dzdx = (zR - zL) / (2 * pixelSizeM);
         const dzdy = (zD - zU) / (2 * pixelSizeM);
         const nx = -dzdx * 1.6;
@@ -173,12 +212,11 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
         const dot = (nx * sunX + ny * sunY + nz * sunZ) / Math.hypot(nx, ny, nz);
         const shade = Math.max(0.86, Math.min(1.07, 0.97 + (dot - 0.48) * 0.28));
 
-        rgb[0] = Math.min(255, rgb[0] * shade);
-        rgb[1] = Math.min(255, rgb[1] * shade);
-        rgb[2] = Math.min(255, rgb[2] * shade);
+        landRgb[0] = Math.min(255, landRgb[0] * shade);
+        landRgb[1] = Math.min(255, landRgb[1] * shade);
+        landRgb[2] = Math.min(255, landRgb[2] * shade);
 
-        // Clean 80m minor & 240m major topographic contour lines
-        if (showContours && z > 12) {
+        if (showContours && z > 14) {
           const minorStep = 80;
           const majorStep = 240;
           const c0 = Math.floor(z / minorStep);
@@ -187,22 +225,31 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
           if (c0 !== cR || c0 !== cD) {
             const level = Math.max(c0, cR, cD) * minorStep;
             const isMajor = level % majorStep === 0;
-            const alpha = isMajor ? 0.30 : 0.13;
-            rgb[0] = lerp(rgb[0], 138, alpha);
-            rgb[1] = lerp(rgb[1], 128, alpha);
-            rgb[2] = lerp(rgb[2], 108, alpha);
+            const alpha = isMajor ? 0.28 : 0.12;
+            landRgb[0] = lerp(landRgb[0], 138, alpha);
+            landRgb[1] = lerp(landRgb[1], 128, alpha);
+            landRgb[2] = lerp(landRgb[2], 108, alpha);
           }
         }
       }
 
-      // Crisp 2D map coastline stroke (#679ec2)
-      const isCoast =
-        (z >= 0 && (zL < 0 || zR < 0 || zU < 0 || zD < 0)) ||
-        (z < 0 && (zL >= 0 || zR >= 0 || zU >= 0 || zD >= 0));
-      if (isCoast) {
-        rgb[0] = 104;
-        rgb[1] = 158;
-        rgb[2] = 194;
+      let rgb;
+      if (sdfCoastPx <= -1.25) {
+        rgb = seaRgb;
+      } else if (sdfCoastPx >= 1.25) {
+        rgb = landRgb;
+      } else {
+        // Sub-pixel anti-aliased transition across 0m shoreline + crisp #689ec2 shoreline ink
+        const landMix = smoothstep(-0.8, 0.8, sdfCoastPx);
+        rgb = [
+          lerp(seaRgb[0], landRgb[0], landMix),
+          lerp(seaRgb[1], landRgb[1], landMix),
+          lerp(seaRgb[2], landRgb[2], landMix)
+        ];
+        const strokeBell = Math.max(0, 1.0 - Math.abs(sdfCoastPx) / 0.95) * 0.65;
+        rgb[0] = lerp(rgb[0], 104, strokeBell);
+        rgb[1] = lerp(rgb[1], 158, strokeBell);
+        rgb[2] = lerp(rgb[2], 194, strokeBell);
       }
 
       const p4 = idx * 4;
@@ -218,7 +265,7 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
   // Subtle 10 km map coordinate grid
   ctx.save();
   const kmStep = terrain.widthKm >= 70 ? 10 : 5;
-  ctx.strokeStyle = 'rgba(85, 102, 114, 0.10)';
+  ctx.strokeStyle = 'rgba(85, 102, 114, 0.09)';
   ctx.lineWidth = 1;
   for (let km = kmStep; km < terrain.widthKm; km += kmStep) {
     const x = (km / terrain.widthKm) * w;

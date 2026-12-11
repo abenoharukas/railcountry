@@ -79,7 +79,7 @@ export class TrainSimulator {
       const tc = line.trackSpec.trackCount;
       const isLongLine = totalM >= 18000;
 
-      const addTrain = (clsCode, trackSlot, lateralBase, dir, phase, roleNote = '') => {
+      const addTrain = (clsCode, trackSlot, laneBase, dir, phase, roleNote = '') => {
         const cls = TRAIN_CLASSES[clsCode];
         const codeNum = serialNum++;
         const trainNo = `${cls.prefix}${codeNum}`;
@@ -91,9 +91,9 @@ export class TrainSimulator {
           line,
           cls,
           roleNote: roleNote || cls.typeName,
-          trackSlot,          // logical track lane index
-          lateralBase,        // lateral offset in Three.js units
-          currentLateral: lateralBase,
+          trackSlot,          // logical track lane name
+          laneBase,           // dimensionless track lane index (-1.5, -0.5, +0.5, +1.5 | -0.5, +0.5 | 0)
+          currentLane: laneBase,
           dir,                // +1 (fromStation -> toStation) | -1 (toStation -> fromStation)
           posM: Math.max(120, Math.min(totalM - 120, phase * totalM)),
           totalM,
@@ -110,33 +110,33 @@ export class TrainSimulator {
 
       if (tc === 4) {
         // QUADRUPLE TRACK (复复线 4轨):
-        // Inner Express Pair (-0.40 Up, +0.40 Down) + Outer Local/Freight Pair (-1.18 Up, +1.18 Down)
-        addTrain('express_emu', 'inner_up', -0.40, +1, 0.14, '快线特快');
-        addTrain('express_emu', 'inner_dn', +0.40, -1, 0.72, '快线特快');
-        addTrain('intercity', 'outer_up', -1.18, +1, 0.48, '慢线城际');
-        addTrain('freight', 'outer_dn', +1.18, -1, 0.32, '慢线货列');
+        // Lanes: -1.5 (Outer Up), -0.5 (Inner Express Up), +0.5 (Inner Express Down), +1.5 (Outer Down)
+        addTrain('express_emu', 'inner_up', -0.5, +1, 0.14, '快线特快');
+        addTrain('express_emu', 'inner_dn', +0.5, -1, 0.72, '快线特快');
+        addTrain('intercity', 'outer_up', -1.5, +1, 0.48, '慢线城际');
+        addTrain('freight', 'outer_dn', +1.5, -1, 0.32, '慢线货列');
 
         if (isLongLine) {
-          addTrain('express_emu', 'inner_up', -0.40, +1, 0.64, '快线特快');
-          addTrain('freight', 'outer_up', -1.18, +1, 0.86, '慢线货列');
+          addTrain('express_emu', 'inner_up', -0.5, +1, 0.64, '快线特快');
+          addTrain('freight', 'outer_up', -1.5, +1, 0.86, '慢线货列');
         }
       } else if (tc === 2) {
-        // DOUBLE TRACK (复线 2轨): Left/Right directional operation (-0.46 Up, +0.46 Down)
+        // DOUBLE TRACK (复线 2轨): Lanes -0.5 (Up), +0.5 (Down)
         const hasPort =
           line.fromStation.archetype === 'port' ||
           line.toStation.archetype === 'port' ||
           line.fromStation.archetype === 'estuary_metro' ||
           line.toStation.archetype === 'estuary_metro';
 
-        addTrain('intercity', 'up', -0.46, +1, 0.18);
-        addTrain(hasPort ? 'freight' : 'intercity', 'dn', +0.46, -1, 0.76);
+        addTrain('intercity', 'up', -0.5, +1, 0.18);
+        addTrain(hasPort ? 'freight' : 'intercity', 'dn', +0.5, -1, 0.76);
 
         if (isLongLine) {
-          addTrain('express_emu', 'up', -0.46, +1, 0.68);
-          addTrain('intercity', 'dn', +0.46, -1, 0.26);
+          addTrain('express_emu', 'up', -0.5, +1, 0.68);
+          addTrain('intercity', 'dn', +0.5, -1, 0.26);
         }
       } else {
-        // SINGLE TRACK (单线 1轨):
+        // SINGLE TRACK (单线 1轨): Lane 0.0 (diverges to +1.15 on passing sidings!)
         // If passing sidings exist, operate BOTH Upbound & Downbound trains meeting at passing sidings!
         const isMountain = line.fromStation.elevation > 150 || line.toStation.elevation > 150;
         const primaryType = isMountain ? 'regional_dmu' : 'intercity';
@@ -181,8 +181,8 @@ export class TrainSimulator {
           // Reverse direction at terminal & switch directional track on Double/Quadruple lines!
           tr.dir = -tr.dir;
           if (tr.line.trackSpec.trackCount >= 2) {
-            tr.lateralBase = -tr.lateralBase;
-            tr.currentLateral = tr.lateralBase;
+            tr.laneBase = -tr.laneBase;
+            tr.currentLane = tr.laneBase;
             if (tr.trackSlot.endsWith('_up')) tr.trackSlot = tr.trackSlot.replace('_up', '_dn');
             else if (tr.trackSlot.endsWith('_dn')) tr.trackSlot = tr.trackSlot.replace('_dn', '_up');
             else tr.trackSlot = tr.dir === 1 ? 'up' : 'dn';
@@ -214,14 +214,14 @@ export class TrainSimulator {
 
       // 4. Check same-track headway & single-track passing siding meets!
       let signalTargetKmh = localMaxKmh;
-      let targetLateral = tr.lateralBase;
+      let targetLane = tr.laneBase;
       let statusOverride = '';
 
       const peers = byLine.get(tr.lineIndex) || [];
       if (tr.line.trackSpec.trackCount === 1) {
         // Single-track passing siding logic!
         const sidingInfo = this._evaluateSingleTrackSiding(tr, peers);
-        targetLateral = sidingInfo.lateral;
+        targetLane = sidingInfo.lane;
         if (sidingInfo.mustWait) {
           signalTargetKmh = 0;
           statusOverride = `${sidingInfo.sidingLabel} 会让待避`;
@@ -244,8 +244,8 @@ export class TrainSimulator {
         }
       }
 
-      // Smoothly transition turnout lateral offset (for single-track passing loops)
-      tr.currentLateral += (targetLateral - tr.currentLateral) * Math.min(1, dt * 4.5);
+      // Smoothly transition turnout lane offset (for single-track passing loops)
+      tr.currentLane += (targetLane - tr.currentLane) * Math.min(1, dt * 4.5);
 
       // 5. Terminal station braking curve: v^2 = 2 * a * d
       // Convert simulation velocity: worldMps = (speedKmh / 3.6) * simTimeMultiplier
@@ -305,7 +305,7 @@ export class TrainSimulator {
   _evaluateSingleTrackSiding(tr, peers) {
     const sidings = tr.line.passingSidings;
     if (!sidings || sidings.length === 0) {
-      return { lateral: 0, inSiding: false, mustWait: false, sidingLabel: '' };
+      return { lane: 0, inSiding: false, mustWait: false, sidingLabel: '' };
     }
 
     // Find nearest passing siding
@@ -320,14 +320,14 @@ export class TrainSimulator {
       }
     }
 
-    if (!nearest) return { lateral: 0, inSiding: false, mustWait: false, sidingLabel: '' };
+    if (!nearest) return { lane: 0, inSiding: false, mustWait: false, sidingLabel: '' };
 
-    // Convention on single-track passing loop: Downbound (dir === -1) takes the lateral turnout (+0.78),
-    // Upbound (dir === +1) holds the straight main track (0.0)!
+    // Convention on single-track passing loop: Downbound (dir === -1) takes lateral lane +1.15,
+    // Upbound (dir === +1) holds straight main lane 0.0!
     const loopHalfLenM = 380;
     const insideLoop = bestDist <= loopHalfLenM;
-    const lateral = insideLoop && tr.dir === -1
-      ? 0.78 * Math.sin(((loopHalfLenM - bestDist) / loopHalfLenM) * (Math.PI * 0.5))
+    const lane = insideLoop && tr.dir === -1
+      ? 1.15 * Math.sin(((loopHalfLenM - bestDist) / loopHalfLenM) * (Math.PI * 0.5))
       : 0.0;
 
     // Check if an opposing train is approaching this siding within 5.5 km ahead!
@@ -335,20 +335,18 @@ export class TrainSimulator {
     for (const other of peers) {
       if (other === tr || other.dir === tr.dir) continue;
       const oncomingDist = (other.posM - tr.posM) * tr.dir;
-      // Opposing train is ahead of us and hasn't passed our siding yet
       if (oncomingDist > -250 && oncomingDist < 6200) {
         opposingNear = true;
         break;
       }
     }
 
-    // Wait inside the siding near its exit signal if opposing train is approaching!
     const distPastCenter = (tr.posM - nearest.sM) * tr.dir;
     const atExitSignal = distPastCenter > -60 && distPastCenter < 220;
     const mustWait = insideLoop && atExitSignal && opposingNear;
 
     return {
-      lateral: tr.dir === -1 && insideLoop ? Math.max(lateral, 0.72) : 0.0,
+      lane: tr.dir === -1 && insideLoop ? Math.max(lane, 1.05) : 0.0,
       inSiding: insideLoop && tr.dir === -1,
       mustWait,
       sidingLabel: nearest.label
