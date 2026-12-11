@@ -92,6 +92,18 @@ export class RailwayScene {
     this.lines = [];
     this.selectedLineId = null;
     this.followedTrainId = null;
+    this.followMode = 'track'; // 'track' (aerial helicopter chase + live 3D trail) | 'ride' (onboard cabin view)
+    this.rideSeat = 'front';   // 'front' | 'left' | 'right'
+    this.rideYawOffset = 0;
+    this.ridePitchOffset = -0.03;
+    this.rideFovDeg = 52;
+    this._ridePos = new THREE.Vector3();
+    this._rideDir = new THREE.Vector3(0, 0, 1);
+    this._rideInited = false;
+    this._trailPoints = [];
+    this._trailTrainId = null;
+    this._trailLine = null;
+    this._trailOriginRing = null;
     this.showTrainBadges = true;
     this.showContours = true;
     this.interactionMode = 'inspect';
@@ -124,8 +136,8 @@ export class RailwayScene {
     this.sharedViewportH = { value: 900 };
     this.sharedFogColor = { value: new THREE.Color(0xeae3d9) };
 
-    // Progressive automated construction animation state
-    this.constructionSpeed = 3.5;
+    // Progressive automated construction animation state (default 1.0x real-time)
+    this.constructionSpeed = 1.0;
     this.buildProgress = 1.0;
     this.isConstructing = false;
     this.activeBuildLineIdx = -1;
@@ -145,6 +157,7 @@ export class RailwayScene {
     this.railwayGroup = new THREE.Group();
     this.stationGroup = new THREE.Group();
     this.trainGroup = new THREE.Group();
+    this.trainTrailGroup = new THREE.Group();
     this.surveyCursorMesh = null;
 
     this.stationMarkerHolders = [];
@@ -222,6 +235,7 @@ export class RailwayScene {
     this.scene.add(this.railwayGroup);
     this.scene.add(this.stationGroup);
     this.scene.add(this.trainGroup);
+    this.scene.add(this.trainTrailGroup);
 
     const cursorGeo = new THREE.RingGeometry(0.5, 1.0, 28);
     cursorGeo.rotateX(-Math.PI / 2);
@@ -286,26 +300,79 @@ export class RailwayScene {
     this.sharedViewportH.value = h;
     this.camera.aspect = w / h;
 
-    // Dynamic near/far planes give crystal-clear 24-bit depth buffer at both 100km and 100m!
-    this.camera.near = Math.max(0.045, Math.min(6.0, this.camDistance * 0.014));
-    this.camera.far = Math.max(1900, this.camDistance * 8.2);
+    if (this.followedTrainId && this.followMode === 'ride' && this._rideInited) {
+      const tv = this.trainVisuals.find(v => v.simTrain.id === this.followedTrainId);
+      const tr = tv?.simTrain;
+      const carW = tr?.headWorld?.carW || 0.036;
+      const eyeH = Math.max(0.032, carW * 0.72);
 
-    const cosP = Math.cos(this.camPitch);
-    const sinP = Math.sin(this.camPitch);
-    const sinY = Math.sin(this.camYaw);
-    const cosY = Math.cos(this.camYaw);
+      const dir = this._rideDir;
+      const horizLen = Math.hypot(dir.x, dir.z) || 1e-4;
+      const nfx = dir.x / horizLen;
+      const nfz = dir.z / horizLen;
+      // Right vector = forward × up = (-nfz, 0, nfx)
+      const rx = -nfz;
+      const rz = nfx;
 
-    const cx = this.camTarget.x + this.camDistance * cosP * sinY;
-    const cy = this.camTarget.y + this.camDistance * sinP;
-    const cz = this.camTarget.z + this.camDistance * cosP * cosY;
+      const latOffset =
+        this.rideSeat === 'left' ? -(carW * 0.50 + 0.010) :
+        this.rideSeat === 'right' ? +(carW * 0.50 + 0.010) :
+        0;
+      const seatYaw =
+        this.rideSeat === 'left' ? Math.PI * 0.5 :
+        this.rideSeat === 'right' ? -Math.PI * 0.5 :
+        0;
 
-    // Prevent camera eye from dipping below 3D terrain surface or ocean surface on steep mountain pans
-    const localFloorY = Math.max(0.08, this._sampleTerrainMeshY(cx, cz) + 0.14);
-    this.camera.position.set(cx, Math.max(localFloorY, cy), cz);
-    this.camera.up.set(0, 1, 0);
-    this.camera.lookAt(this.camTarget.x, this.camTarget.y, this.camTarget.z);
-    this.camera.updateProjectionMatrix();
-    this.camera.updateMatrixWorld();
+      const ex = this._ridePos.x + rx * latOffset;
+      const ey = this._ridePos.y + eyeH;
+      const ez = this._ridePos.z + rz * latOffset;
+
+      const yaw = Math.atan2(nfx, nfz) + seatYaw + this.rideYawOffset;
+      const trackPitch = Math.asin(Math.max(-0.5, Math.min(0.5, dir.y)));
+      const pitch = Math.max(-0.65, Math.min(0.55, trackPitch + this.ridePitchOffset));
+      const cosP = Math.cos(pitch);
+      const lx = Math.sin(yaw) * cosP;
+      const ly = Math.sin(pitch);
+      const lz = Math.cos(yaw) * cosP;
+
+      if (Math.abs(this.camera.fov - this.rideFovDeg) > 1e-3) {
+        this.camera.fov = this.rideFovDeg;
+        this.sharedTanHalfFov.value = Math.tan((this.rideFovDeg * 0.5) * DEG2RAD);
+      }
+      this.camera.near = 0.012;
+      this.camera.far = 2600;
+      this.camera.position.set(ex, ey, ez);
+      this.camera.up.set(0, 1, 0);
+      this.camera.lookAt(ex + lx * 10, ey + ly * 10, ez + lz * 10);
+      this.camera.updateProjectionMatrix();
+      this.camera.updateMatrixWorld();
+    } else {
+      if (Math.abs(this.camera.fov - this.fovDeg) > 1e-3) {
+        this.camera.fov = this.fovDeg;
+        this.sharedTanHalfFov.value = Math.tan((this.fovDeg * 0.5) * DEG2RAD);
+      }
+
+      // Dynamic near/far planes give crystal-clear 24-bit depth buffer at both 100km and 100m!
+      this.camera.near = Math.max(0.045, Math.min(6.0, this.camDistance * 0.014));
+      this.camera.far = Math.max(1900, this.camDistance * 8.2);
+
+      const cosP = Math.cos(this.camPitch);
+      const sinP = Math.sin(this.camPitch);
+      const sinY = Math.sin(this.camYaw);
+      const cosY = Math.cos(this.camYaw);
+
+      const cx = this.camTarget.x + this.camDistance * cosP * sinY;
+      const cy = this.camTarget.y + this.camDistance * sinP;
+      const cz = this.camTarget.z + this.camDistance * cosP * cosY;
+
+      // Prevent camera eye from dipping below 3D terrain surface or ocean surface on steep mountain pans
+      const localFloorY = Math.max(0.08, this._sampleTerrainMeshY(cx, cz) + 0.14);
+      this.camera.position.set(cx, Math.max(localFloorY, cy), cz);
+      this.camera.up.set(0, 1, 0);
+      this.camera.lookAt(this.camTarget.x, this.camTarget.y, this.camTarget.z);
+      this.camera.updateProjectionMatrix();
+      this.camera.updateMatrixWorld();
+    }
 
     // Scale 3D station markers cleanly with per-station camera distance
     const camPos = this.camera.position;
@@ -550,25 +617,167 @@ export class RailwayScene {
     }
   }
 
-  followTrain(trainId) {
+  followTrain(trainId, mode = null) {
+    const prevId = this.followedTrainId;
     this.followedTrainId = trainId;
-    if (trainId) {
-      const tv = this.trainVisuals.find(v => v.simTrain.id === trainId);
-      if (tv) {
-        const hw = tv.simTrain.headWorld;
-        this.desiredTarget.x = hw.x;
-        this.desiredTarget.y = hw.y;
-        this.desiredTarget.z = hw.z;
-        this.desiredDistance = Math.min(this.desiredDistance, tv.simTrain.isUrban ? 12.5 : 18.0);
-        if (this.desiredPitch > 56 * DEG2RAD) {
-          this.desiredPitch = 34 * DEG2RAD;
+
+    if (mode === 'track' || mode === 'ride') {
+      this.followMode = mode;
+    } else if (!prevId && trainId) {
+      this.followMode = 'track';
+    }
+
+    if (!trainId || trainId !== this._trailTrainId) {
+      this._clearTrainTrail();
+    }
+
+    const found = trainId
+      ? this.trainVisuals.find(v => v.simTrain.id === trainId)?.simTrain || null
+      : null;
+
+    if (found) {
+      this._trailTrainId = found.id;
+      const hw = found.headWorld;
+      this.desiredTarget.x = hw.x;
+      this.desiredTarget.y = hw.y;
+      this.desiredTarget.z = hw.z;
+
+      if (this.followMode === 'ride') {
+        this._seedRideCameraFromTrain(found);
+        this.rideYawOffset = 0;
+        this.ridePitchOffset = -0.03;
+      } else {
+        this.desiredDistance = Math.min(this.desiredDistance, found.isUrban ? 9.5 : 14.5);
+        if (this.desiredPitch > 52 * DEG2RAD) {
+          this.desiredPitch = 32 * DEG2RAD;
+        }
+      }
+      this.trainTrailGroup.visible = this.followMode === 'track';
+    } else {
+      this._rideInited = false;
+      this.trainTrailGroup.visible = false;
+    }
+
+    if (this.callbacks.onSelectTrain) {
+      this.callbacks.onSelectTrain(found, this.followMode, this.rideSeat);
+    }
+  }
+
+  setFollowMode(mode) {
+    if (mode !== 'track' && mode !== 'ride') return;
+    this.followMode = mode;
+    if (!this.followedTrainId) return;
+
+    const found = this.trainVisuals.find(v => v.simTrain.id === this.followedTrainId)?.simTrain || null;
+    if (!found) return;
+
+    if (mode === 'ride') {
+      this._seedRideCameraFromTrain(found);
+      this.rideYawOffset = 0;
+      this.ridePitchOffset = -0.03;
+      this.trainTrailGroup.visible = false;
+    } else {
+      this.desiredTarget.x = found.headWorld.x;
+      this.desiredTarget.y = found.headWorld.y;
+      this.desiredTarget.z = found.headWorld.z;
+      this.desiredDistance = Math.min(this.desiredDistance, found.isUrban ? 9.5 : 14.5);
+      if (this.desiredPitch > 52 * DEG2RAD) {
+        this.desiredPitch = 32 * DEG2RAD;
+      }
+      this.trainTrailGroup.visible = true;
+    }
+
+    if (this.callbacks.onSelectTrain) {
+      this.callbacks.onSelectTrain(found, this.followMode, this.rideSeat);
+    }
+  }
+
+  setRideSeat(seat) {
+    if (seat !== 'front' && seat !== 'left' && seat !== 'right') return;
+    this.rideSeat = seat;
+    this.rideYawOffset = 0;
+    this.ridePitchOffset = seat === 'front' ? -0.03 : -0.04;
+    if (this.followedTrainId) {
+      const found = this.trainVisuals.find(v => v.simTrain.id === this.followedTrainId)?.simTrain || null;
+      if (found) {
+        this._seedRideCameraFromTrain(found);
+        if (this.callbacks.onSelectTrain) {
+          this.callbacks.onSelectTrain(found, this.followMode, this.rideSeat);
         }
       }
     }
-    if (this.callbacks.onSelectTrain) {
-      const found = this.trainVisuals.find(v => v.simTrain.id === trainId)?.simTrain || null;
-      this.callbacks.onSelectTrain(found);
+  }
+
+  resetRideLook() {
+    this.rideYawOffset = 0;
+    this.ridePitchOffset = this.rideSeat === 'front' ? -0.03 : -0.04;
+    this.rideFovDeg = 52;
+  }
+
+  _seedRideCameraFromTrain(simTrain) {
+    const anchor = this.rideSeat === 'front'
+      ? simTrain.headWorld
+      : (simTrain.rideCarWorld || simTrain.headWorld);
+    this._ridePos.set(anchor.x, anchor.y, anchor.z);
+    this._rideDir.set(anchor.tx || 0, anchor.ty || 0, anchor.tz || 1).normalize();
+    this._rideInited = true;
+  }
+
+  _clearTrainTrail() {
+    this._clearGroup(this.trainTrailGroup);
+    this._trailPoints = [];
+    this._trailTrainId = null;
+    this._trailLine = null;
+    this._trailOriginRing = null;
+  }
+
+  _updateTrainTrail(simTrain) {
+    if (!simTrain || !simTrain.headWorld) return;
+    const hw = simTrain.headWorld;
+    if (hw.x === 0 && hw.y === 0 && hw.z === 0) return;
+
+    const ptY = hw.y + 0.045;
+    const last = this._trailPoints[this._trailPoints.length - 1];
+    if (!last) {
+      this._trailPoints.push(new THREE.Vector3(hw.x, ptY, hw.z));
+      const ringGeo = new THREE.RingGeometry(0.11, 0.21, 24);
+      ringGeo.rotateX(-Math.PI / 2);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: 0xffb300,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.92,
+        depthTest: false
+      });
+      this._trailOriginRing = new THREE.Mesh(ringGeo, ringMat);
+      this._trailOriginRing.position.set(hw.x, ptY + 0.01, hw.z);
+      this._trailOriginRing.renderOrder = 41;
+      this.trainTrailGroup.add(this._trailOriginRing);
+    } else {
+      const dist = Math.hypot(hw.x - last.x, hw.z - last.z);
+      if (dist >= 0.14) {
+        this._trailPoints.push(new THREE.Vector3(hw.x, ptY, hw.z));
+        if (this._trailPoints.length > 420) {
+          this._trailPoints.shift();
+        }
+        if (this._trailLine) {
+          this._trailLine.geometry.dispose();
+          this._trailLine.geometry = new THREE.BufferGeometry().setFromPoints(this._trailPoints);
+        } else if (this._trailPoints.length >= 2) {
+          const lineGeo = new THREE.BufferGeometry().setFromPoints(this._trailPoints);
+          const lineMat = new THREE.LineBasicMaterial({
+            color: 0xffb300,
+            transparent: true,
+            opacity: 0.92,
+            depthTest: false
+          });
+          this._trailLine = new THREE.Line(lineGeo, lineMat);
+          this._trailLine.renderOrder = 40;
+          this.trainTrailGroup.add(this._trailLine);
+        }
+      }
     }
+    this.trainTrailGroup.visible = this.followMode === 'track';
   }
 
   setTrainTimeMultiplier(mult) {
@@ -1517,6 +1726,7 @@ export class RailwayScene {
     this._clearGroup(this.urbanRailGroup);
     this._clearGroup(this.railwayGroup);
     this._clearGroup(this.trainGroup);
+    this._clearTrainTrail();
     this._clearLabels();
 
     this.stationMarkerHolders = [];
@@ -2792,8 +3002,10 @@ export class RailwayScene {
         const hdy = wyFwd - wyBack;
         const hdz = pFwd.wz - pBack.wz;
         const horiz = Math.hypot(hdx, hdz) || 1e-4;
+        const len3 = Math.hypot(hdx, hdy, hdz) || 1e-4;
 
-        car.visible = true;
+        const isFollowed = this.followedTrainId === tr.id;
+        car.visible = !(isFollowed && this.followMode === 'ride' && this.rideSeat === 'front' && ci === 0);
         car.position.set(pMid.wx, wyMid, pMid.wz);
         car.scale.set(activeCarW, activeCarW, activeCarW);
         car.rotation.y = Math.atan2(hdx, hdz);
@@ -2804,8 +3016,21 @@ export class RailwayScene {
           tr.headWorld.x = pMid.wx;
           tr.headWorld.y = wyMid;
           tr.headWorld.z = pMid.wz;
-          tr.headWorld.tx = hdx / horiz;
-          tr.headWorld.tz = hdz / horiz;
+          tr.headWorld.tx = hdx / len3;
+          tr.headWorld.ty = hdy / len3;
+          tr.headWorld.tz = hdz / len3;
+          tr.headWorld.carW = activeCarW;
+        }
+        if (ci === 1 || (ci === 0 && tv.cars.length === 1)) {
+          tr.rideCarWorld = {
+            x: pMid.wx,
+            y: wyMid,
+            z: pMid.wz,
+            tx: hdx / len3,
+            ty: hdy / len3,
+            tz: hdz / len3,
+            carW: activeCarW
+          };
         }
       }
 
@@ -2819,7 +3044,7 @@ export class RailwayScene {
       const maxBadgeDist = isCoastalTrain ? 360 : 175;
       const hideUrbanBadge = tr.isUrban && scr.distUnits > maxBadgeDist && !isFollowed;
 
-      if ((!this.showTrainBadges && !isFollowed) || hideUrbanBadge || !scr.visible) {
+      if ((isFollowed && this.followMode === 'ride') || (!this.showTrainBadges && !isFollowed) || hideUrbanBadge || !scr.visible) {
         tv.badgeEl.style.display = 'none';
       } else {
         tv.badgeEl.style.display = '';
@@ -2840,6 +3065,28 @@ export class RailwayScene {
         this.desiredTarget.x = followed.headWorld.x;
         this.desiredTarget.y = followed.headWorld.y;
         this.desiredTarget.z = followed.headWorld.z;
+        this._updateTrainTrail(followed);
+
+        if (this.followMode === 'ride') {
+          const anchor = this.rideSeat === 'front'
+            ? followed.headWorld
+            : (followed.rideCarWorld || followed.headWorld);
+          if (!this._rideInited) {
+            this._ridePos.set(anchor.x, anchor.y, anchor.z);
+            this._rideDir.set(anchor.tx || 0, anchor.ty || 0, anchor.tz || 1).normalize();
+            this._rideInited = true;
+          } else {
+            const posLerp = Math.min(1, dt * 20);
+            const dirLerp = Math.min(1, dt * 11);
+            this._ridePos.x += (anchor.x - this._ridePos.x) * posLerp;
+            this._ridePos.y += (anchor.y - this._ridePos.y) * posLerp;
+            this._ridePos.z += (anchor.z - this._ridePos.z) * posLerp;
+            this._rideDir.x += ((anchor.tx || 0) - this._rideDir.x) * dirLerp;
+            this._rideDir.y += ((anchor.ty || 0) - this._rideDir.y) * dirLerp;
+            this._rideDir.z += ((anchor.tz || 1) - this._rideDir.z) * dirLerp;
+            if (this._rideDir.lengthSq() > 1e-6) this._rideDir.normalize();
+          }
+        }
       }
     }
   }
@@ -2924,6 +3171,24 @@ export class RailwayScene {
 
   _stepKeyboardNavigation(dt) {
     if (this._keysDown.size === 0 || !this.terrain) return;
+
+    if (this.followedTrainId && this.followMode === 'ride') {
+      const lookSpeed = 1.35 * dt;
+      if (this._keysDown.has('KeyA') || this._keysDown.has('ArrowLeft') || this._keysDown.has('KeyQ')) {
+        this.rideYawOffset = Math.min(1.65, this.rideYawOffset + lookSpeed);
+      }
+      if (this._keysDown.has('KeyD') || this._keysDown.has('ArrowRight') || this._keysDown.has('KeyE')) {
+        this.rideYawOffset = Math.max(-1.65, this.rideYawOffset - lookSpeed);
+      }
+      if (this._keysDown.has('KeyW') || this._keysDown.has('ArrowUp') || this._keysDown.has('KeyF')) {
+        this.ridePitchOffset = Math.min(0.55, this.ridePitchOffset + lookSpeed * 0.7);
+      }
+      if (this._keysDown.has('KeyS') || this._keysDown.has('ArrowDown') || this._keysDown.has('KeyR')) {
+        this.ridePitchOffset = Math.max(-0.55, this.ridePitchOffset - lookSpeed * 0.7);
+      }
+      return;
+    }
+
     const panSpeed = Math.max(2.5, this.camDistance * 0.85) * dt;
     const rotSpeed = 1.55 * dt;
     const tiltSpeed = 1.05 * dt;
@@ -2975,6 +3240,9 @@ export class RailwayScene {
 
     this._syncCameraTransform();
     this._updateTrains(dt);
+    if (this.followedTrainId && this.followMode === 'ride') {
+      this._syncCameraTransform();
+    }
 
     if (this.isConstructing && this.lineRenderRecords.length > 0) {
       const step = (dt / 5.5) * this.constructionSpeed;
@@ -3041,11 +3309,15 @@ export class RailwayScene {
       this._keysDown.clear();
     });
 
-    // Cursor-Anchored Google Earth Exponential 3D Wheel / Trackpad Zoom
+    // Cursor-Anchored Google Earth Exponential 3D Wheel / Trackpad Zoom (or Cabin FOV in Ride Mode)
     dom.addEventListener(
       'wheel',
       e => {
         e.preventDefault();
+        if (this.followedTrainId && this.followMode === 'ride') {
+          this.rideFovDeg = Math.max(36, Math.min(68, this.rideFovDeg + e.deltaY * 0.025));
+          return;
+        }
         if (e.ctrlKey) {
           // Trackpad two-finger pinch zoom on macOS
           const factor = Math.exp(e.deltaY * 0.0085);
@@ -3058,9 +3330,13 @@ export class RailwayScene {
       { passive: false }
     );
 
-    // Double-Click Google Earth Smooth 3D Fly-To
+    // Double-Click Google Earth Smooth 3D Fly-To (or Recenter Cabin View in Ride Mode)
     dom.addEventListener('dblclick', e => {
       if (!this.terrain || this.interactionMode === 'add_station') return;
+      if (this.followedTrainId && this.followMode === 'ride') {
+        this.resetRideLook();
+        return;
+      }
       const hit = this.screenToWorld3D(e.clientX, e.clientY);
       if (Math.abs(hit.wx) > this.terrain.widthM * 0.54 || Math.abs(hit.wz) > this.terrain.heightM * 0.54) return;
       this.followTrain(null);
@@ -3075,10 +3351,18 @@ export class RailwayScene {
 
     dom.addEventListener('pointerdown', e => {
       if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
-      const isOrbitGesture = e.button === 2 || e.button === 1 || e.altKey || e.ctrlKey || e.shiftKey;
-      this._dragMode = isOrbitGesture ? 'orbit' : 'pan';
       this._dragStartClient = { x: e.clientX, y: e.clientY };
       this._dragPrevClient = { x: e.clientX, y: e.clientY };
+
+      if (this.followedTrainId && this.followMode === 'ride') {
+        this._dragMode = 'ride_look';
+        dom.setPointerCapture(e.pointerId);
+        dom.style.cursor = 'grabbing';
+        return;
+      }
+
+      const isOrbitGesture = e.button === 2 || e.button === 1 || e.altKey || e.ctrlKey || e.shiftKey;
+      this._dragMode = isOrbitGesture ? 'orbit' : 'pan';
 
       if (this._dragMode === 'pan' && this.terrain) {
         const hit = this.screenToWorld3D(e.clientX, e.clientY);
@@ -3098,7 +3382,10 @@ export class RailwayScene {
         const dyPx = e.clientY - this._dragPrevClient.y;
         this._dragPrevClient = { x: e.clientX, y: e.clientY };
 
-        if (this._dragMode === 'orbit') {
+        if (this._dragMode === 'ride_look') {
+          this.rideYawOffset = Math.max(-1.65, Math.min(1.65, this.rideYawOffset - dxPx * 0.0045));
+          this.ridePitchOffset = Math.max(-0.55, Math.min(0.55, this.ridePitchOffset - dyPx * 0.0038));
+        } else if (this._dragMode === 'orbit') {
           // Google Earth 3D Orbit & Tilt around current pivot (works even while following a train!)
           this.desiredYaw -= dxPx * 0.0062;
           this.desiredPitch = Math.max(

@@ -29,16 +29,17 @@
         <span class="ticker-dot" id="ticker-dot"></span>
         <span class="ticker-text" id="ticker-text">正在初始化广域山海地形、城镇街区与铁道干线...</span>
         <div class="speed-pills" title="自动选线推演速度">
-          <button class="pill-btn" data-speed="1">1×</button>
-          <button class="pill-btn active" data-speed="3.5">3.5×</button>
+          <button class="pill-btn active" data-speed="1">1×</button>
+          <button class="pill-btn" data-speed="3.5">3.5×</button>
           <button class="pill-btn" data-speed="999">瞬时</button>
           <button class="pill-btn replay-btn" id="btn-replay" title="重新播放自动规划建设过程">重播建设</button>
         </div>
       </div>
 
-      <!-- 3D Google Earth Layer, Tilt, Zoom & Train Follow Controls -->
+      <!-- 3D Google Earth Layer, Tilt, Zoom & Train Track/Ride Controls -->
       <div class="view-controls">
-        <button class="follow-hero-btn" id="btn-follow-random" title="锁定 3D 追车视角跟随一列正在行驶的火车">🚂 跟车巡游</button>
+        <button class="follow-hero-btn" id="btn-follow-random" title="像直升机一样在空中追踪列车，并实时绘制行迹轨迹线">🚁 追踪列车</button>
+        <button class="follow-hero-btn ride-hero-btn" id="btn-ride-random" title="坐进运行中的列车车厢内，透过前窗/侧窗游览沿途风景">🪟 车内游览</button>
         <div class="segmented-toggle" id="contour-mode-toggle">
           <button class="seg-btn active" data-contours="on">地形等高线</button>
           <button class="seg-btn" data-contours="off">纯净底图</button>
@@ -52,7 +53,7 @@
       </div>
     </header>
 
-    <!-- Floating Train Follow Cab HUD (visible when locked onto a moving train) -->
+    <!-- Floating Train Track & Onboard Ride HUD (visible when locked onto a moving train) -->
     <div class="train-follow-hud hidden" id="train-follow-hud">
       <div class="hud-left">
         <span class="hud-train-no" id="hud-train-no">G101</span>
@@ -64,11 +65,22 @@
       <div class="hud-speed-box">
         <span class="hud-speed-val" id="hud-speed-val">198</span>
         <span class="hud-speed-unit">km/h</span>
+        <span class="hud-sim-rate" id="hud-sim-rate" title="当前时间仿真倍率">1.0×</span>
       </div>
       <div class="hud-status" id="hud-status">区间巡航</div>
+      <div class="hud-mode-group" title="切换空中直升机追踪 / 车厢内游览视角">
+        <button class="pill-btn hud-mode-btn active" id="btn-hud-mode-track">🚁 空中追踪</button>
+        <button class="pill-btn hud-mode-btn" id="btn-hud-mode-ride">🪟 车内游览</button>
+      </div>
+      <div class="hud-seat-group hidden" id="hud-seat-group" title="车内观景座位（拖拽环视 · 滚轮调焦 · 双击回正）">
+        <button class="pill-btn hud-seat-btn active" data-seat="front">前窗</button>
+        <button class="pill-btn hud-seat-btn" data-seat="left">左窗</button>
+        <button class="pill-btn hud-seat-btn" data-seat="right">右窗</button>
+        <button class="pill-btn" id="btn-hud-reset-look" title="将车内视线回正">回正</button>
+      </div>
       <div class="hud-actions">
         <button class="pill-btn" id="btn-next-train">换乘下一列</button>
-        <button class="pill-btn hud-exit-btn" id="btn-exit-follow">退出跟随 (ESC)</button>
+        <button class="pill-btn hud-exit-btn" id="btn-exit-follow">退出 (ESC)</button>
       </div>
     </div>
 
@@ -162,9 +174,9 @@
         <div class="field-row slider-row">
           <div class="label-line">
             <label for="input-train-speed">列车运行仿真倍速</label>
-            <span class="mono-val" id="val-train-speed">标准仿真</span>
+            <span class="mono-val" id="val-train-speed">1.0× 真实时间</span>
           </div>
-          <input type="range" id="input-train-speed" min="4" max="22" step="1" value="10" />
+          <input type="range" id="input-train-speed" min="1" max="20" step="0.5" value="1" />
         </div>
 
         <label class="checkbox-row">

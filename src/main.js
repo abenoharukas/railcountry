@@ -19,6 +19,8 @@ class RailCountryApp {
       tunnelPreference: 1.0,
       selectedLineId: null,
       followedTrainId: null,
+      followMode: 'track',
+      rideSeat: 'front',
       activeRightTab: 'lines',
       addingStation: false
     };
@@ -38,15 +40,16 @@ class RailCountryApp {
 
     this.scene = new RailwayScene(this.viewportEl, {
       onSelectLine: lineId => this.handleSelectLine(lineId),
-      onSelectTrain: simTrain => this.handleFollowTrainChange(simTrain),
+      onSelectTrain: (simTrain, mode, seat) => this.handleFollowTrainChange(simTrain, mode, seat),
       onHoverCoords: info => this.updateCoordReadout(info),
       onAddStationClick: (wx, wz) => this.handleAddCustomStation(wx, wz),
       onConstructionProgress: prog => this.updateConstructionTicker(prog),
       onCameraChange: cam => this.updateCameraHud(cam)
     });
 
-    // Default construction replay speed 3.5x so big 80x50km networks finish smoothly in ~2s
-    this.scene.setConstructionSpeed(3.5);
+    // Default 1x real-time simulation & construction playback speed
+    this.scene.setConstructionSpeed(1.0);
+    this.scene.setTrainTimeMultiplier(1.0);
 
     this._bindUI();
     this.generateWorldAndPlan({ resetCamera: true, regenerateStations: true });
@@ -138,8 +141,10 @@ class RailCountryApp {
     elTrainSpeed.addEventListener('input', () => {
       const mult = Number(elTrainSpeed.value);
       this.scene.setTrainTimeMultiplier(mult);
-      const lbl = mult <= 6 ? '写实慢速巡游' : mult >= 16 ? '高倍速繁忙调度' : '标准仿真';
+      const lbl = Math.abs(mult - 1.0) < 0.05 ? '1.0× 真实时间' : `${mult.toFixed(1)}× 加速仿真`;
       document.getElementById('val-train-speed').textContent = lbl;
+      const rateEl = document.getElementById('hud-sim-rate');
+      if (rateEl) rateEl.textContent = `${mult.toFixed(1)}×`;
     });
 
     elChkBadges.addEventListener('change', () => {
@@ -201,15 +206,32 @@ class RailCountryApp {
       this.scene.tiltBy(0.16);
     });
 
-    // Follow Train Hero Button & HUD buttons
+    // Follow Train Hero Buttons (Aerial Helicopter Tracking vs Onboard Cabin Tour) & HUD Controls
     document.getElementById('btn-follow-random').addEventListener('click', () => {
-      this.cycleFollowedTrain();
+      this.cycleFollowedTrain('track');
+    });
+    document.getElementById('btn-ride-random')?.addEventListener('click', () => {
+      this.cycleFollowedTrain('ride');
     });
     document.getElementById('btn-next-train').addEventListener('click', () => {
-      this.cycleFollowedTrain();
+      this.cycleFollowedTrain(this.state.followMode, { forceNext: true });
     });
     document.getElementById('btn-exit-follow').addEventListener('click', () => {
       this.scene.followTrain(null);
+    });
+    document.getElementById('btn-hud-mode-track')?.addEventListener('click', () => {
+      this.scene.setFollowMode('track');
+    });
+    document.getElementById('btn-hud-mode-ride')?.addEventListener('click', () => {
+      this.scene.setFollowMode('ride');
+    });
+    document.querySelectorAll('#hud-seat-group .pill-btn[data-seat]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        this.scene.setRideSeat(btn.dataset.seat);
+      });
+    });
+    document.getElementById('btn-hud-reset-look')?.addEventListener('click', () => {
+      this.scene.resetRideLook();
     });
 
     // Right Panel Tabs (Lines vs Live Trains)
@@ -238,7 +260,7 @@ class RailCountryApp {
 
     document.getElementById('btn-replay').addEventListener('click', () => {
       if (this.scene.constructionSpeed >= 100) {
-        this.scene.setConstructionSpeed(1.5);
+        this.scene.setConstructionSpeed(1.0);
         document.querySelectorAll('.speed-pills .pill-btn[data-speed]').forEach(b => {
           b.classList.toggle('active', b.dataset.speed === '1');
         });
@@ -322,19 +344,26 @@ class RailCountryApp {
     }
   }
 
-  cycleFollowedTrain() {
+  cycleFollowedTrain(mode = null, { forceNext = false } = {}) {
     const fleet = this.scene.trainSim.trains;
     if (!fleet.length) return;
     if (this.scene.isConstructing) {
       this.scene.finishConstructionImmediately();
     }
+    if (mode && !forceNext && this.state.followedTrainId && this.state.followMode !== mode) {
+      this.scene.setFollowMode(mode);
+      return;
+    }
     const curIdx = fleet.findIndex(t => t.id === this.state.followedTrainId);
     const nextTrain = fleet[(curIdx + 1) % fleet.length];
-    this.scene.followTrain(nextTrain.id);
+    this.scene.followTrain(nextTrain.id, mode || this.state.followMode);
   }
 
-  handleFollowTrainChange(simTrain) {
+  handleFollowTrainChange(simTrain, mode = null, seat = null) {
     this.state.followedTrainId = simTrain ? simTrain.id : null;
+    if (mode) this.state.followMode = mode;
+    if (seat) this.state.rideSeat = seat;
+
     const hud = document.getElementById('train-follow-hud');
     if (!simTrain) {
       hud.classList.add('hidden');
@@ -343,6 +372,17 @@ class RailCountryApp {
     }
 
     hud.classList.remove('hidden');
+    document.getElementById('btn-hud-mode-track')?.classList.toggle('active', this.state.followMode === 'track');
+    document.getElementById('btn-hud-mode-ride')?.classList.toggle('active', this.state.followMode === 'ride');
+    document.getElementById('hud-seat-group')?.classList.toggle('hidden', this.state.followMode !== 'ride');
+    document.querySelectorAll('#hud-seat-group .pill-btn[data-seat]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.seat === this.state.rideSeat);
+    });
+    const rateEl = document.getElementById('hud-sim-rate');
+    if (rateEl) {
+      rateEl.textContent = `${this.scene.trainSim.simTimeMultiplier.toFixed(1)}×`;
+    }
+
     this._updateFollowHud(simTrain);
     this._highlightFollowedTrainCard();
   }
@@ -613,13 +653,26 @@ class RailCountryApp {
         <div class="corr-endpoints js-tr-route">${tr.routeTitle || tr.line.fullTitle} · 当前 ${tr.line.name}</div>
         <div class="corr-meta" style="justify-content: space-between; align-items: center;">
           <span class="js-tr-status">${tr.statusText}</span>
-          <span class="follow-link">点击镜头跟车 →</span>
+          <span class="train-card-actions">
+            <button type="button" class="train-mini-btn js-btn-track" title="空中直升机追踪并绘制行迹线">🚁 追踪</button>
+            <button type="button" class="train-mini-btn ride-mini-btn js-btn-ride" title="坐进车厢内透过车窗游览风景">🪟 游览</button>
+          </span>
         </div>
       `;
 
+      card.querySelector('.js-btn-track')?.addEventListener('click', e => {
+        e.stopPropagation();
+        if (this.scene.isConstructing) this.scene.finishConstructionImmediately();
+        this.scene.followTrain(tr.id, 'track');
+      });
+      card.querySelector('.js-btn-ride')?.addEventListener('click', e => {
+        e.stopPropagation();
+        if (this.scene.isConstructing) this.scene.finishConstructionImmediately();
+        this.scene.followTrain(tr.id, 'ride');
+      });
       card.addEventListener('click', () => {
         if (this.scene.isConstructing) this.scene.finishConstructionImmediately();
-        this.scene.followTrain(this.state.followedTrainId === tr.id ? null : tr.id);
+        this.scene.followTrain(this.state.followedTrainId === tr.id ? null : tr.id, 'track');
       });
       listEl.appendChild(card);
     }

@@ -8,8 +8,8 @@ export const TRAIN_CLASSES = {
     typeName: '特快动车组',
     carCount: 8,
     maxSpeedKmh: 205,
-    accelKmhPerSec: 42,
-    brakeKmhPerSec: 58,
+    accelKmhPerSec: 2.6,
+    brakeKmhPerSec: 3.6,
     bodyColor: 0xf4f2ec,
     stripeColor: 0xc93829,
     roofColor: 0x69757d,
@@ -22,8 +22,8 @@ export const TRAIN_CLASSES = {
     typeName: '城际快速列',
     carCount: 6,
     maxSpeedKmh: 150,
-    accelKmhPerSec: 34,
-    brakeKmhPerSec: 48,
+    accelKmhPerSec: 2.5,
+    brakeKmhPerSec: 3.5,
     bodyColor: 0x24567e,
     stripeColor: 0xf0eadc,
     roofColor: 0x4b5a66,
@@ -36,8 +36,8 @@ export const TRAIN_CLASSES = {
     typeName: '重载货运列',
     carCount: 10,
     maxSpeedKmh: 96,
-    accelKmhPerSec: 19,
-    brakeKmhPerSec: 32,
+    accelKmhPerSec: 1.1,
+    brakeKmhPerSec: 2.0,
     bodyColor: 0xd46524,
     stripeColor: 0x222c33,
     roofColor: 0x37424a,
@@ -51,8 +51,8 @@ export const TRAIN_CLASSES = {
     typeName: '地方通勤列',
     carCount: 4,
     maxSpeedKmh: 110,
-    accelKmhPerSec: 32,
-    brakeKmhPerSec: 46,
+    accelKmhPerSec: 2.4,
+    brakeKmhPerSec: 3.4,
     bodyColor: 0x296b5f,
     stripeColor: 0xe8b954,
     roofColor: 0x4d5b59,
@@ -65,8 +65,8 @@ export const TRAIN_CLASSES = {
     typeName: '环状电车',
     carCount: 6,
     maxSpeedKmh: 85,
-    accelKmhPerSec: 46,
-    brakeKmhPerSec: 62,
+    accelKmhPerSec: 3.3,
+    brakeKmhPerSec: 4.2,
     bodyColor: 0xf1f5f0,
     stripeColor: 0x6cb33f,
     roofColor: 0x6b776e,
@@ -80,8 +80,8 @@ export const TRAIN_CLASSES = {
     typeName: '市内地铁',
     carCount: 5,
     maxSpeedKmh: 90,
-    accelKmhPerSec: 48,
-    brakeKmhPerSec: 64,
+    accelKmhPerSec: 3.4,
+    brakeKmhPerSec: 4.3,
     bodyColor: 0xe8eef2,
     stripeColor: 0x009bbf,
     roofColor: 0x5c6b75,
@@ -95,8 +95,8 @@ export const TRAIN_CLASSES = {
     typeName: '路面电车',
     carCount: 2,
     maxSpeedKmh: 55,
-    accelKmhPerSec: 36,
-    brakeKmhPerSec: 54,
+    accelKmhPerSec: 3.2,
+    brakeKmhPerSec: 4.5,
     bodyColor: 0xf6f0dc,
     stripeColor: 0x8b5cf6,
     roofColor: 0x675b78,
@@ -110,8 +110,8 @@ export const TRAIN_CLASSES = {
     typeName: '海岸观光列',
     carCount: 4,
     maxSpeedKmh: 78,
-    accelKmhPerSec: 40,
-    brakeKmhPerSec: 58,
+    accelKmhPerSec: 2.8,
+    brakeKmhPerSec: 3.8,
     bodyColor: 0xfdfaf0,
     stripeColor: 0x0b6bcb,
     roofColor: 0x4d687d,
@@ -138,7 +138,7 @@ export class TrainSimulator {
   constructor() {
     this.routes = [];
     this.trains = [];
-    this.simTimeMultiplier = 10.5;
+    this.simTimeMultiplier = 1.0;
   }
 
   /**
@@ -389,7 +389,7 @@ export class TrainSimulator {
           inTunnel: false,
           onBridge: false,
           statusText: '区间巡航',
-          headWorld: { x: 0, y: 0, z: 0, tx: 1, tz: 0 }
+          headWorld: { x: 0, y: 0, z: 0, tx: 1, ty: 0, tz: 0, carW: 0.036 }
         };
         this._syncCorridorState(tr);
         this.trains.push(tr);
@@ -549,7 +549,7 @@ export class TrainSimulator {
           inTunnel: false,
           onBridge: false,
           statusText: `${uLine.name} 市内运行`,
-          headWorld: { x: 0, y: 0, z: 0, tx: 1, tz: 0 }
+          headWorld: { x: 0, y: 0, z: 0, tx: 1, ty: 0, tz: 0, carW: 0.031 }
         });
       }
     }
@@ -826,6 +826,7 @@ export class TrainSimulator {
    * @param {function} isLineBuiltFn
    */
   update(dt, isLineBuiltFn) {
+    const simDt = dt * this.simTimeMultiplier;
     // Sync active corridor occupancy map for block headway & single-track meet protection
     const byLine = new Map();
     for (const tr of this.trains) {
@@ -860,7 +861,7 @@ export class TrainSimulator {
       // 1. Station platform dwell (either intermediate through-stop OR terminal cab-reversal!)
       if (tr.state === 'dwelling') {
         tr.speedKmh = 0;
-        tr.dwellTimer -= dt;
+        tr.dwellTimer -= simDt;
         tr.statusText = tr.dwellIsTerminal
           ? `${tr.dwellStationName} 终到换端`
           : `${tr.dwellStationName} 停站办客`;
@@ -961,15 +962,15 @@ export class TrainSimulator {
       const isTerminalStop = stopIdx === 0 || stopIdx === route.stations.length - 1;
       const remDistM = (stopS - tr.centerS) * tr.routeDir;
 
-      const brakeWorldMps2 = (tr.cls.brakeKmhPerSec / 3.6) * this.simTimeMultiplier;
-      const curWorldMps = (tr.speedKmh / 3.6) * this.simTimeMultiplier;
-      const neededBrakeDistM = (curWorldMps * curWorldMps) / (2 * brakeWorldMps2) + 65;
+      const brakeMps2 = tr.cls.brakeKmhPerSec / 3.6;
+      const curMps = tr.speedKmh / 3.6;
+      const neededBrakeDistM = (curMps * curMps) / (2 * brakeMps2) + 45;
 
       if (remDistM <= neededBrakeDistM) {
         tr.state = 'braking';
-        const allowedWorldMps = Math.sqrt(Math.max(0, 2 * brakeWorldMps2 * Math.max(0, remDistM)));
-        const allowedKmh = (allowedWorldMps / this.simTimeMultiplier) * 3.6;
-        signalTargetKmh = Math.min(signalTargetKmh, Math.max(10, allowedKmh));
+        const allowedMps = Math.sqrt(Math.max(0, 2 * brakeMps2 * Math.max(0, remDistM)));
+        const allowedKmh = allowedMps * 3.6;
+        signalTargetKmh = Math.min(signalTargetKmh, Math.max(6, allowedKmh));
         statusOverride = `${stopSt.name} ${isTerminalStop ? '终到进站' : '进站制动'}`;
       } else {
         tr.state = signalTargetKmh < 5 ? 'siding_wait' : 'cruising';
@@ -978,12 +979,12 @@ export class TrainSimulator {
       tr.targetSpeedKmh = signalTargetKmh;
 
       if (tr.speedKmh < tr.targetSpeedKmh) {
-        tr.speedKmh = Math.min(tr.targetSpeedKmh, tr.speedKmh + tr.cls.accelKmhPerSec * dt);
+        tr.speedKmh = Math.min(tr.targetSpeedKmh, tr.speedKmh + tr.cls.accelKmhPerSec * simDt);
       } else if (tr.speedKmh > tr.targetSpeedKmh) {
-        tr.speedKmh = Math.max(tr.targetSpeedKmh, tr.speedKmh - tr.cls.brakeKmhPerSec * dt);
+        tr.speedKmh = Math.max(tr.targetSpeedKmh, tr.speedKmh - tr.cls.brakeKmhPerSec * simDt);
       }
 
-      const stepM = (tr.speedKmh / 3.6) * this.simTimeMultiplier * dt;
+      const stepM = (tr.speedKmh / 3.6) * simDt;
       tr.centerS += tr.routeDir * stepM;
 
       // Check exact arrival at scheduled stop platform center
@@ -994,8 +995,8 @@ export class TrainSimulator {
         tr.dwellIsTerminal = isTerminalStop;
         tr.dwellStationName = stopSt.name;
         tr.dwellTimer = isTerminalStop
-          ? 2.8 + (tr.cls.isFreight ? 1.2 : 0.6)
-          : 1.7 + (tr.cls.isFreight ? 0.5 : 0.3);
+          ? (tr.cls.isFreight ? 55 : 42)
+          : (tr.cls.isFreight ? 30 : 22);
         this._syncCorridorState(tr);
         continue;
       }
@@ -1082,6 +1083,7 @@ export class TrainSimulator {
   }
 
   _updateUrbanTrain(tr, dt) {
+    const simDt = dt * this.simTimeMultiplier;
     const uLine = tr.urbanLine;
     const totalM = uLine.totalM;
     const stops = tr.stops;
@@ -1089,7 +1091,7 @@ export class TrainSimulator {
 
     if (tr.state === 'dwelling') {
       tr.speedKmh = 0;
-      tr.dwellTimer -= dt;
+      tr.dwellTimer -= simDt;
       tr.statusText = `${tr.dwellStationName} 停站上下客`;
       if (tr.dwellTimer <= 0) {
         if (!tr.isLoop && tr.dwellIsTerminal) {
@@ -1116,15 +1118,15 @@ export class TrainSimulator {
       remDistM = (targetStop.distM - tr.centerS) * tr.routeDir;
     }
 
-    const brakeWorldMps2 = (tr.cls.brakeKmhPerSec / 3.6) * this.simTimeMultiplier;
-    const curWorldMps = (tr.speedKmh / 3.6) * this.simTimeMultiplier;
-    const neededBrakeDistM = (curWorldMps * curWorldMps) / (2 * brakeWorldMps2) + 32;
+    const brakeMps2 = tr.cls.brakeKmhPerSec / 3.6;
+    const curMps = tr.speedKmh / 3.6;
+    const neededBrakeDistM = (curMps * curMps) / (2 * brakeMps2) + 18;
 
     let targetKmh = tr.cls.maxSpeedKmh;
     if (remDistM <= neededBrakeDistM) {
       tr.state = 'braking';
-      const allowedMps = Math.sqrt(Math.max(0, 2 * brakeWorldMps2 * Math.max(0, remDistM)));
-      targetKmh = Math.min(targetKmh, Math.max(8, (allowedMps / this.simTimeMultiplier) * 3.6));
+      const allowedMps = Math.sqrt(Math.max(0, 2 * brakeMps2 * Math.max(0, remDistM)));
+      targetKmh = Math.min(targetKmh, Math.max(5, allowedMps * 3.6));
       tr.statusText = `进站 ${targetStop.name}`;
     } else {
       tr.state = 'cruising';
@@ -1132,12 +1134,12 @@ export class TrainSimulator {
     }
 
     if (tr.speedKmh < targetKmh) {
-      tr.speedKmh = Math.min(targetKmh, tr.speedKmh + tr.cls.accelKmhPerSec * dt);
+      tr.speedKmh = Math.min(targetKmh, tr.speedKmh + tr.cls.accelKmhPerSec * simDt);
     } else if (tr.speedKmh > targetKmh) {
-      tr.speedKmh = Math.max(targetKmh, tr.speedKmh - tr.cls.brakeKmhPerSec * dt);
+      tr.speedKmh = Math.max(targetKmh, tr.speedKmh - tr.cls.brakeKmhPerSec * simDt);
     }
 
-    const stepM = (tr.speedKmh / 3.6) * this.simTimeMultiplier * dt;
+    const stepM = (tr.speedKmh / 3.6) * simDt;
     if (remDistM <= Math.max(4, stepM * 1.15)) {
       tr.centerS = targetStop.distM;
       tr.posM = tr.centerS;
@@ -1145,7 +1147,7 @@ export class TrainSimulator {
       tr.state = 'dwelling';
       tr.dwellStationName = targetStop.name;
       tr.dwellIsTerminal = !tr.isLoop && (tr.nextStopIdx === 0 || tr.nextStopIdx === stops.length - 1);
-      tr.dwellTimer = tr.dwellIsTerminal ? 1.8 : 1.05;
+      tr.dwellTimer = tr.dwellIsTerminal ? 32 : 18;
       return;
     }
 
