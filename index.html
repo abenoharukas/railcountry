@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RAILCOUNTRY · 广域山海城镇铁道自动选线与运行沙盘</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&family=Noto+Serif+SC:wght@600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/src/styles.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Three.js 2D Survey & 2.5D Living World Sandtable Viewport -->
+    <div id="viewport"></div>
+
+    <!-- Top Header -->
+    <header class="top-bar">
+      <div class="brand-block">
+        <div class="bureau-stamp">鐵道國土沙盤</div>
+        <div class="brand-titles">
+          <h1>RAILCOUNTRY <span class="sub-serif">广域山海城镇与铁道自动运营</span></h1>
+          <p id="region-subtitle">幅面 80.0 × 50.0 km (4,000 km²) · 正在生成城镇建筑与公路网...</p>
+        </div>
+      </div>
+
+      <!-- Live Automated Planning & Train Operation Ticker -->
+      <div class="survey-ticker" id="survey-ticker">
+        <span class="ticker-dot" id="ticker-dot"></span>
+        <span class="ticker-text" id="ticker-text">正在初始化广域山海地形、城镇街区与铁道干线...</span>
+        <div class="speed-pills" title="自动选线推演速度">
+          <button class="pill-btn" data-speed="1">1×</button>
+          <button class="pill-btn active" data-speed="3.5">3.5×</button>
+          <button class="pill-btn" data-speed="999">瞬时</button>
+          <button class="pill-btn replay-btn" id="btn-replay" title="重新播放自动规划建设过程">重播建设</button>
+        </div>
+      </div>
+
+      <!-- 2D Map Layer, Zoom & Train Follow Controls -->
+      <div class="view-controls">
+        <button class="follow-hero-btn" id="btn-follow-random" title="锁定 2D 地图视角跟随一列正在行驶的火车">🚂 跟车巡游</button>
+        <div class="segmented-toggle" id="contour-mode-toggle">
+          <button class="seg-btn active" data-contours="on">地形等高线图</button>
+          <button class="seg-btn" data-contours="off">纯净电子地图</button>
+        </div>
+        <div class="zoom-btn-group">
+          <button class="action-ghost-btn zoom-btn" id="btn-zoom-in" title="放大地图">+</button>
+          <button class="action-ghost-btn zoom-btn" id="btn-zoom-out" title="缩小地图">−</button>
+        </div>
+        <button class="action-ghost-btn" id="btn-reset-cam" title="重置全景 2D 视图">全景</button>
+      </div>
+    </header>
+
+    <!-- Floating Train Follow Cab HUD (visible when locked onto a moving train) -->
+    <div class="train-follow-hud hidden" id="train-follow-hud">
+      <div class="hud-left">
+        <span class="hud-train-no" id="hud-train-no">G101</span>
+        <div class="hud-meta">
+          <strong id="hud-train-type">特快动车组 (8节编组)</strong>
+          <span id="hud-train-line">临川本线 · 复复线</span>
+        </div>
+      </div>
+      <div class="hud-speed-box">
+        <span class="hud-speed-val" id="hud-speed-val">198</span>
+        <span class="hud-speed-unit">km/h</span>
+      </div>
+      <div class="hud-status" id="hud-status">区间巡航</div>
+      <div class="hud-actions">
+        <button class="pill-btn" id="btn-next-train">换乘下一列</button>
+        <button class="pill-btn hud-exit-btn" id="btn-exit-follow">退出跟随 (ESC)</button>
+      </div>
+    </div>
+
+    <!-- Left Panel: Large-Scale World, Cities & Auto-Planning Controls -->
+    <aside class="panel left-panel">
+      <div class="panel-header">
+        <span class="panel-index">01</span>
+        <h2>广域山海与城镇世界</h2>
+      </div>
+
+      <div class="control-section">
+        <div class="field-row">
+          <label for="select-area">区域地图规模</label>
+          <select id="select-area">
+            <option value="50x30">50 × 30 km (中型区域 1,500km²)</option>
+            <option value="80x50" selected>80 × 50 km (广域大地图 4,000km²)</option>
+            <option value="100x64">100 × 64 km (超广域都会圈 6,400km²)</option>
+            <option value="120x75">120 × 75 km (巨幅国土级 9,000km²)</option>
+          </select>
+        </div>
+
+        <div class="field-row">
+          <label for="select-preset">构造地貌类型</label>
+          <select id="select-preset">
+            <option value="bay_mountain" selected>海湾平原 · 脊梁山岳河谷</option>
+            <option value="strait_basin">跨海海峡 · 双陆内陆盆地</option>
+            <option value="peninsula_range">多湾半岛 · 中央山脉海岸</option>
+          </select>
+        </div>
+
+        <div class="field-row slider-row">
+          <div class="label-line">
+            <label for="input-mountain">山脉隆起强度</label>
+            <span class="mono-val" id="val-mountain">1.00×</span>
+          </div>
+          <input type="range" id="input-mountain" min="0.65" max="1.45" step="0.05" value="1.00" />
+        </div>
+
+        <div class="field-row slider-row">
+          <div class="label-line">
+            <label for="input-stations">城市 / 港口 / 矿镇数量</label>
+            <span class="mono-val" id="val-stations">12 城</span>
+          </div>
+          <input type="range" id="input-stations" min="6" max="20" step="1" value="12" />
+        </div>
+
+        <div class="seed-row">
+          <div class="seed-input-wrap">
+            <label for="input-seed">世界种子</label>
+            <input type="number" id="input-seed" value="202618" />
+          </div>
+          <button class="primary-btn" id="btn-random-terrain">生成新世界 &amp; 自动规划</button>
+        </div>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="panel-header compact">
+        <span class="panel-index">02</span>
+        <h2>铁道轨制与列车运行</h2>
+      </div>
+
+      <div class="control-section">
+        <div class="field-row">
+          <label for="select-track-policy">单线 / 复线 / 复复线配置</label>
+          <select id="select-track-policy">
+            <option value="auto" selected>按客货流自动分级 (复复线+复线+单线)</option>
+            <option value="quad_focus">都市圈快慢分离优先 (多建复复线 4轨)</option>
+            <option value="double_focus">国铁干线标准优先 (多建复线 2轨)</option>
+            <option value="single_focus">地方支线开发标准 (单线1轨 + 会让站)</option>
+          </select>
+        </div>
+
+        <div class="field-row">
+          <label for="select-density">路网连通密度</label>
+          <select id="select-density">
+            <option value="lean">骨干精简网 (干支分明)</option>
+            <option value="balanced" selected>均衡干线环网 (推荐)</option>
+            <option value="dense">高密城际联络网</option>
+          </select>
+        </div>
+
+        <div class="field-row slider-row">
+          <div class="label-line">
+            <label for="input-tunnel-pref">选线偏好 (穿山隧道 vs 绕山展线)</label>
+            <span class="mono-val" id="val-tunnel-pref">均衡选线</span>
+          </div>
+          <input type="range" id="input-tunnel-pref" min="0.70" max="1.35" step="0.05" value="1.00" />
+        </div>
+
+        <div class="field-row slider-row">
+          <div class="label-line">
+            <label for="input-train-speed">列车运行仿真倍速</label>
+            <span class="mono-val" id="val-train-speed">标准仿真</span>
+          </div>
+          <input type="range" id="input-train-speed" min="4" max="22" step="1" value="10" />
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="chk-train-badges" checked />
+          <span>显示地图列车车次与实时时速标牌</span>
+        </label>
+
+        <div class="btn-pair">
+          <button class="secondary-btn" id="btn-replan-only">重算铁道与街区</button>
+          <button class="secondary-btn" id="btn-add-station-mode">+ 点击地图新建城镇</button>
+        </div>
+      </div>
+
+      <!-- World & Railway Legend -->
+      <div class="legend-box">
+        <div class="legend-title">沙盘世界图例 (滚轮放大可见房屋街区、站台与四线超车)</div>
+        <div class="legend-grid">
+          <div class="legend-item">
+            <span class="lg-swatch sw-quad"></span>
+            <span><strong>复复线 (4轨)</strong> 内快G特快 · 外慢D/H货列</span>
+          </div>
+          <div class="legend-item">
+            <span class="lg-swatch sw-double"></span>
+            <span><strong>复线 (2轨)</strong> 上下行双轨分道交会</span>
+          </div>
+          <div class="legend-item">
+            <span class="lg-swatch sw-single"></span>
+            <span><strong>单线 (1轨)</strong> 信号场侧线待避真交会</span>
+          </div>
+          <div class="legend-item">
+            <span class="lg-swatch sw-road"></span>
+            <span><strong>黄线国道 / 白街灰屋</strong> 2D 公路网 · 街区与建筑轮廓</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Right Panel: Network KPIs, Corridors & Live Moving Trains Roster -->
+    <aside class="panel right-panel">
+      <div class="panel-header">
+        <span class="panel-index">03</span>
+        <h2>铁道路网与实时列车</h2>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <span class="kpi-label">营业线路总长</span>
+          <span class="kpi-val" id="kpi-route-km">0.0 <small>km</small></span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">正线铺轨总延展</span>
+          <span class="kpi-val" id="kpi-track-km">0.0 <small>km</small></span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">全网桥隧比</span>
+          <span class="kpi-val" id="kpi-bt-ratio">0.0 <small>%</small></span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">在途运行列车</span>
+          <span class="kpi-val" id="kpi-train-cnt">0 <small>列</small></span>
+        </div>
+      </div>
+
+      <div class="spec-summary-bar" id="spec-summary-bar">
+        <span class="spec-chip chip-quad">复复线 <b id="cnt-quad">0</b></span>
+        <span class="spec-chip chip-double">复线 <b id="cnt-double">0</b></span>
+        <span class="spec-chip chip-single">单线 <b id="cnt-single">0</b></span>
+      </div>
+
+      <div class="segmented-toggle full-tabs" id="right-tab-toggle">
+        <button class="seg-btn active" data-tab="lines">规划线路台账</button>
+        <button class="seg-btn" data-tab="trains">实时运行列车 (跟车)</button>
+      </div>
+
+      <div id="tab-pane-lines" class="tab-pane">
+        <div class="corridor-list-hint">点击线路查看纵断面坡度图，或单独改建单/复/复复线：</div>
+        <div class="corridor-list" id="corridor-list"></div>
+      </div>
+
+      <div id="tab-pane-trains" class="tab-pane hidden">
+        <div class="corridor-list-hint">包含进出站加减速、爬坡降速、复复线超车与单线会让：</div>
+        <div class="corridor-list" id="train-roster-list"></div>
+      </div>
+    </aside>
+
+    <!-- Bottom Drawer: Selected Line Longitudinal Elevation Profile (纵断面图) -->
+    <section class="profile-drawer hidden" id="profile-drawer">
+      <div class="profile-header">
+        <div class="profile-title-group">
+          <span class="profile-badge" id="prof-spec-badge">复复线</span>
+          <h3 id="prof-title">临川本线 (临海中央 ⇄ 川口新都)</h3>
+          <span class="profile-metrics" id="prof-metrics">全长 24.5 km · 最大坡度 12.4‰ · 最小曲线半径 R=1280m</span>
+        </div>
+        <div class="profile-actions">
+          <span class="override-label">单独改建轨制：</span>
+          <div class="segmented-toggle small" id="line-spec-override">
+            <button class="seg-btn" data-spec="single">单线 (1轨)</button>
+            <button class="seg-btn" data-spec="double">复线 (2轨)</button>
+            <button class="seg-btn" data-spec="quad">复复线 (4轨)</button>
+          </div>
+          <button class="close-btn" id="btn-close-profile" title="收起纵断面图">✕</button>
+        </div>
+      </div>
+      <div class="profile-canvas-wrap">
+        <canvas id="elevation-canvas"></canvas>
+      </div>
+    </section>
+
+    <!-- Bottom-Left Live Survey Coordinates & Map Scale Bar -->
+    <footer class="telemetry-footer">
+      <div class="scale-bar-box">
+        <div class="scale-ruler"><span></span><span></span></div>
+        <span class="mono-text">10 km 网格</span>
+      </div>
+      <div class="coord-readout mono-text" id="coord-readout">
+        坐标 E 40.0km · N 25.0km | 海拔 +0m | 坡度 0‰
+      </div>
+    </footer>
+  </div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
