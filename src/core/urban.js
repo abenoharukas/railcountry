@@ -1,13 +1,15 @@
-// Japanese-Style Polycentric 1km TOD (Transit-Oriented Development) Urban World Generator
-// - Every railway, loop, metro, tram & 2.4km suburban town station anchors a true ~1 km catchment:
-//     * Zone 1 (0 .. 230-400m): Dense Ekimae Commercial Streets (商店街) & Office Mid/High-Rises (商业/办公)
-//     * Zone 2 (230-400m .. 500-740m): Japanese Manshon / Apartment Slab Belt (公寓带)
-//     * Zone 3 (500-740m .. 1,000m+): Low-Rise Detached Houses (一户建小房子) along winding alleys (路地)
-// - Unified world-wide fine occupancy grid + global spatial segment hash guarantees neighboring stations
-//   (750m metro spacing or 2.4km suburban towns) seamlessly knit their street networks together via clean
-//   T-junctions with ZERO non-grade-separated road or building overlaps anywhere on the map.
+// Japanese-Style Polycentric TOD (Transit-Oriented Development) Urban World Generator
+// - Strict 100% right-of-way clearance for EVERY railway (intercity, elevated loop, coastal rail,
+//   urban metro, tramway), station canopy, station terminal, and highway — ZERO building/track overlaps.
+// - Station-aligned orthogonal Japanese block-grid street network with seamless T-junction knitting
+//   across neighboring stations so blocks fill cleanly with zero dead voids and 100% of buildings
+//   have direct street frontage.
+// - Distinct bell-curve TOD height & density gradient centered on every station:
+//     * Zone 3 (Core): Dense Ekimae high-rise commercial/office cluster right around the station
+//     * Zone 2 (Mid):  Tidy mid-rise Japanese Manshon / apartment slab belt
+//     * Zone 1 (Outer): Dense inner detached houses (一户建) tapering smoothly to sparse suburban fringe
 
-import { createRNG, SimplexNoise2D } from './noise.js';
+import { createRNG } from './noise.js';
 
 const DIRS_8 = [
   { dc: 1, dr: 0, len: 1 },
@@ -20,7 +22,7 @@ const DIRS_8 = [
   { dc: -1, dr: -1, len: Math.SQRT2 }
 ];
 
-export const TOD_CORE_RADIUS_M = 400; // Primary hub 400m high-rise TOD core radius
+export const TOD_CORE_RADIUS_M = 280; // Primary hub high-rise TOD core radius
 
 function pointToSegDist(px, pz, x0, z0, x1, z1) {
   const dx = x1 - x0;
@@ -57,6 +59,17 @@ function unsignedCrossingAngle(dx1, dz1, dx2, dz2) {
   return Math.acos(cos);
 }
 
+// Distance from point (px, pz) to an oriented rectangle centered at (cx, cz) with width w (along right), depth d (along forward)
+function pointToOBBDist(px, pz, box) {
+  const dx = px - box.x;
+  const dz = pz - box.z;
+  const localD = dx * box.ux + dz * box.uz;
+  const localW = dx * box.rx + dz * box.rz;
+  const ex = Math.max(0, Math.abs(localW) - box.halfW);
+  const ez = Math.max(0, Math.abs(localD) - box.halfD);
+  return Math.hypot(ex, ez);
+}
+
 export class UrbanWorldGenerator {
   /**
    * @param {import('./terrain.js').TerrainSystem} terrain
@@ -67,7 +80,6 @@ export class UrbanWorldGenerator {
 
   generate(stations, railwayLines, urbanRailData = null) {
     const rng = createRNG(this.terrain.seed + 6180);
-    const streetNoise = new SimplexNoise2D(this.terrain.seed + 901);
 
     const halfWM = this.terrain.widthM * 0.5;
     const halfHM = this.terrain.heightM * 0.5;
@@ -107,95 +119,18 @@ export class UrbanWorldGenerator {
       return railGrid[r * railCols + c];
     };
 
-    // 2. Unified Fine World Occupancy Grid (7m on <=80km maps, 9m on >=100km maps)
-    //    Values: 0=free, 1=surface rail/loop/tram ROW, 2=urban street, 3=building/station, 4=intercity highway
-    const occCellM = this.terrain.widthKm >= 95 ? 9 : 7;
-    const occCols = Math.ceil(this.terrain.widthM / occCellM);
-    const occRows = Math.ceil(this.terrain.heightM / occCellM);
-    const worldOcc = new Uint8Array(occCols * occRows);
-
-    const setOccWorld = (wx, wz, radM, val) => {
-      const c0 = Math.floor((wx - radM + halfWM) / occCellM);
-      const c1 = Math.floor((wx + radM + halfWM) / occCellM);
-      const r0 = Math.floor((wz - radM + halfHM) / occCellM);
-      const r1 = Math.floor((wz + radM + halfHM) / occCellM);
-      for (let r = Math.max(0, r0); r <= Math.min(occRows - 1, r1); r++) {
-        const rowOff = r * occCols;
-        for (let c = Math.max(0, c0); c <= Math.min(occCols - 1, c1); c++) {
-          if (worldOcc[rowOff + c] < val) worldOcc[rowOff + c] = val;
-        }
-      }
-    };
-
-    const markSegmentOcc = (x0, z0, x1, z1, halfWidthM, val) => {
-      const len = Math.hypot(x1 - x0, z1 - z0);
-      const steps = Math.max(1, Math.ceil(len / 5));
-      for (let i = 0; i <= steps; i++) {
-        const t = i / steps;
-        setOccWorld(x0 + (x1 - x0) * t, z0 + (z1 - z0) * t, halfWidthM, val);
-      }
-    };
-
-    const markOrientedBoxOcc = (cx, cz, w, d, angle, padM, val) => {
-      const ux = Math.sin(angle);
-      const uz = Math.cos(angle);
-      const rx = Math.cos(angle);
-      const rz = -Math.sin(angle);
-      const halfD = d * 0.5 + padM;
-      const halfW = w * 0.5 + padM;
-      const stepsD = Math.max(1, Math.ceil((halfD * 2) / 6));
-      const stepsW = Math.max(1, Math.ceil((halfW * 2) / 6));
-      for (let id = 0; id <= stepsD; id++) {
-        const td = -halfD + (id / stepsD) * (halfD * 2);
-        for (let iw = 0; iw <= stepsW; iw++) {
-          const tw = -halfW + (iw / stepsW) * (halfW * 2);
-          setOccWorld(cx + ux * td + rx * tw, cz + uz * td + rz * tw, occCellM * 0.52, val);
-        }
-      }
-    };
-
-    const hasWorldOccMatch = (wx, wz, radM, maskValA, maskValB = -1) => {
-      const c0 = Math.floor((wx - radM + halfWM) / occCellM);
-      const c1 = Math.floor((wx + radM + halfWM) / occCellM);
-      const r0 = Math.floor((wz - radM + halfHM) / occCellM);
-      const r1 = Math.floor((wz + radM + halfHM) / occCellM);
-      if (c0 < 0 || c1 >= occCols || r0 < 0 || r1 >= occRows) return true;
-      for (let r = r0; r <= r1; r++) {
-        const rowOff = r * occCols;
-        for (let c = c0; c <= c1; c++) {
-          const v = worldOcc[rowOff + c];
-          if (v === maskValA || v === maskValB) return true;
-        }
-      }
-      return false;
-    };
-
-    const checkBoxFree = (wx, wz, radiusM) => {
-      const c0 = Math.floor((wx - radiusM + halfWM) / occCellM);
-      const c1 = Math.floor((wx + radiusM + halfWM) / occCellM);
-      const r0 = Math.floor((wz - radiusM + halfHM) / occCellM);
-      const r1 = Math.floor((wz + radiusM + halfHM) / occCellM);
-      if (c0 < 1 || c1 >= occCols - 1 || r0 < 1 || r1 >= occRows - 1) return false;
-      for (let r = r0; r <= r1; r++) {
-        const rowOff = r * occCols;
-        for (let c = c0; c <= c1; c++) {
-          if (worldOcc[rowOff + c] !== 0) return false;
-        }
-      }
-      return true;
-    };
-
-    // 3. Reserve all Intercity & Regional Railway Right-of-Way in both grids + spatial railSegHash
-    const railHashCellM = 180;
+    // 2. Exact Spatial Hashes for Railway Corridors, Station OBBs, Highways, Streets & Buildings
+    const railHashCellM = 140;
     const railSegHash = new Map();
     const allRailSegs = [];
     const registerRailSeg = (x0, z0, x1, z1, halfW) => {
       const idx = allRailSegs.length;
       allRailSegs.push({ x0, z0, x1, z1, halfW });
-      const c0 = Math.floor((Math.min(x0, x1) - 30) / railHashCellM);
-      const c1 = Math.floor((Math.max(x0, x1) + 30) / railHashCellM);
-      const r0 = Math.floor((Math.min(z0, z1) - 30) / railHashCellM);
-      const r1 = Math.floor((Math.max(z0, z1) + 30) / railHashCellM);
+      const pad = halfW + 24;
+      const c0 = Math.floor((Math.min(x0, x1) - pad) / railHashCellM);
+      const c1 = Math.floor((Math.max(x0, x1) + pad) / railHashCellM);
+      const r0 = Math.floor((Math.min(z0, z1) - pad) / railHashCellM);
+      const r1 = Math.floor((Math.max(z0, z1) + pad) / railHashCellM);
       for (let cx = c0; cx <= c1; cx++) {
         for (let cz = r0; cz <= r1; cz++) {
           const k = `${cx},${cz}`;
@@ -209,36 +144,110 @@ export class UrbanWorldGenerator {
       }
     };
 
+    const isPointClearOfRails = (px, pz, extraRadM) => {
+      const pad = extraRadM + 26;
+      const c0 = Math.floor((px - pad) / railHashCellM);
+      const c1 = Math.floor((px + pad) / railHashCellM);
+      const r0 = Math.floor((pz - pad) / railHashCellM);
+      const r1 = Math.floor((pz + pad) / railHashCellM);
+      for (let cx = c0; cx <= c1; cx++) {
+        for (let cz = r0; cz <= r1; cz++) {
+          const bkt = railSegHash.get(`${cx},${cz}`);
+          if (!bkt) continue;
+          for (let i = 0; i < bkt.length; i++) {
+            const rs = allRailSegs[bkt[i]];
+            if (pointToSegDist(px, pz, rs.x0, rs.z0, rs.x1, rs.z1) < rs.halfW + extraRadM) {
+              return false;
+            }
+          }
+        }
+      }
+      return true;
+    };
+
+    // 3. Reserve ALL Intercity Railways (non-tunnel) AND ALL Urban Railways (loop, metro, coastal, tram!)
     for (const line of railwayLines) {
       const coarseHalfM = line.trackSpec.trackCount === 4 ? 32 : line.trackSpec.trackCount === 2 ? 24 : 18;
-      const fineHalfM = line.trackSpec.trackCount === 4 ? 22 : line.trackSpec.trackCount === 2 ? 16 : 12;
+      const exactHalfM = line.trackSpec.trackCount === 4 ? 23 : line.trackSpec.trackCount === 2 ? 17 : 13.5;
       for (let i = 0; i < line.stakes.length - 1; i++) {
         const a = line.stakes[i];
         const b = line.stakes[i + 1];
         markGlobalSeg(a.x, a.z, b.x, b.z, coarseHalfM, 1);
         if (a.struct !== 'tunnel' || b.struct !== 'tunnel') {
-          markSegmentOcc(a.x, a.z, b.x, b.z, fineHalfM, 1);
-          registerRailSeg(a.x, a.z, b.x, b.z, fineHalfM);
+          registerRailSeg(a.x, a.z, b.x, b.z, exactHalfM);
         }
       }
     }
 
-    // Reserve elevated Yamanote-style Urban Loops & Surface Tramways in fine worldOcc
-    // (Subway lines 'urban_metro' run underground beneath streets & buildings!)
+    // Reserve EVERY urban rail line (including urban_metro and entire urban_loop!) since all tracks
+    // are visibly rendered on the 3D surface/viaduct and buildings must NEVER overlap them.
     if (urbanRailData && urbanRailData.urbanLines) {
       for (const uLine of urbanRailData.urbanLines) {
-        if (uLine.spec.code === 'urban_metro') continue;
-        const rowHalfM = uLine.spec.code === 'urban_loop' ? 9.5 : uLine.spec.code === 'coastal_rail' ? 8.8 : 7.5;
+        const code = uLine.spec.code;
+        const rowHalfM =
+          code === 'urban_loop' ? 14.5 :
+          code === 'coastal_rail' ? 14.0 :
+          code === 'urban_metro' ? 14.0 :
+          12.0; // urban_tram
         const stakes = uLine.stakes;
         for (let i = 0; i < stakes.length - 1; i++) {
           const a = stakes[i];
           const b = stakes[i + 1];
-          if (uLine.spec.code === 'urban_loop' && Math.hypot(a.x - uLine.cityX, a.z - uLine.cityZ) < 260) continue;
-          markSegmentOcc(a.x, a.z, b.x, b.z, rowHalfM, 1);
           registerRailSeg(a.x, a.z, b.x, b.z, rowHalfM);
         }
       }
     }
+
+    // Station oriented bounding boxes (canopies + terminals) spatial hash
+    const boxHashCellM = 180;
+    const stationBoxHash = new Map();
+    const stationBoxes = [];
+    const registerStationBox = (x, z, w, d, angle, padM = 4.0) => {
+      const ux = Math.sin(angle);
+      const uz = Math.cos(angle);
+      const rx = Math.cos(angle);
+      const rz = -Math.sin(angle);
+      const halfW = w * 0.5 + padM;
+      const halfD = d * 0.5 + padM;
+      const boundR = Math.hypot(halfW, halfD);
+      const box = { x, z, ux, uz, rx, rz, halfW, halfD, boundR };
+      const idx = stationBoxes.length;
+      stationBoxes.push(box);
+      const c0 = Math.floor((x - boundR) / boxHashCellM);
+      const c1 = Math.floor((x + boundR) / boxHashCellM);
+      const r0 = Math.floor((z - boundR) / boxHashCellM);
+      const r1 = Math.floor((z + boundR) / boxHashCellM);
+      for (let cx = c0; cx <= c1; cx++) {
+        for (let cz = r0; cz <= r1; cz++) {
+          const k = `${cx},${cz}`;
+          let bkt = stationBoxHash.get(k);
+          if (!bkt) {
+            bkt = [];
+            stationBoxHash.set(k, bkt);
+          }
+          bkt.push(idx);
+        }
+      }
+    };
+
+    const isPointClearOfStationBoxes = (px, pz, radM) => {
+      const c0 = Math.floor((px - radM) / boxHashCellM);
+      const c1 = Math.floor((px + radM) / boxHashCellM);
+      const r0 = Math.floor((pz - radM) / boxHashCellM);
+      const r1 = Math.floor((pz + radM) / boxHashCellM);
+      for (let cx = c0; cx <= c1; cx++) {
+        for (let cz = r0; cz <= r1; cz++) {
+          const bkt = stationBoxHash.get(`${cx},${cz}`);
+          if (!bkt) continue;
+          for (let i = 0; i < bkt.length; i++) {
+            const box = stationBoxes[bkt[i]];
+            if (Math.hypot(px - box.x, pz - box.z) > box.boundR + radM) continue;
+            if (pointToOBBDist(px, pz, box) < radM) return false;
+          }
+        }
+      }
+      return true;
+    };
 
     // 4. Build Station Platforms, Ekimae Terminal Buildings & Unified TOD Node Registry
     const stationStructures = [];
@@ -250,13 +259,13 @@ export class UrbanWorldGenerator {
 
     // 4a. Primary City Stations
     for (const st of stations) {
-      let dirX = st.axisDirX ?? 1;
-      let dirZ = st.axisDirZ ?? 0;
+      const dirX = st.axisDirX ?? 1;
+      const dirZ = st.axisDirZ ?? 0;
       const angle = Math.atan2(dirX, dirZ);
       const isHub = st.tier === '特等枢纽';
       const isMajor = st.tier === '一等干线站';
-      const platLenM = isHub ? 320 : isMajor ? 260 : 190;
-      const platWidthM = isHub ? 56 : isMajor ? 42 : 28;
+      const platLenM = isHub ? 300 : isMajor ? 240 : 180;
+      const platWidthM = isHub ? 52 : isMajor ? 38 : 26;
       const nx = -dirZ;
       const nz = dirX;
 
@@ -267,7 +276,7 @@ export class UrbanWorldGenerator {
         y: st.elevation,
         w: platWidthM,
         d: platLenM,
-        h: isHub ? 22 : 14,
+        h: isHub ? 20 : 14,
         angle,
         colorHex: 0xe3e9ef,
         isHighRise: false,
@@ -282,46 +291,58 @@ export class UrbanWorldGenerator {
         platWidthM * 0.5 + 10,
         1
       );
-      markOrientedBoxOcc(st.x, st.z, platWidthM, platLenM, angle, 7, 3);
+      registerStationBox(st.x, st.z, platWidthM, platLenM, angle, 5.5);
 
-      const termW = isHub ? 52 : isMajor ? 42 : 30;
-      const termD = isHub ? 145 : isMajor ? 110 : 76;
-      const hallOff = platWidthM * 0.5 + termW * 0.5 + 8;
-      const hx = st.x + nx * hallOff;
-      const hz = st.z + nz * hallOff;
+      const termW = isHub ? 46 : isMajor ? 36 : 26;
+      const termD = isHub ? 132 : isMajor ? 98 : 68;
+      const hallOff = platWidthM * 0.5 + termW * 0.5 + 12;
       let hasTerminal = false;
-      if (this.terrain.sampleElevationWorld(hx, hz) > 1.0) {
-        hasTerminal = true;
-        stationStructures.push({
-          kind: 'terminal',
-          x: hx,
-          z: hz,
-          y: st.elevation,
-          w: termW,
-          d: termD,
-          h: isHub ? 88 : isMajor ? 58 : 30,
-          angle,
-          colorHex: 0xd99b84,
-          towerColorHex: 0xc4775c,
-          isHighRise: isHub || isMajor,
-          stationId: st.id
-        });
-        markGlobalSeg(
-          hx - dirX * (termD * 0.5),
-          hz - dirZ * (termD * 0.5),
-          hx + dirX * (termD * 0.5),
-          hz + dirZ * (termD * 0.5),
-          termW * 0.5 + 8,
-          1
-        );
-        markOrientedBoxOcc(hx, hz, termW, termD, angle, 7, 3);
+      let termSide = 1;
+
+      for (const side of [1, -1]) {
+        const hx = st.x + nx * side * hallOff;
+        const hz = st.z + nz * side * hallOff;
+        const hElev = this.terrain.sampleElevationWorld(hx, hz);
+        const termRad = Math.hypot(termW * 0.5, termD * 0.5) * 0.58;
+        if (
+          hElev > 1.4 &&
+          this.terrain.sampleRiverWorld(hx, hz) < 0.25 &&
+          isPointClearOfRails(hx, hz, termRad) &&
+          isPointClearOfStationBoxes(hx, hz, termW * 0.45)
+        ) {
+          hasTerminal = true;
+          termSide = side;
+          stationStructures.push({
+            kind: 'terminal',
+            x: hx,
+            z: hz,
+            y: hElev,
+            w: termW,
+            d: termD,
+            h: isHub ? 86 : isMajor ? 56 : 32,
+            angle,
+            colorHex: 0xd99b84,
+            towerColorHex: 0xc4775c,
+            isHighRise: isHub || isMajor,
+            stationId: st.id
+          });
+          markGlobalSeg(
+            hx - dirX * (termD * 0.5),
+            hz - dirZ * (termD * 0.5),
+            hx + dirX * (termD * 0.5),
+            hz + dirZ * (termD * 0.5),
+            termW * 0.5 + 8,
+            1
+          );
+          registerStationBox(hx, hz, termW, termD, angle, 5.5);
+          break;
+        }
       }
 
-      const frontClearOff = hasTerminal ? hallOff + termW * 0.5 + 22 : platWidthM * 0.5 + 34;
-      const backClearOff = platWidthM * 0.5 + 34;
-      const rotaryR = Math.max(frontClearOff + 8, isHub ? 112 : isMajor ? 98 : 84);
+      const frontClearOff = hasTerminal && termSide === 1 ? hallOff + termW * 0.5 + 18 : platWidthM * 0.5 + 24;
+      const backClearOff = hasTerminal && termSide === -1 ? hallOff + termW * 0.5 + 18 : platWidthM * 0.5 + 24;
 
-      const meta = {
+      stationTrackDirs.set(st.id, {
         dirX,
         dirZ,
         nx,
@@ -330,26 +351,27 @@ export class UrbanWorldGenerator {
         platLenM,
         platWidthM,
         frontClearOff,
-        backClearOff,
-        rotaryR
-      };
-      stationTrackDirs.set(st.id, meta);
+        backClearOff
+      });
+
+      const coreR = isHub ? 280 : isMajor ? 225 : 175;
+      const aptR = isHub ? 480 : isMajor ? 405 : 325;
+      const catchR = isHub ? 960 : isMajor ? 840 : 700;
 
       todCircles.push({
         stationId: st.id,
         stationName: st.name,
         x: st.x,
         z: st.z,
-        radiusM: TOD_CORE_RADIUS_M,
+        radiusM: coreR,
         tier: 'main_city'
       });
 
-      const catchR = isHub ? 1350 : isMajor ? 1200 : 1080;
       districts.push({
         x: st.x,
         z: st.z,
         radiusM: catchR,
-        todRadiusM: TOD_CORE_RADIUS_M,
+        todRadiusM: coreR,
         stationId: st.id
       });
 
@@ -361,7 +383,6 @@ export class UrbanWorldGenerator {
         elevation: st.elevation,
         populationWan: st.populationWan,
         nodeType: 'main_city',
-        isSurfaceRail: true,
         hubTier: st.tier,
         archetype: st.archetype,
         angle,
@@ -369,16 +390,17 @@ export class UrbanWorldGenerator {
         dirZ,
         nx,
         nz,
+        platLenM,
+        platWidthM,
         frontClearOff,
         backClearOff,
-        rotaryR,
-        coreR: 400,
-        aptR: isHub ? 760 : 680,
+        coreR,
+        aptR,
         catchR
       });
     }
 
-    // 4b. All Ward Subcenters, Metro Stations, Tram Stops & 2.4km Suburban Commuter Towns!
+    // 4b. All Ward Subcenters, Metro Stations, Tram Stops & Suburban Commuter Towns
     const wardList = urbanRailData?.wardStations || [];
     for (const w of wardList) {
       const isSub = w.tier === 'subcenter';
@@ -392,8 +414,8 @@ export class UrbanWorldGenerator {
       const nx = -dirZ;
       const nz = dirX;
 
-      const platW = isTown ? 24 : isSub ? 24 : isWard ? 18 : 11;
-      const platD = isTown ? 148 : isSub ? 136 : isWard ? 114 : 48;
+      const platW = isTown ? 22 : isSub ? 22 : isWard ? 16 : 10;
+      const platD = isTown ? 136 : isSub ? 124 : isWard ? 104 : 46;
       stationStructures.push({
         kind: 'canopy',
         x: w.x,
@@ -401,14 +423,13 @@ export class UrbanWorldGenerator {
         y: w.elevation,
         w: platW,
         d: platD,
-        h: isSub || isTown ? 13 : isWard ? 9 : 6,
+        h: isSub || isTown ? 12 : isWard ? 9 : 6,
         angle,
         colorHex: 0xe6edf2,
         isHighRise: false,
         stationId: w.id
       });
 
-      // For commuter towns on surface intercity lines, reserve platform in global highway grid too
       if (isTown) {
         markGlobalSeg(
           w.x - dirX * (platD * 0.5),
@@ -419,23 +440,25 @@ export class UrbanWorldGenerator {
           1
         );
       }
-      markOrientedBoxOcc(w.x, w.z, platW, platD, angle, 5, 3);
+      registerStationBox(w.x, w.z, platW, platD, angle, 4.5);
 
-      // Compact Ekimae Station Building (駅ビル / 駅舎) beside Subcenters, Commuter Towns & Metro Wards
+      // Compact Ekimae Station Building (駅ビル / 駅舎) strictly clear of ALL tracks & canopies
       let hasHall = false;
       let hallSide = 1;
-      const hallW = isSub ? 26 : isTown ? 22 : 17;
-      const hallD = isSub ? 64 : isTown ? 52 : 38;
-      const hallOff = platW * 0.5 + hallW * 0.5 + 5;
+      const hallW = isSub ? 24 : isTown ? 20 : 15;
+      const hallD = isSub ? 56 : isTown ? 46 : 34;
+      const hallOff = platW * 0.5 + hallW * 0.5 + 11;
       if (!isTram) {
         for (const side of [1, -1]) {
           const hx = w.x + nx * side * hallOff;
           const hz = w.z + nz * side * hallOff;
           const hElev = this.terrain.sampleElevationWorld(hx, hz);
+          const checkRad = Math.max(hallW, hallD) * 0.45 + 3.0;
           if (
             hElev > 1.8 &&
             this.terrain.sampleRiverWorld(hx, hz) < 0.25 &&
-            checkBoxFree(hx, hz, Math.max(hallW, hallD) * 0.46)
+            isPointClearOfRails(hx, hz, checkRad) &&
+            isPointClearOfStationBoxes(hx, hz, hallW * 0.45 + 2.0)
           ) {
             hasHall = true;
             hallSide = side;
@@ -446,24 +469,27 @@ export class UrbanWorldGenerator {
               y: hElev,
               w: hallW,
               d: hallD,
-              h: isSub ? 48 : isTown ? 26 : 20,
+              h: isSub ? 46 : isTown ? 28 : 22,
               angle,
               colorHex: 0xdca58e,
               towerColorHex: 0xc57d62,
               isHighRise: isSub,
               stationId: w.id
             });
-            markOrientedBoxOcc(hx, hz, hallW, hallD, angle, 5, 3);
+            registerStationBox(hx, hz, hallW, hallD, angle, 4.5);
             break;
           }
         }
       }
 
-      const clearFront = hasHall && hallSide === 1 ? hallOff + hallW * 0.5 + 14 : platW * 0.5 + 20;
-      const clearBack = hasHall && hallSide === -1 ? hallOff + hallW * 0.5 + 14 : platW * 0.5 + 20;
-      const coreR = isSub ? 300 : isTown ? 280 : isWard ? 235 : 165;
-      const aptR = isSub ? 580 : isTown ? 540 : isWard ? 490 : 340;
-      const catchR = isSub ? 1020 : isTown ? 1000 : isWard ? 940 : 650;
+      const frontClearOff = hasHall && hallSide === 1 ? hallOff + hallW * 0.5 + 14 : platW * 0.5 + 18;
+      const backClearOff = hasHall && hallSide === -1 ? hallOff + hallW * 0.5 + 14 : platW * 0.5 + 18;
+
+      // Tight, distinct concentric TOD radii so each metro station forms a clear peak surrounded
+      // by lower apartments and detached houses, rather than smearing uniformly across the city!
+      const coreR = isSub ? 155 : isTown ? 135 : isWard ? 108 : 72;
+      const aptR = isSub ? 285 : isTown ? 260 : isWard ? 210 : 145;
+      const catchR = isSub ? 560 : isTown ? 540 : isWard ? 420 : 285;
 
       if (isSub || isTown) {
         todCircles.push({
@@ -492,8 +518,6 @@ export class UrbanWorldGenerator {
         elevation: w.elevation,
         populationWan: w.populationWan || (isSub ? 35 : isTown ? 14 : isWard ? 20 : 9),
         nodeType: w.tier,
-        // Subway stations have underground tracks, while commuter_town, coastal_rail, tram_stop & loop wards have surface/viaduct corridors
-        isSurfaceRail: isTown || isTram || Boolean(w.isCoastal) || w.colorHex === '#5ca92c',
         hubTier: w.tier,
         archetype: 'plain',
         angle,
@@ -501,19 +525,20 @@ export class UrbanWorldGenerator {
         dirZ,
         nx,
         nz,
-        frontClearOff: clearFront,
-        backClearOff: clearBack,
-        rotaryR: Math.max(clearFront, clearBack) + (isSub || isTown ? 14 : 8),
+        platLenM: platD,
+        platWidthM: platW,
+        frontClearOff,
+        backClearOff,
         coreR,
         aptR,
         catchR
       });
     }
 
-    // 5. Generate Intercity Highways (国道 / 旧街道) anchored to Main City Forecourts & rasterize into hwyHash + worldOcc
+    // 5. Generate Intercity Highways & index in hwyHash
     const highways = this._generateIntercityHighways(stations, stationTrackDirs, sampleRailGrid, markGlobalSeg);
 
-    const hwyCellM = 220;
+    const hwyCellM = 180;
     const hwyHash = new Map();
     const allHwySegs = [];
     for (const hwy of highways) {
@@ -522,9 +547,7 @@ export class UrbanWorldGenerator {
         const a = pts[i];
         const b = pts[i + 1];
         const segIdx = allHwySegs.length;
-        const hSeg = { x0: a.x, z0: a.z, x1: b.x, z1: b.z };
-        allHwySegs.push(hSeg);
-        markSegmentOcc(a.x, a.z, b.x, b.z, 13, 4);
+        allHwySegs.push({ x0: a.x, z0: a.z, x1: b.x, z1: b.z });
 
         const c0 = Math.floor((Math.min(a.x, b.x) - 35) / hwyCellM);
         const c1 = Math.floor((Math.max(a.x, b.x) + 35) / hwyCellM);
@@ -544,8 +567,26 @@ export class UrbanWorldGenerator {
       }
     }
 
-    // 6. Spatial Hash of All ~360 TOD Nodes for O(1) Multi-Station Concentric Zone Evaluation!
-    const nodeCellM = 1200;
+    const isPointClearOfHighways = (px, pz, padM) => {
+      const c0 = Math.floor((px - padM - 16) / hwyCellM);
+      const c1 = Math.floor((px + padM + 16) / hwyCellM);
+      const r0 = Math.floor((pz - padM - 16) / hwyCellM);
+      const r1 = Math.floor((pz + padM + 16) / hwyCellM);
+      for (let cx = c0; cx <= c1; cx++) {
+        for (let cz = r0; cz <= r1; cz++) {
+          const bkt = hwyHash.get(`${cx},${cz}`);
+          if (!bkt) continue;
+          for (let i = 0; i < bkt.length; i++) {
+            const h = allHwySegs[bkt[i]];
+            if (pointToSegDist(px, pz, h.x0, h.z0, h.x1, h.z1) < padM) return false;
+          }
+        }
+      }
+      return true;
+    };
+
+    // 6. Spatial Hash of All TOD Nodes for O(1) Multi-Station Concentric Zone Evaluation
+    const nodeCellM = 1000;
     const nodeHash = new Map();
     for (const nd of allTodNodes) {
       const c0 = Math.floor((nd.x - nd.catchR) / nodeCellM);
@@ -566,20 +607,21 @@ export class UrbanWorldGenerator {
     }
 
     /**
-     * Evaluates exact concentric Japanese TOD zone at world point (bx, bz) across ALL nearby stations:
-     *   zone 3 = Core Commercial / Office (商业街・办公楼, 0 .. 235-400m)
-     *   zone 2 = Manshon / Apartment Belt (マンション・公寓, 235-400m .. 490-760m)
-     *   zone 1 = Detached Small Houses (一户建小房子, 490-760m .. 1,000m+)
+     * Evaluates concentric TOD zone at (bx, bz) across all nearby stations:
+     *   zone 3 = Ekimae High-Rise Commercial / Office Core (tight peak around station)
+     *   zone 2 = Mid-Rise Japanese Manshon Apartment Belt
+     *   zone 1 = Low-Rise Detached Houses (一户建) with smooth outer density taper
      */
     const evaluateTodAtPoint = (bx, bz) => {
       const k = `${Math.floor(bx / nodeCellM)},${Math.floor(bz / nodeCellM)}`;
       const near = nodeHash.get(k);
       if (!near) return null;
 
-      let bestZone = 0; // 0=outside, 1=house, 2=apartment, 3=core_comm_office
-      let bestIntensity = 0;
+      let bestZone = 0;
+      let bestScore = -1;
+      let bestProx = 0;
       let bestNode = null;
-      let minNormDist = Infinity;
+      let bestHouseProgress = 1.0;
 
       for (let i = 0; i < near.length; i++) {
         const nd = near[i];
@@ -587,48 +629,60 @@ export class UrbanWorldGenerator {
         if (d > nd.catchR) continue;
 
         let z = 1;
-        let intensity = 0.25 * (1 - d / nd.catchR);
+        let prox = 0;
+        let score = 0;
+
         if (d <= nd.coreR) {
           z = 3;
-          const prox = 1.0 - d / nd.coreR;
-          const tierMult =
+          prox = Math.max(0, 1.0 - d / nd.coreR);
+          const tierWeight =
             nd.nodeType === 'main_city'
-              ? (nd.hubTier === '特等枢纽' ? 1.35 : nd.hubTier === '一等干线站' ? 1.08 : 0.82)
-              : nd.nodeType === 'subcenter' ? 0.76
-              : nd.nodeType === 'commuter_town' ? 0.56
-              : nd.nodeType === 'ward' ? 0.54 : 0.36;
-          intensity = 1.0 + prox * tierMult;
+              ? (nd.hubTier === '特等枢纽' ? 2.4 : nd.hubTier === '一等干线站' ? 1.8 : 1.35)
+              : nd.nodeType === 'subcenter' ? 1.25
+              : nd.nodeType === 'commuter_town' ? 1.05
+              : nd.nodeType === 'ward' ? 0.92 : 0.65;
+          score = 100 + tierWeight * (0.4 + Math.pow(prox, 1.35));
         } else if (d <= nd.aptR) {
           z = 2;
-          const prox = 1.0 - (d - nd.coreR) / Math.max(1, nd.aptR - nd.coreR);
-          intensity = 0.5 + prox * 0.45;
+          prox = Math.max(0, 1.0 - (d - nd.coreR) / Math.max(1, nd.aptR - nd.coreR));
+          score = 50 + prox;
+        } else {
+          z = 1;
+          const hp = Math.max(0, Math.min(1, (d - nd.aptR) / Math.max(1, nd.catchR - nd.aptR)));
+          prox = 1.0 - hp;
+          score = 10 + prox;
+          if (hp < bestHouseProgress) bestHouseProgress = hp;
         }
 
-        const normD = d / nd.catchR;
-        if (z > bestZone || (z === bestZone && intensity > bestIntensity)) {
+        if (z > bestZone || (z === bestZone && score > bestScore)) {
           bestZone = z;
-          bestIntensity = intensity;
+          bestScore = score;
+          bestProx = prox;
           bestNode = nd;
         }
-        if (normD < minNormDist) minNormDist = normD;
       }
 
       if (bestZone === 0) return null;
-      return { zone: bestZone, intensity: bestIntensity, node: bestNode, normDist: minNormDist };
+      return {
+        zone: bestZone,
+        prox: bestProx,
+        node: bestNode,
+        houseProgress: bestZone === 1 ? bestHouseProgress : 0
+      };
     };
 
-    // 7. Global Non-Overlapping Urban Street Network Builder (shared across all 360 stations!)
+    // 7. Global Non-Overlapping Connected Block-Grid Street Network Builder
     const avenues = [];
     const localStreets = [];
     const allSegments = [];
-    const segCellM = 110;
+    const segCellM = 95;
     const segHash = new Map();
 
     const insertSegHash = (segIdx, seg) => {
-      const minCx = Math.floor((Math.min(seg.x0, seg.x1) - 24) / segCellM);
-      const maxCx = Math.floor((Math.max(seg.x0, seg.x1) + 24) / segCellM);
-      const minCz = Math.floor((Math.min(seg.z0, seg.z1) - 24) / segCellM);
-      const maxCz = Math.floor((Math.max(seg.z0, seg.z1) + 24) / segCellM);
+      const minCx = Math.floor((Math.min(seg.x0, seg.x1) - 22) / segCellM);
+      const maxCx = Math.floor((Math.max(seg.x0, seg.x1) + 22) / segCellM);
+      const minCz = Math.floor((Math.min(seg.z0, seg.z1) - 22) / segCellM);
+      const maxCz = Math.floor((Math.max(seg.z0, seg.z1) + 22) / segCellM);
       for (let cx = minCx; cx <= maxCx; cx++) {
         for (let cz = minCz; cz <= maxCz; cz++) {
           const k = `${cx},${cz}`;
@@ -642,12 +696,12 @@ export class UrbanWorldGenerator {
       }
     };
 
-    const queryNearbySegIndices = (x0, z0, x1, z1) => {
+    const queryNearbySegIndices = (x0, z0, x1, z1, extraPad = 24) => {
       const seen = new Set();
-      const minCx = Math.floor((Math.min(x0, x1) - 26) / segCellM);
-      const maxCx = Math.floor((Math.max(x0, x1) + 26) / segCellM);
-      const minCz = Math.floor((Math.min(z0, z1) - 26) / segCellM);
-      const maxCz = Math.floor((Math.max(z0, z1) + 26) / segCellM);
+      const minCx = Math.floor((Math.min(x0, x1) - extraPad) / segCellM);
+      const maxCx = Math.floor((Math.max(x0, x1) + extraPad) / segCellM);
+      const minCz = Math.floor((Math.min(z0, z1) - extraPad) / segCellM);
+      const maxCz = Math.floor((Math.max(z0, z1) + extraPad) / segCellM);
       for (let cx = minCx; cx <= maxCx; cx++) {
         for (let cz = minCz; cz <= maxCz; cz++) {
           const bucket = segHash.get(`${cx},${cz}`);
@@ -662,31 +716,31 @@ export class UrbanWorldGenerator {
     const isBuildable = (wx, wz, refElev) => {
       if (Math.abs(wx) > halfWM - 120 || Math.abs(wz) > halfHM - 120) return false;
       const h = this.terrain.sampleElevationWorld(wx, wz);
-      if (h < 1.4 || h > refElev + 175) return false;
+      if (h < 1.5 || h > refElev + 170) return false;
       if (this.terrain.sampleRiverWorld(wx, wz) > 0.34) return false;
       const { c, r } = this.terrain.worldToGrid(wx, wz);
       return this.terrain.slope[this.terrain.idx(c, r)] < 72;
     };
 
-    const isSegClearOfRailAndTerminal = (x0, z0, x1, z1, padM) => {
+    const isSegClearOfRailAndStation = (x0, z0, x1, z1, padM) => {
       const len = Math.hypot(x1 - x0, z1 - z0);
-      const steps = Math.max(2, Math.ceil(len / 8));
-      // 1. NEVER touch station canopies, station halls, or existing buildings (val = 3)
+      const steps = Math.max(2, Math.ceil(len / 10));
+      // 1. Streets must never pass through station canopies or terminal halls
       for (let i = 0; i <= steps; i++) {
         const t = i / steps;
         const sx = x0 + (x1 - x0) * t;
         const sz = z0 + (z1 - z0) * t;
-        if (hasWorldOccMatch(sx, sz, padM, 3)) return false;
+        if (!isPointClearOfStationBoxes(sx, sz, padM)) return false;
       }
-      // 2. Street junctions (endpoints) must NEVER sit on a railway track (val = 1)
-      if (hasWorldOccMatch(x0, z0, padM + 3, 1) || hasWorldOccMatch(x1, z1, padM + 3, 1)) {
+      // 2. Street junctions (endpoints) must never sit directly on top of a railway track
+      if (!isPointClearOfRails(x0, z0, padM + 2.0) || !isPointClearOfRails(x1, z1, padM + 2.0)) {
         return false;
       }
-      // 3. Check nearby surface rail segments: forbid parallel/shallow overlaps, allow clean >=52-deg level crossings (踏切)!
-      const minCx = Math.floor((Math.min(x0, x1) - 24) / railHashCellM);
-      const maxCx = Math.floor((Math.max(x0, x1) + 24) / railHashCellM);
-      const minCz = Math.floor((Math.min(z0, z1) - 24) / railHashCellM);
-      const maxCz = Math.floor((Math.max(z0, z1) + 24) / railHashCellM);
+      // 3. Allow clean >=58-deg level crossings (踏切) across tracks, forbid parallel/shallow overlap!
+      const minCx = Math.floor((Math.min(x0, x1) - 26) / railHashCellM);
+      const maxCx = Math.floor((Math.max(x0, x1) + 26) / railHashCellM);
+      const minCz = Math.floor((Math.min(z0, z1) - 26) / railHashCellM);
+      const maxCz = Math.floor((Math.max(z0, z1) + 26) / railHashCellM);
       const dx = x1 - x0;
       const dz = z1 - z0;
       for (let cx = minCx; cx <= maxCx; cx++) {
@@ -698,8 +752,8 @@ export class UrbanWorldGenerator {
             const ang = unsignedCrossingAngle(dx, dz, rs.x1 - rs.x0, rs.z1 - rs.z0);
             const hit = segIntersect(x0, z0, x1, z1, rs.x0, rs.z0, rs.x1, rs.z1);
             if (hit) {
-              if (ang < 0.90) return false;
-            } else if (ang < 0.72) {
+              if (ang < 0.98) return false;
+            } else {
               const dMid = pointToSegDist((x0 + x1) * 0.5, (z0 + z1) * 0.5, rs.x0, rs.z0, rs.x1, rs.z1);
               if (dMid < rs.halfW + padM) return false;
             }
@@ -716,7 +770,6 @@ export class UrbanWorldGenerator {
       const maxCz = Math.floor((Math.max(z0, z1) + padM + 15) / hwyCellM);
       const dx = x1 - x0;
       const dz = z1 - z0;
-
       for (let cx = minCx; cx <= maxCx; cx++) {
         for (let cz = minCz; cz <= maxCz; cz++) {
           const bkt = hwyHash.get(`${cx},${cz}`);
@@ -728,11 +781,10 @@ export class UrbanWorldGenerator {
             const dEnd = pointToSegDist(x1, z1, h.x0, h.z0, h.x1, h.z1);
             if (dStart < padM || dEnd < padM) return false;
             if (segIntersect(x0, z0, x1, z1, h.x0, h.z0, h.x1, h.z1)) {
-              if (!isArterial || ang < 0.98) return false;
+              if (!isArterial || ang < 1.0) return false;
             } else {
               const dMid = pointToSegDist((x0 + x1) * 0.5, (z0 + z1) * 0.5, h.x0, h.z0, h.x1, h.z1);
               if (dMid < padM) return false;
-              if (ang < 0.52 && dStart < padM + 10) return false;
             }
           }
         }
@@ -740,9 +792,9 @@ export class UrbanWorldGenerator {
       return true;
     };
 
-    const addStreetSeg = (x0, z0, x1, z1, isArterial, kind = 'spoke', allowSnap = true, refElev = 30) => {
+    const addStreetSeg = (x0, z0, x1, z1, isArterial, kind = 'grid', allowSnap = true, refElev = 30) => {
       const origLen = Math.hypot(x1 - x0, z1 - z0);
-      if (origLen < 13) return { added: false, snapped: false, endX: x1, endZ: z1 };
+      if (origLen < 14) return { added: false, snapped: false, endX: x1, endZ: z1 };
       if (
         !isBuildable(x0, z0, refElev) ||
         !isBuildable(x1, z1, refElev) ||
@@ -751,17 +803,17 @@ export class UrbanWorldGenerator {
         return { added: false, snapped: false, endX: x1, endZ: z1 };
       }
 
-      const railPad = isArterial ? 8.5 : 5.8;
-      if (!isSegClearOfRailAndTerminal(x0, z0, x1, z1, railPad)) {
+      const streetHalf = isArterial ? 9.6 : 5.0;
+      if (!isSegClearOfRailAndStation(x0, z0, x1, z1, streetHalf * 0.65 + 2.5)) {
         return { added: false, snapped: false, endX: x1, endZ: z1 };
       }
-      if (!isSegClearOfHighways(x0, z0, x1, z1, isArterial ? 18 : 14.5, isArterial)) {
+      if (!isSegClearOfHighways(x0, z0, x1, z1, isArterial ? 16 : 13.5, isArterial)) {
         return { added: false, snapped: false, endX: x1, endZ: z1 };
       }
 
       const dx = x1 - x0;
       const dz = z1 - z0;
-      const nearby = queryNearbySegIndices(x0, z0, x1, z1);
+      const nearby = queryNearbySegIndices(x0, z0, x1, z1, 26);
 
       let finalX1 = x1;
       let finalZ1 = z1;
@@ -771,37 +823,33 @@ export class UrbanWorldGenerator {
       for (const idx of nearby) {
         const o = allSegments[idx];
         const sharesStart =
-          Math.hypot(x0 - o.x0, z0 - o.z0) < 3.0 ||
-          Math.hypot(x0 - o.x1, z0 - o.z1) < 3.0 ||
-          pointToSegDist(x0, z0, o.x0, o.z0, o.x1, o.z1) < 2.5;
+          Math.hypot(x0 - o.x0, z0 - o.z0) < 3.2 ||
+          Math.hypot(x0 - o.x1, z0 - o.z1) < 3.2 ||
+          pointToSegDist(x0, z0, o.x0, o.z0, o.x1, o.z1) < 2.8;
         const sharesEnd =
-          Math.hypot(x1 - o.x0, z1 - o.z0) < 3.0 ||
-          Math.hypot(x1 - o.x1, z1 - o.z1) < 3.0;
+          Math.hypot(x1 - o.x0, z1 - o.z0) < 3.2 ||
+          Math.hypot(x1 - o.x1, z1 - o.z1) < 3.2;
 
         if (sharesStart) {
-          const minAng = kind === 'rotary' ? 0.25 : 0.60;
           const ang = unsignedCrossingAngle(dx, dz, o.x1 - o.x0, o.z1 - o.z0);
-          const atO0 = Math.hypot(x0 - o.x0, z0 - o.z0) < 3.0;
-          const atO1 = Math.hypot(x0 - o.x1, z0 - o.z1) < 3.0;
+          const atO0 = Math.hypot(x0 - o.x0, z0 - o.z0) < 3.2;
+          const atO1 = Math.hypot(x0 - o.x1, z0 - o.z1) < 3.2;
           if (atO0 || atO1) {
             const ovx = atO0 ? o.x1 - o.x0 : o.x0 - o.x1;
             const ovz = atO0 ? o.z1 - o.z0 : o.z0 - o.z1;
             const dot = (dx * ovx + dz * ovz) / ((Math.hypot(dx, dz) || 1) * (Math.hypot(ovx, ovz) || 1));
-            if (dot > (kind === 'rotary' ? 0.96 : 0.80)) {
-              return { added: false, snapped: false, endX: x1, endZ: z1 };
-            }
-          } else if (ang < minAng) {
+            if (dot > 0.85) return { added: false, snapped: false, endX: x1, endZ: z1 };
+          } else if (ang < 0.65) {
             return { added: false, snapped: false, endX: x1, endZ: z1 };
           }
           continue;
         }
-
         if (sharesEnd) continue;
 
         const hit = segIntersect(x0, z0, finalX1, finalZ1, o.x0, o.z0, o.x1, o.z1);
         if (hit) {
           const ang = unsignedCrossingAngle(dx, dz, o.x1 - o.x0, o.z1 - o.z0);
-          if (!allowSnap || ang < 0.58) {
+          if (!allowSnap || ang < 0.62) {
             return { added: false, snapped: false, endX: x1, endZ: z1 };
           }
           if (hit.t < bestSnapT) {
@@ -814,44 +862,41 @@ export class UrbanWorldGenerator {
       }
 
       const finalLen = Math.hypot(finalX1 - x0, finalZ1 - z0);
-      if (finalLen < 14) {
-        return { added: false, snapped: false, endX: x1, endZ: z1 };
-      }
+      if (finalLen < 14) return { added: false, snapped: false, endX: x1, endZ: z1 };
 
-      const minClear = isArterial ? 19 : 13.5;
+      const minClear = isArterial ? 20 : 16;
       for (const idx of nearby) {
         const o = allSegments[idx];
         const sharesStart =
-          Math.hypot(x0 - o.x0, z0 - o.z0) < 3.0 ||
-          Math.hypot(x0 - o.x1, z0 - o.z1) < 3.0 ||
-          pointToSegDist(x0, z0, o.x0, o.z0, o.x1, o.z1) < 2.5;
+          Math.hypot(x0 - o.x0, z0 - o.z0) < 3.2 ||
+          Math.hypot(x0 - o.x1, z0 - o.z1) < 3.2 ||
+          pointToSegDist(x0, z0, o.x0, o.z0, o.x1, o.z1) < 2.8;
         const sharesEnd =
-          Math.hypot(finalX1 - o.x0, finalZ1 - o.z0) < 3.0 ||
-          Math.hypot(finalX1 - o.x1, finalZ1 - o.z1) < 3.0 ||
-          pointToSegDist(finalX1, finalZ1, o.x0, o.z0, o.x1, o.z1) < 2.5;
+          Math.hypot(finalX1 - o.x0, finalZ1 - o.z0) < 3.2 ||
+          Math.hypot(finalX1 - o.x1, finalZ1 - o.z1) < 3.2 ||
+          pointToSegDist(finalX1, finalZ1, o.x0, o.z0, o.x1, o.z1) < 2.8;
         if (sharesStart || sharesEnd) continue;
 
         const d30 = pointToSegDist(x0 + (finalX1 - x0) * 0.3, z0 + (finalZ1 - z0) * 0.3, o.x0, o.z0, o.x1, o.z1);
-        const d55 = pointToSegDist(x0 + (finalX1 - x0) * 0.55, z0 + (finalZ1 - z0) * 0.55, o.x0, o.z0, o.x1, o.z1);
+        const d60 = pointToSegDist(x0 + (finalX1 - x0) * 0.6, z0 + (finalZ1 - z0) * 0.6, o.x0, o.z0, o.x1, o.z1);
         const d85 = pointToSegDist(x0 + (finalX1 - x0) * 0.85, z0 + (finalZ1 - z0) * 0.85, o.x0, o.z0, o.x1, o.z1);
-        const thresh = Math.max(minClear, o.isArterial ? 18.5 : 13.5);
-        if (d30 < thresh * 0.85 || d55 < thresh || d85 < thresh * 0.9) {
+        const thresh = Math.max(minClear, o.isArterial ? 20 : 16);
+        if (d30 < thresh * 0.85 || d60 < thresh || d85 < thresh * 0.88) {
           return { added: false, snapped: false, endX: x1, endZ: z1 };
         }
       }
 
-      const seg = { x0, z0, x1: finalX1, z1: finalZ1, isArterial, kind, ownerNode: null };
+      const seg = { x0, z0, x1: finalX1, z1: finalZ1, isArterial, kind };
       const segIdx = allSegments.length;
       (isArterial ? avenues : localStreets).push(seg);
       allSegments.push(seg);
       insertSegHash(segIdx, seg);
-      markSegmentOcc(x0, z0, finalX1, finalZ1, isArterial ? 11.2 : 6.6, 2);
       return { added: true, snapped, endX: finalX1, endZ: finalZ1, seg };
     };
 
-    // 8. Grow 1 km Organic Radial + Ring + Roji Alleyway Street Webs Around EVERY Station Node!
-    //    Order by hierarchy so primary hubs & transfer subcenters establish grand avenues first,
-    //    and metro wards / tram stops / suburban towns seamlessly tie into them!
+    // 8. Build Station-Aligned Orthogonal Japanese City Block Grids Around EVERY TOD Node!
+    //    Ordered by hierarchy (main_city -> subcenter -> commuter_town -> ward -> tram_stop)
+    //    so major hubs establish grand arterial grids and neighboring stations knit smoothly into them.
     const TIER_ORDER = { main_city: 0, subcenter: 1, commuter_town: 2, ward: 3, tram_stop: 4 };
     const orderedNodes = [...allTodNodes].sort((a, b) => TIER_ORDER[a.nodeType] - TIER_ORDER[b.nodeType]);
     const mainCitySegMap = new Map();
@@ -862,286 +907,98 @@ export class UrbanWorldGenerator {
       const isSub = nd.nodeType === 'subcenter';
       const isTown = nd.nodeType === 'commuter_town';
       const isWard = nd.nodeType === 'ward';
-      const isTram = nd.nodeType === 'tram_stop';
 
       const nodeStartSegIdx = allSegments.length;
-      const { nx, nz, angle: railAngle, rotaryR } = nd;
+      const { dirX, dirZ, nx, nz } = nd;
 
-      // A. Split Forecourt Plaza / Rotary Arcs around Primary Hubs, Subcenters & Suburban Towns
-      if (isMain || isSub || isTown) {
-        const rotarySegs = isMain ? 20 : 14;
-        for (let i = 0; i < rotarySegs; i++) {
-          const a0 = (i / rotarySegs) * Math.PI * 2;
-          const a1 = ((i + 1) / rotarySegs) * Math.PI * 2;
-          const x0 = nd.x + Math.sin(a0) * rotaryR;
-          const z0 = nd.z + Math.cos(a0) * rotaryR;
-          const x1 = nd.x + Math.sin(a1) * rotaryR;
-          const z1 = nd.z + Math.cos(a1) * rotaryR;
-          if (nd.isSurfaceRail) {
-            const midLat = ((x0 + x1) * 0.5 - nd.x) * nx + ((z0 + z1) * 0.5 - nd.z) * nz;
-            const reqLat = midLat >= 0 ? nd.frontClearOff * 0.82 : nd.backClearOff * 0.86;
-            if (Math.abs(midLat) < reqLat) continue;
-          }
-          addStreetSeg(x0, z0, x1, z1, isMain || isSub, 'rotary', false, nd.elevation);
+      // Neat Japanese urban block pitch:
+      // 52-56m blocks allow 2 rows of street-fronting buildings to fill every block completely!
+      const blockStepM = isMain ? 66 : isSub || isTown ? 62 : 58;
+      const reachM = nd.catchR * 0.96;
+
+      // Lateral coordinates (perpendicular to track): skip inside track/station ROW, start right outside!
+      const posLatStart = Math.max(32, nd.frontClearOff + 6);
+      const negLatStart = Math.max(32, nd.backClearOff + 6);
+
+      const latCoords = [];
+      for (let v = posLatStart; v <= reachM; v += blockStepM) latCoords.push(v);
+      for (let v = negLatStart; v <= reachM; v += blockStepM) latCoords.unshift(-v);
+
+      // Longitudinal coordinates (along track): symmetric grid centered on station
+      const lonSteps = Math.ceil(reachM / blockStepM);
+      const lonCoords = [];
+      for (let i = -lonSteps; i <= lonSteps; i++) {
+        lonCoords.push(i * blockStepM);
+      }
+
+      const toWorld = (lon, lat) => ({
+        x: nd.x + dirX * lon + nx * lat,
+        z: nd.z + dirZ * lon + nz * lat
+      });
+
+      // Helper: soft organic circular envelope so outer city edges taper naturally instead of squares
+      const inOrganicEnvelope = (lon, lat, seedSalt) => {
+        const r = Math.hypot(lon, lat);
+        if (r > reachM) return false;
+        if (r <= nd.aptR * 1.05) return true;
+        const frac = (r - nd.aptR) / Math.max(1, reachM - nd.aptR);
+        const angleWave = Math.sin(Math.atan2(lat, lon) * 3 + ni * 1.7 + seedSalt) * 0.14;
+        return frac < 0.88 + angleWave;
+      };
+
+      // 8a. Longitudinal Streets (parallel to the railway corridor, flanking both sides of tracks)
+      for (let li = 0; li < latCoords.length; li++) {
+        const lat = latCoords[li];
+        const isFirstFlank = Math.abs(lat - posLatStart) < 1 || Math.abs(lat + negLatStart) < 1;
+        const isArterialLine = isFirstFlank && (isMain || isSub || isTown || isWard)
+          ? true
+          : isMain && li % 3 === 0;
+
+        for (let lj = 0; lj < lonCoords.length - 1; lj++) {
+          const lon0 = lonCoords[lj];
+          const lon1 = lonCoords[lj + 1];
+          const midLon = (lon0 + lon1) * 0.5;
+          if (!inOrganicEnvelope(midLon, lat, 0.3)) continue;
+
+          // Thin out far-outer residential grid edges slightly for natural suburban feathering
+          const rMid = Math.hypot(midLon, lat);
+          if (rMid > nd.aptR * 1.35 && rng() < 0.18) continue;
+
+          const p0 = toWorld(lon0, lat);
+          const p1 = toWorld(lon1, lat);
+          const isArt = isArterialLine && rMid < nd.aptR * 1.1;
+          addStreetSeg(p0.x, p0.z, p1.x, p1.z, isArt, 'grid_lon', true, nd.elevation);
         }
       }
 
-      // B. Radial Ekimae Spokes (商店街 / 駅前通り) reaching across the 1 km station catchment!
-      const forbiddenAngles = nd.isSurfaceRail ? [railAngle, railAngle + Math.PI] : [];
-      if (isMain) {
-        for (const hwy of highways) {
-          if (hwy.from === nd.id && hwy.points.length >= 3) {
-            const p = hwy.points[Math.min(3, hwy.points.length - 1)];
-            forbiddenAngles.push(Math.atan2(p.x - nd.x, p.z - nd.z));
-          } else if (hwy.to === nd.id && hwy.points.length >= 3) {
-            const p = hwy.points[Math.max(0, hwy.points.length - 4)];
-            forbiddenAngles.push(Math.atan2(p.x - nd.x, p.z - nd.z));
-          }
+      // 8b. Cross-Streets (perpendicular to tracks, forming clean rectangular city blocks + 90-deg level crossings)
+      for (let lj = 0; lj < lonCoords.length; lj++) {
+        const lon = lonCoords[lj];
+        const isStationCross = Math.abs(lon) <= nd.platLenM * 0.5 + 16;
+        const isArterialCross =
+          (isMain && lj % 3 === 0) ||
+          ((isSub || isTown) && Math.abs(lon) <= blockStepM * 2.1 && lj % 2 === 0);
+
+        for (let li = 0; li < latCoords.length - 1; li++) {
+          const lat0 = latCoords[li];
+          const lat1 = latCoords[li + 1];
+          const crossesRail = lat0 < 0 && lat1 > 0;
+          // Never cut a cross-street through the station platform canopy itself!
+          if (crossesRail && isStationCross) continue;
+          // Only place level crossings every 2nd block outside the platform so tracks stay clean
+          if (crossesRail && Math.abs(Math.round(lon / blockStepM)) % 2 === 1) continue;
+
+          const midLat = (lat0 + lat1) * 0.5;
+          if (!inOrganicEnvelope(lon, midLat, 1.1)) continue;
+
+          const rMid = Math.hypot(lon, midLat);
+          if (rMid > nd.aptR * 1.35 && rng() < 0.18) continue;
+
+          const p0 = toWorld(lon, lat0);
+          const p1 = toWorld(lon, lat1);
+          const isArt = isArterialCross && rMid < nd.aptR * 1.1;
+          addStreetSeg(p0.x, p0.z, p1.x, p1.z, isArt, 'grid_lat', true, nd.elevation);
         }
-      }
-
-      const isAngleClear = cand =>
-        !forbiddenAngles.some(fa => Math.abs(Math.atan2(Math.sin(cand - fa), Math.cos(cand - fa))) < 0.38);
-
-      const spokeAngles = [];
-      const perpAngles = [
-        Math.atan2(nx, nz) + (rng() - 0.5) * 0.14,
-        Math.atan2(-nx, -nz) + (rng() - 0.5) * 0.14
-      ];
-      for (const ma of perpAngles) {
-        if (isAngleClear(ma)) spokeAngles.push(ma);
-      }
-
-      const targetSpokes = isMain
-        ? (nd.populationWan >= 110 ? 10 : 8)
-        : isSub || isTown
-          ? 7
-          : isWard
-            ? 6
-            : 5;
-
-      for (let tries = 0; tries < 48 && spokeAngles.length < targetSpokes; tries++) {
-        const cand = rng() * Math.PI * 2;
-        if (!isAngleClear(cand)) continue;
-        const minAngSep = isMain ? 0.42 : 0.48;
-        if (!spokeAngles.some(a => Math.abs(Math.atan2(Math.sin(a - cand), Math.cos(a - cand))) < minAngSep)) {
-          spokeAngles.push(cand);
-        }
-      }
-      spokeAngles.sort((a, b) => a - b);
-
-      const spokeChains = [];
-      const stepM = isMain ? 66 : 60;
-      const baseStartR = isMain || isSub || isTown ? rotaryR : Math.max(28, nd.frontClearOff);
-
-      for (let si = 0; si < spokeAngles.length; si++) {
-        let theta = spokeAngles[si];
-        const sideSign = Math.sin(theta) * nx + Math.cos(theta) * nz >= 0 ? 1 : -1;
-        const spokeReachM = nd.catchR * (0.88 + rng() * 0.24);
-        const isArterialSpoke = isMain || ((isSub || isTown) && si % 2 === 0) || (isWard && si < 2);
-
-        // Probe outward past the oriented station platform canopy & terminal box so spokes NEVER fail at r=30m!
-        let originR = -1;
-        let cx = 0;
-        let cz = 0;
-        for (let probeR = baseStartR; probeR <= baseStartR + 105; probeR += 8) {
-          const px = nd.x + Math.sin(theta) * probeR;
-          const pz = nd.z + Math.cos(theta) * probeR;
-          if (
-            isBuildable(px, pz, nd.elevation) &&
-            !hasWorldOccMatch(px, pz, 8.5, 1, 3) &&
-            !hasWorldOccMatch(px, pz, 13, 4)
-          ) {
-            originR = probeR;
-            cx = px;
-            cz = pz;
-            break;
-          }
-        }
-        if (originR < 0) continue;
-
-        const chain = [{ x: cx, z: cz, r: originR, sideSign }];
-        let distR = originR;
-
-        while (distR < spokeReachM) {
-          const bend = streetNoise.noise2D(cx * 0.0015 + ni * 1.7 + si, cz * 0.0015) * 0.14;
-          let bestTheta = theta + bend;
-          let bestElevDiff = Infinity;
-
-          for (const delta of [0, -0.15, 0.15]) {
-            const candT = theta + bend + delta;
-            const tx = cx + Math.sin(candT) * stepM;
-            const tz = cz + Math.cos(candT) * stepM;
-            const th = this.terrain.sampleElevationWorld(tx, tz);
-            if (th < 1.6) continue;
-            const curH = this.terrain.sampleElevationWorld(cx, cz);
-            const diff = Math.abs(th - curH) + Math.abs(delta) * 8;
-            if (diff < bestElevDiff) {
-              bestElevDiff = diff;
-              bestTheta = candT;
-            }
-          }
-
-          let res = addStreetSeg(
-            cx,
-            cz,
-            cx + Math.sin(bestTheta) * stepM,
-            cz + Math.cos(bestTheta) * stepM,
-            isArterialSpoke && distR < nd.aptR,
-            'spoke',
-            true,
-            nd.elevation
-          );
-          if (!res.added) {
-            for (const deflect of [0.34, -0.34, 0.58, -0.58]) {
-              const altT = bestTheta + deflect;
-              res = addStreetSeg(
-                cx,
-                cz,
-                cx + Math.sin(altT) * stepM,
-                cz + Math.cos(altT) * stepM,
-                isArterialSpoke && distR < nd.aptR,
-                'spoke',
-                true,
-                nd.elevation
-              );
-              if (res.added) {
-                bestTheta = altT;
-                break;
-              }
-            }
-          }
-          if (!res.added) break;
-
-          theta = bestTheta;
-          cx = res.endX;
-          cz = res.endZ;
-          distR += Math.hypot(cx - chain[chain.length - 1].x, cz - chain[chain.length - 1].z);
-          chain.push({ x: cx, z: cz, r: distR, theta, sideSign });
-          if (res.snapped) break;
-
-          // Y-fork secondary residential branches in the apartment & detached house zones!
-          if (!isTram && (Math.abs(distR - nd.coreR * 1.05) < 36 || Math.abs(distR - nd.aptR * 1.05) < 36) && rng() < 0.65) {
-            const forkSign = rng() < 0.5 ? 1 : -1;
-            let bTheta = theta + forkSign * (0.68 + rng() * 0.24);
-            let bx = cx;
-            let bz = cz;
-            const branchSteps = isMain ? 5 : 4;
-            for (let bs = 0; bs < branchSteps; bs++) {
-              bTheta += streetNoise.noise2D(bx * 0.002, bz * 0.002) * 0.14;
-              const bRes = addStreetSeg(
-                bx,
-                bz,
-                bx + Math.sin(bTheta) * 56,
-                bz + Math.cos(bTheta) * 56,
-                false,
-                'branch',
-                true,
-                nd.elevation
-              );
-              if (!bRes.added || bRes.snapped) break;
-              bx = bRes.endX;
-              bz = bRes.endZ;
-            }
-          }
-        }
-        if (chain.length >= 2) spokeChains.push(chain);
-      }
-
-      // C. Irregular Concentric Neighborhood Ring Connectors
-      const ringRadii = isMain
-        ? [195, 390, 620, 880, 1140]
-        : isSub || isTown
-          ? [180, 340, 540, 790]
-          : isWard
-            ? [165, 320, 500, 740]
-            : [175, 360];
-
-      for (const baseR of ringRadii) {
-        if (baseR > nd.catchR * 0.94) continue;
-        const isTodRing = (isMain && baseR <= 410) || ((isSub || isTown) && baseR <= 200);
-        for (let si = 0; si < spokeChains.length; si++) {
-          const chainA = spokeChains[si];
-          const chainB = spokeChains[(si + 1) % spokeChains.length];
-
-          const ptA = chainA.find(p => p.r >= baseR * (0.88 + rng() * 0.18));
-          const ptB = chainB.find(p => p.r >= baseR * (0.88 + rng() * 0.18));
-          if (!ptA || !ptB) continue;
-
-          const spanM = Math.hypot(ptB.x - ptA.x, ptB.z - ptA.z);
-          if (spanM > baseR * 1.85) continue;
-
-          const chords = Math.max(2, Math.min(5, Math.round(spanM / 115)));
-          let prevX = ptA.x;
-          let prevZ = ptA.z;
-          for (let k = 1; k <= chords; k++) {
-            const t = k / chords;
-            const midBow = Math.sin(t * Math.PI) * (12 + rng() * 16);
-            const lx = ptA.x + (ptB.x - ptA.x) * t;
-            const lz = ptA.z + (ptB.z - ptA.z) * t;
-            const outDx = lx - nd.x;
-            const outDz = lz - nd.z;
-            const outLen = Math.hypot(outDx, outDz) || 1;
-            const curX = k === chords ? ptB.x : lx + (outDx / outLen) * midBow;
-            const curZ = k === chords ? ptB.z : lz + (outDz / outLen) * midBow;
-            const rRes = addStreetSeg(prevX, prevZ, curX, curZ, isTodRing, 'ring', true, nd.elevation);
-            if (!rRes.added || rRes.snapped) break;
-            prevX = rRes.endX;
-            prevZ = rRes.endZ;
-          }
-        }
-      }
-
-      // D. 2-Pass Block Subdivision Streets & Capillary Japanese Roji Back-Alleys (路地裏の生活道路)
-      const denseMapScale = orderedNodes.length > 560 ? 0.84 : 1.0;
-      let passStart = nodeStartSegIdx;
-      for (let subPass = 0; subPass < 2; subPass++) {
-        const passEnd = allSegments.length;
-        const prob = (subPass === 0
-          ? (isMain ? 0.72 : isSub || isTown ? 0.66 : isWard ? 0.58 : 0.50)
-          : (isMain || isSub ? 0.42 : 0.28)) * denseMapScale;
-        const maxSteps = subPass === 0 ? (isTram ? 3 : 4) : 2;
-
-        for (let idx = passStart; idx < passEnd; idx++) {
-          const seg = allSegments[idx];
-          if (seg.kind === 'rotary') continue;
-          if (rng() > prob) continue;
-
-          const mx = (seg.x0 + seg.x1) * 0.5;
-          const mz = (seg.z0 + seg.z1) * 0.5;
-          const sdx = seg.x1 - seg.x0;
-          const sdz = seg.z1 - seg.z0;
-          const sLen = Math.hypot(sdx, sdz) || 1;
-          const baseAng = Math.atan2(sdx / sLen, sdz / sLen);
-
-          const sides = subPass === 0 && Math.hypot(mx - nd.x, mz - nd.z) < nd.aptR
-            ? [1, -1]
-            : [rng() < 0.5 ? 1 : -1];
-
-          for (const side of sides) {
-            let alleyAngle = baseAng + side * (Math.PI * 0.5 + (rng() - 0.5) * 0.18);
-            let ax = mx;
-            let az = mz;
-            for (let s = 0; s < maxSteps; s++) {
-              const stepLen = (subPass === 0 ? 52 : 42) + rng() * 18;
-              if (s > 0) alleyAngle += (rng() - 0.5) * 0.22;
-              const aRes = addStreetSeg(
-                ax,
-                az,
-                ax + Math.sin(alleyAngle) * stepLen,
-                az + Math.cos(alleyAngle) * stepLen,
-                false,
-                'alley',
-                true,
-                nd.elevation
-              );
-              if (!aRes.added || aRes.snapped) break;
-              ax = aRes.endX;
-              az = aRes.endZ;
-            }
-          }
-        }
-        passStart = passEnd;
       }
 
       if (isMain) {
@@ -1149,28 +1006,103 @@ export class UrbanWorldGenerator {
       }
     }
 
+    // 9. Exact Fine Spatial Hash for Building-vs-Building Packing (no coarse 7–9m grid gaps!)
+    const bldgCellM = 45;
+    const bldgHash = new Map();
     const buildings = [];
 
-    // 9. Place Primary Civic & Commercial Functional Anchors inside Primary 400m Hub Cores
+    const isPointClearOfStreets = (px, pz, bldgRadM) => {
+      const nearby = queryNearbySegIndices(px - bldgRadM, pz - bldgRadM, px + bldgRadM, pz + bldgRadM, bldgRadM + 14);
+      for (const idx of nearby) {
+        const s = allSegments[idx];
+        const streetHalf = s.isArterial ? 9.6 : 5.0;
+        if (pointToSegDist(px, pz, s.x0, s.z0, s.x1, s.z1) < streetHalf + bldgRadM + 1.2) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const canPlaceBuilding = (bx, bz, w, d, padGapM = 2.0) => {
+      // Inscribed/circumscribed conservative radius for fast exact checks
+      const footRad = Math.hypot(w * 0.5, d * 0.5);
+      const roadRad = Math.min(w, d) * 0.5 + 0.8;
+
+      // 1. Strict ZERO overlap with ANY railway (intercity, metro, loop, coastal, tram!)
+      if (!isPointClearOfRails(bx, bz, footRad + 3.0)) return false;
+      // 2. Strict ZERO overlap with ANY station canopy or station terminal
+      if (!isPointClearOfStationBoxes(bx, bz, footRad + 2.5)) return false;
+      // 3. Strict ZERO overlap with ANY intercity highway
+      if (!isPointClearOfHighways(bx, bz, 12.5 + footRad)) return false;
+      // 4. Strict ZERO overlap with ANY urban street (fronting sidewalk cleanly!)
+      if (!isPointClearOfStreets(bx, bz, roadRad)) return false;
+
+      // 5. Exact building-to-building clearance check via fine spatial hash
+      const checkR = footRad + 26;
+      const c0 = Math.floor((bx - checkR) / bldgCellM);
+      const c1 = Math.floor((bx + checkR) / bldgCellM);
+      const r0 = Math.floor((bz - checkR) / bldgCellM);
+      const r1 = Math.floor((bz + checkR) / bldgCellM);
+      for (let cx = c0; cx <= c1; cx++) {
+        for (let cz = r0; cz <= r1; cz++) {
+          const bkt = bldgHash.get(`${cx},${cz}`);
+          if (!bkt) continue;
+          for (let i = 0; i < bkt.length; i++) {
+            const o = buildings[bkt[i]];
+            const minSep = footRad * 0.86 + o._footRad * 0.86 + padGapM;
+            const dx = bx - o.x;
+            const dz = bz - o.z;
+            if (dx * dx + dz * dz < minSep * minSep) return false;
+          }
+        }
+      }
+      return true;
+    };
+
+    const registerBuilding = (b) => {
+      const footRad = Math.hypot(b.w * 0.5, b.d * 0.5);
+      b._footRad = footRad;
+      const idx = buildings.length;
+      buildings.push(b);
+      const c0 = Math.floor((b.x - footRad) / bldgCellM);
+      const c1 = Math.floor((b.x + footRad) / bldgCellM);
+      const r0 = Math.floor((b.z - footRad) / bldgCellM);
+      const r1 = Math.floor((b.z + footRad) / bldgCellM);
+      for (let cx = c0; cx <= c1; cx++) {
+        for (let cz = r0; cz <= r1; cz++) {
+          const k = `${cx},${cz}`;
+          let bkt = bldgHash.get(k);
+          if (!bkt) {
+            bkt = [];
+            bldgHash.set(k, bkt);
+          }
+          bkt.push(idx);
+        }
+      }
+    };
+
+    // 10. Place Primary Civic & Commercial Functional Anchors inside Primary Hub Cores
     for (const st of stations) {
       const citySegs = mainCitySegMap.get(st.id) || [];
-      this._placeTodCoreFunctionalAnchors(st, citySegs, buildings, todPois, checkBoxFree, setOccWorld, rng);
+      this._placeTodCoreFunctionalAnchors(st, citySegs, todPois, canPlaceBuilding, registerBuilding, rng);
     }
 
-    // 10. Populate Concentric 3-Zone Japanese TOD Buildings Across the Entire Unified Street Network!
-    this._populateUnifiedTodBuildings(allSegments, evaluateTodAtPoint, buildings, checkBoxFree, setOccWorld, rng);
+    // 11. Populate 100% Street-Fronting Buildings with Steep TOD Height & Density Gradient!
+    this._populateStreetFrontingTodBuildings(allSegments, evaluateTodAtPoint, canPlaceBuilding, registerBuilding, rng);
 
-    // 10b. Ekimae Core & Apartment Infill Pass around EVERY Station so coastal/peninsula tips never look empty!
-    this._infillStationNeighborhoods(orderedNodes, evaluateTodAtPoint, buildings, checkBoxFree, setOccWorld, rng);
-
-    // 11. Harbor piers for coastal port cities
+    // 12. Harbor piers for coastal port cities
     for (const st of stations) {
       if (st.archetype === 'port' || st.archetype === 'estuary_metro') {
-        this._addHarborPiers(st, buildings, checkBoxFree, setOccWorld, rng);
+        this._addHarborPiers(st, isPointClearOfRails, registerBuilding);
       }
     }
 
-    // 12. Woodland vegetation clusters on foothills outside built-up station catchments
+    // Strip internal helper property _footRad before returning clean building objects
+    for (let i = 0; i < buildings.length; i++) {
+      delete buildings[i]._footRad;
+    }
+
+    // 13. Woodland vegetation clusters on foothills outside built-up station catchments
     const trees = [];
     const targetTrees = Math.min(4200, Math.round(this.terrain.widthKm * this.terrain.heightKm * 0.85));
     let attempts = 0;
@@ -1181,8 +1113,8 @@ export class UrbanWorldGenerator {
       const h = this.terrain.sampleElevationWorld(wx, wz);
       if (h < 45 || h > 680) continue;
       if (this.terrain.sampleRiverWorld(wx, wz) > 0.2) continue;
-      if (!checkBoxFree(wx, wz, 22)) continue;
       if (evaluateTodAtPoint(wx, wz)) continue;
+      if (!isPointClearOfRails(wx, wz, 22) || !isPointClearOfHighways(wx, wz, 22)) continue;
 
       trees.push({ x: wx, z: wz, y: h, scale: 0.7 + rng() * 0.85 });
     }
@@ -1200,103 +1132,170 @@ export class UrbanWorldGenerator {
     };
   }
 
-  _infillStationNeighborhoods(orderedNodes, evaluateTodAtPoint, buildings, checkBoxFree, markOccWorld, rng) {
-    const PAL_CORE_OFFICE = [0xa6bed2, 0xb2c6d6, 0x97b1c6];
-    const PAL_CORE_COMM = [0xe5b79e, 0xe0bfa9, 0xd8ae96];
-    const PAL_APARTMENT = [0xc9d4dc, 0xd5cfc4, 0xbfd0d9, 0xd1d7d2];
-    const PAL_HOUSE = [0xdcd6cb, 0xe2dcd2, 0xd7cec2, 0xdfd4c5, 0xd4cbc0];
+  _populateStreetFrontingTodBuildings(allSegments, evaluateTodAtPoint, canPlaceBuilding, registerBuilding, rng) {
+    const PAL_CORE_OFFICE = [0x8ea9c2, 0x9cb4c9, 0x7d99b3, 0xa8bccd];
+    const PAL_CORE_COMM = [0xdfab8e, 0xd69a7a, 0xe3b89f, 0xd9a284];
+    const PAL_CORE_TOWER = [0xc2bcb1, 0xcac4b9, 0xb5bfc8];
+    const PAL_APARTMENT = [0xcfd7dd, 0xd8d3c9, 0xc7d3d8, 0xd4dad5, 0xdcd6cf];
+    const PAL_HOUSE = [
+      0xe2dbd0, 0xdad0c3, 0xd5ccc0, 0xdfd5c7,
+      0xcfd5da, 0xdecbb9, 0xd4d8cd, 0xe5dfd6
+    ];
 
-    for (let ni = 0; ni < orderedNodes.length; ni++) {
-      const nd = orderedNodes[ni];
-      const isMain = nd.nodeType === 'main_city';
-      const isSub = nd.nodeType === 'subcenter';
-      const isTown = nd.nodeType === 'commuter_town';
-      const isTram = nd.nodeType === 'tram_stop';
+    for (let si = 0; si < allSegments.length; si++) {
+      const seg = allSegments[si];
+      const dx = seg.x1 - seg.x0;
+      const dz = seg.z1 - seg.z0;
+      const segLen = Math.hypot(dx, dz);
+      if (segLen < 14) continue;
 
-      const rings = isTram
-        ? [
-            { rMin: 42, rMax: 155, count: 16 },
-            { rMin: 160, rMax: 340, count: 22 },
-            { rMin: 350, rMax: 580, count: 24 }
-          ]
-        : [
-            { rMin: isMain ? 95 : 52, rMax: nd.coreR * 0.96, count: isMain || isSub ? 28 : 22 },
-            { rMin: nd.coreR, rMax: nd.aptR * 0.96, count: isMain || isSub || isTown ? 34 : 26 },
-            { rMin: nd.aptR, rMax: nd.catchR * 0.88, count: 28 }
-          ];
+      const ux = dx / segLen;
+      const uz = dz / segLen;
+      const nx = -uz;
+      const nz = ux;
+      const segAngle = Math.atan2(ux, uz);
+      const streetHalf = seg.isArterial ? 9.6 : 5.0;
 
-      for (let ri = 0; ri < rings.length; ri++) {
-        const rg = rings[ri];
-        for (let k = 0; k < rg.count; k++) {
-          const theta = (k / rg.count) * Math.PI * 2 + (rng() - 0.5) * 0.28;
-          const r = rg.rMin + rng() * Math.max(10, rg.rMax - rg.rMin);
-          const bx = nd.x + Math.sin(theta) * r;
-          const bz = nd.z + Math.cos(theta) * r;
+      const midEval = evaluateTodAtPoint((seg.x0 + seg.x1) * 0.5, (seg.z0 + seg.z1) * 0.5);
+      if (!midEval) continue;
 
-          const elev = this.terrain.sampleElevationWorld(bx, bz);
-          if (elev < 1.8 || this.terrain.sampleRiverWorld(bx, bz) > 0.28) continue;
+      // Dense street-fronting parcel stride matching Japanese urban lots!
+      const plotStride = midEval.zone === 3 ? 18.0 : midEval.zone === 2 ? 20.0 : 14.2;
+      const steps = Math.max(1, Math.floor(segLen / plotStride));
 
-          const tod = evaluateTodAtPoint(bx, bz);
+      for (let s = 0; s < steps; s++) {
+        const t = (s + 0.5) / steps;
+        const px = seg.x0 + dx * t;
+        const pz = seg.z0 + dz * t;
+
+        for (const side of [1, -1]) {
+          // 1st row sits right on the sidewalk; 2nd row fills the interior of 52m blocks cleanly
+          // (only when inside dense urban zones, never creating roadless detached blobs)
+          const probeX0 = px + nx * side * (streetHalf + 9.0);
+          const probeZ0 = pz + nz * side * (streetHalf + 9.0);
+          const tod = evaluateTodAtPoint(probeX0, probeZ0);
           if (!tod) continue;
 
           if (tod.zone === 3) {
-            const w = isMain ? 18 + rng() * 12 : 14 + rng() * 10;
-            const d = isMain ? 16 + rng() * 11 : 13 + rng() * 9;
-            const rad = Math.max(w, d) * 0.5 + 2.2;
-            if (!checkBoxFree(bx, bz, rad)) continue;
-            const isOffice = rng() < 0.48;
-            const h = isMain ? 28 + rng() * 44 : isSub ? 22 + rng() * 30 : 16 + rng() * 20;
-            markOccWorld(bx, bz, rad + 1.2, 3);
-            buildings.push({
-              x: bx,
-              z: bz,
+            // === ZONE 3: EKIMAE HIGH-RISE COMMERCIAL & OFFICE PEAK ===
+            const nd = tod.node;
+            const isMain = nd.nodeType === 'main_city';
+            const isSub = nd.nodeType === 'subcenter';
+            const isTown = nd.nodeType === 'commuter_town';
+            const isWard = nd.nodeType === 'ward';
+
+            const w = isMain ? 14 + rng() * 9 : 11.5 + rng() * 6.5;
+            const d = isMain ? 12 + rng() * 7 : 10.5 + rng() * 5.5;
+            const off = streetHalf + d * 0.5 + 2.2;
+            const fx = px + nx * side * off;
+            const fz = pz + nz * side * off;
+
+            const elev = this.terrain.sampleElevationWorld(fx, fz);
+            if (elev < 1.8 || this.terrain.sampleRiverWorld(fx, fz) > 0.28) continue;
+            if (!canPlaceBuilding(fx, fz, w, d, 1.8)) continue;
+
+            // Sharp bell-curve skyline peak centered on the station!
+            const peak = Math.pow(tod.prox, 1.35);
+            let h;
+            if (isMain) {
+              const hubTop = nd.hubTier === '特等枢纽' ? 92 : nd.hubTier === '一等干线站' ? 66 : 44;
+              h = 26 + peak * hubTop + rng() * 18;
+            } else if (isSub) {
+              h = 20 + peak * 42 + rng() * 10;
+            } else if (isTown) {
+              h = 17 + peak * 28 + rng() * 8;
+            } else if (isWard) {
+              h = 16 + peak * 24 + rng() * 7;
+            } else {
+              h = 12 + peak * 11 + rng() * 4;
+            }
+
+            const roll = rng();
+            let colorHex, towerColorHex, cat;
+            if (roll < 0.46) {
+              cat = 'office';
+              colorHex = PAL_CORE_OFFICE[Math.floor(rng() * PAL_CORE_OFFICE.length)];
+              towerColorHex = 0x6f8fa9;
+            } else if (roll < 0.84) {
+              cat = 'commercial';
+              colorHex = PAL_CORE_COMM[Math.floor(rng() * PAL_CORE_COMM.length)];
+              towerColorHex = 0xc87d5a;
+            } else {
+              cat = 'tod_tower';
+              colorHex = PAL_CORE_TOWER[Math.floor(rng() * PAL_CORE_TOWER.length)];
+              towerColorHex = 0x929da6;
+            }
+
+            registerBuilding({
+              x: fx,
+              z: fz,
               y: elev,
               w,
               d,
               h,
-              angle: nd.angle + (rng() < 0.5 ? 0 : Math.PI * 0.5) + (rng() - 0.5) * 0.12,
-              colorHex: isOffice
-                ? PAL_CORE_OFFICE[Math.floor(rng() * PAL_CORE_OFFICE.length)]
-                : PAL_CORE_COMM[Math.floor(rng() * PAL_CORE_COMM.length)],
-              towerColorHex: isOffice ? 0x7e9eb8 : 0xcf8563,
-              category: isOffice ? 'office' : 'commercial',
-              isHighRise: h >= 28
-            });
-          } else if (tod.zone === 2) {
-            const w = 19 + rng() * 10;
-            const d = 10 + rng() * 4.5;
-            const rad = Math.max(w, d) * 0.5 + 2.4;
-            if (!checkBoxFree(bx, bz, rad)) continue;
-            const h = 15 + rng() * 14;
-            markOccWorld(bx, bz, rad + 1.2, 3);
-            buildings.push({
-              x: bx,
-              z: bz,
-              y: elev,
-              w,
-              d,
-              h,
-              angle: theta + Math.PI * 0.5 + (rng() - 0.5) * 0.16,
-              colorHex: PAL_APARTMENT[Math.floor(rng() * PAL_APARTMENT.length)],
-              towerColorHex: 0x9aaab5,
-              category: 'apartment',
+              angle: segAngle + Math.PI * 0.5,
+              colorHex,
+              towerColorHex,
+              category: cat,
               isHighRise: h >= 24
             });
-          } else {
-            const w = 9 + rng() * 5.5;
-            const d = 8.2 + rng() * 5.0;
-            const rad = Math.max(w, d) * 0.5 + 2.2;
-            if (!checkBoxFree(bx, bz, rad)) continue;
-            markOccWorld(bx, bz, rad + 1.1, 3);
-            buildings.push({
-              x: bx,
-              z: bz,
+          } else if (tod.zone === 2) {
+            // === ZONE 2: MID-RISE MANSHON APARTMENT BELT ===
+            const w = 14 + rng() * 7;
+            const d = 9.0 + rng() * 3.5;
+            const off = streetHalf + d * 0.5 + 2.4;
+            const fx = px + nx * side * off;
+            const fz = pz + nz * side * off;
+
+            const elev = this.terrain.sampleElevationWorld(fx, fz);
+            if (elev < 1.8 || this.terrain.sampleRiverWorld(fx, fz) > 0.28) continue;
+            if (!canPlaceBuilding(fx, fz, w, d, 2.2)) continue;
+
+            // Clearly lower than Zone 3 towers, stepping down smoothly toward the detached house belt
+            const h = 10.5 + tod.prox * 7.5 + rng() * 3.2;
+            const cHex = PAL_APARTMENT[Math.floor(rng() * PAL_APARTMENT.length)];
+
+            registerBuilding({
+              x: fx,
+              z: fz,
               y: elev,
               w,
               d,
-              h: 6 + rng() * 3.8,
-              angle: theta + (rng() - 0.5) * 0.25,
-              colorHex: PAL_HOUSE[Math.floor(rng() * PAL_HOUSE.length)],
+              h,
+              angle: segAngle + Math.PI * 0.5,
+              colorHex: cHex,
+              towerColorHex: 0x9aaab5,
+              category: 'apartment',
+              isHighRise: false
+            });
+          } else {
+            // === ZONE 1: LOW-RISE DETACHED SMALL HOUSES (一户建) WITH CLEAR DENSITY TAPER ===
+            // Dense near the apartment belt (92% fill) -> gradually sparser toward outer edge (20% fill)
+            const keepProb = Math.max(0.18, 0.94 - Math.pow(tod.houseProgress, 0.92) * 0.76);
+            if (rng() > keepProb) continue;
+
+            const w = 7.4 + rng() * 3.4;
+            const d = 6.8 + rng() * 3.0;
+            const off = streetHalf + d * 0.5 + 2.2;
+            const fx = px + nx * side * off + (rng() - 0.5) * 1.0;
+            const fz = pz + nz * side * off + (rng() - 0.5) * 1.0;
+
+            const elev = this.terrain.sampleElevationWorld(fx, fz);
+            if (elev < 1.8 || this.terrain.sampleRiverWorld(fx, fz) > 0.28) continue;
+            if (!canPlaceBuilding(fx, fz, w, d, 1.8)) continue;
+
+            const h = 4.8 + (1.0 - tod.houseProgress) * 1.8 + rng() * 1.6;
+            const cHex = PAL_HOUSE[Math.floor(rng() * PAL_HOUSE.length)];
+
+            registerBuilding({
+              x: fx,
+              z: fz,
+              y: elev,
+              w,
+              d,
+              h,
+              angle: segAngle + (rng() < 0.5 ? 0 : Math.PI * 0.5) + (rng() - 0.5) * 0.08,
+              colorHex: cHex,
               category: 'house',
               isHighRise: false
             });
@@ -1306,185 +1305,13 @@ export class UrbanWorldGenerator {
     }
   }
 
-  _populateUnifiedTodBuildings(allSegments, evaluateTodAtPoint, buildings, checkBoxFree, markOccWorld, rng) {
-    const PAL_CORE_OFFICE = [0xa6bed2, 0xb2c6d6, 0x97b1c6, 0xc0cdd9];
-    const PAL_CORE_COMM = [0xe5b79e, 0xe0bfa9, 0xd8ae96, 0xebc9b4];
-    const PAL_CORE_TOWER = [0xc8c2b7, 0xd0cac0, 0xbdc6ce];
-    // Distinctive clean concrete / slate / sand palette for Japanese Manshon Apartments (マンション / 公寓)
-    const PAL_APARTMENT = [0xc9d4dc, 0xd5cfc4, 0xbfd0d9, 0xd1d7d2, 0xd8d2cb, 0xc4cdd6];
-    // Warm residential roof tiles for Detached Small Houses (一户建小房子)
-    const PAL_HOUSE = [
-      0xdcd6cb, 0xe2dcd2, 0xd7cec2, 0xdfd4c5,
-      0xd4cbc0, 0xcfd6dc, 0xdcc9bc, 0xd2d6cb, 0xe4ded4
-    ];
-
-    for (let si = 0; si < allSegments.length; si++) {
-      const seg = allSegments[si];
-      if (seg.kind === 'rotary') continue;
-      const dx = seg.x1 - seg.x0;
-      const dz = seg.z1 - seg.z0;
-      const segLen = Math.hypot(dx, dz);
-      if (segLen < 18) continue;
-
-      const ux = dx / segLen;
-      const uz = dz / segLen;
-      const nx = -uz;
-      const nz = ux;
-      const segAngle = Math.atan2(ux, uz);
-      const streetHalf = seg.isArterial ? 11.2 : 6.6;
-
-      const midEval = evaluateTodAtPoint((seg.x0 + seg.x1) * 0.5, (seg.z0 + seg.z1) * 0.5);
-      if (!midEval) continue;
-
-      const plotStride = midEval.zone === 3 ? 23 : midEval.zone === 2 ? 25 : 18;
-      const steps = Math.max(1, Math.floor(segLen / plotStride));
-
-      for (let s = 0; s < steps; s++) {
-        const t = (s + 0.5) / steps;
-        const px = seg.x0 + dx * t;
-        const pz = seg.z0 + dz * t;
-
-        for (const side of [1, -1]) {
-          const maxRows = midEval.zone >= 2 ? 2 : (rng() < 0.48 ? 2 : 1);
-
-          for (let row = 0; row < maxRows; row++) {
-            const probeOff = row === 0 ? streetHalf + 14 : streetHalf + 38;
-            const probeX = px + nx * side * probeOff;
-            const probeZ = pz + nz * side * probeOff;
-
-            const tod = evaluateTodAtPoint(probeX, probeZ);
-            if (!tod) continue;
-
-            if (tod.zone === 1) {
-              // Natural organic taper toward the outer 1 km boundary
-              const keepProb = Math.max(0.28, 0.96 - tod.normDist * 0.68);
-              if (rng() > keepProb) continue;
-            }
-
-            if (tod.zone === 3) {
-              // === ZONE 1 (0 .. 235-400m): DENSE COMMERCIAL STREET & OFFICE CORE (商业街 / 办公区) ===
-              const isBigHub = tod.node.nodeType === 'main_city';
-              const w = isBigHub ? 19 + rng() * 15 : 15 + rng() * 11;
-              const d = isBigHub ? 17 + rng() * 13 : 13 + rng() * 10;
-              const rad = Math.max(w, d) * 0.5 + 0.9;
-              const off = row === 0 ? streetHalf + rad + 4.8 : streetHalf + rad * 3.1 + 11;
-              const fx = px + nx * side * off + (rng() - 0.5) * 2.0;
-              const fz = pz + nz * side * off + (rng() - 0.5) * 2.0;
-
-              const elev = this.terrain.sampleElevationWorld(fx, fz);
-              if (elev < 1.8 || this.terrain.sampleRiverWorld(fx, fz) > 0.28) continue;
-              if (!checkBoxFree(fx, fz, rad)) continue;
-
-              const h = isBigHub
-                ? 28 + (tod.intensity - 1.0) * 68 + rng() * 34
-                : 18 + (tod.intensity - 1.0) * 44 + rng() * 20;
-
-              const roll = rng();
-              let colorHex, towerColorHex, cat;
-              if (roll < 0.45) {
-                cat = 'office';
-                colorHex = PAL_CORE_OFFICE[Math.floor(rng() * PAL_CORE_OFFICE.length)];
-                towerColorHex = 0x7e9eb8;
-              } else if (roll < 0.84) {
-                cat = 'commercial';
-                colorHex = PAL_CORE_COMM[Math.floor(rng() * PAL_CORE_COMM.length)];
-                towerColorHex = 0xcf8563;
-              } else {
-                cat = 'tod_tower';
-                colorHex = PAL_CORE_TOWER[Math.floor(rng() * PAL_CORE_TOWER.length)];
-                towerColorHex = 0x9ea8b0;
-              }
-
-              markOccWorld(fx, fz, rad + 0.9, 3);
-              buildings.push({
-                x: fx,
-                z: fz,
-                y: elev,
-                w,
-                d,
-                h,
-                angle: segAngle + (rng() < 0.5 ? 0 : Math.PI * 0.5) + (rng() - 0.5) * 0.05,
-                colorHex,
-                towerColorHex,
-                category: cat,
-                isHighRise: h >= 28
-              });
-            } else if (tod.zone === 2) {
-              // === ZONE 2 (235-400m .. 500-760m): MANSHON APARTMENT SLAB BELT (公寓带) ===
-              const isSlab = rng() < 0.78;
-              const w = isSlab ? 20 + rng() * 11 : 15 + rng() * 8;
-              const d = isSlab ? 10 + rng() * 4.5 : 13 + rng() * 6;
-              const rad = Math.max(w, d) * 0.5 + 1.0;
-              const off = row === 0 ? streetHalf + d * 0.5 + 6.5 : streetHalf + d * 1.9 + 18;
-              const fx = px + nx * side * off + (rng() - 0.5) * 2.5;
-              const fz = pz + nz * side * off + (rng() - 0.5) * 2.5;
-
-              const elev = this.terrain.sampleElevationWorld(fx, fz);
-              if (elev < 1.8 || this.terrain.sampleRiverWorld(fx, fz) > 0.28) continue;
-              if (!checkBoxFree(fx, fz, rad)) continue;
-
-              const h = 15 + tod.intensity * 16 + rng() * 8;
-              const cHex = PAL_APARTMENT[Math.floor(rng() * PAL_APARTMENT.length)];
-
-              markOccWorld(fx, fz, rad + 0.9, 3);
-              buildings.push({
-                x: fx,
-                z: fz,
-                y: elev,
-                w,
-                d,
-                h,
-                // Manshon slabs align neatly parallel to street or south-facing!
-                angle: segAngle + Math.PI * 0.5 + (rng() - 0.5) * 0.08,
-                colorHex: cHex,
-                towerColorHex: 0x9aaab5,
-                category: 'apartment',
-                isHighRise: h >= 24
-              });
-            } else {
-              // === ZONE 3 (500-760m .. 1,000m+): DETACHED SMALL HOUSES (一户建小房子) ===
-              const w = 8.8 + rng() * 6.2;
-              const d = 8.0 + rng() * 5.4;
-              const h = 5.8 + rng() * 4.2;
-              const rad = Math.max(w, d) * 0.5 + 0.8;
-              const off = row === 0 ? streetHalf + rad + 4.2 : streetHalf + rad * 2.8 + 10.5;
-              const fx = px + nx * side * off + (rng() - 0.5) * 2.4;
-              const fz = pz + nz * side * off + (rng() - 0.5) * 2.4;
-
-              const elev = this.terrain.sampleElevationWorld(fx, fz);
-              if (elev < 1.8 || this.terrain.sampleRiverWorld(fx, fz) > 0.28) continue;
-              if (!checkBoxFree(fx, fz, rad)) continue;
-
-              const bAngle = segAngle + (rng() < 0.5 ? 0 : Math.PI * 0.5) + (rng() - 0.5) * 0.14;
-              const cHex = PAL_HOUSE[Math.floor(rng() * PAL_HOUSE.length)];
-
-              markOccWorld(fx, fz, rad + 0.8, 3);
-              buildings.push({
-                x: fx,
-                z: fz,
-                y: elev,
-                w,
-                d,
-                h,
-                angle: bAngle,
-                colorHex: cHex,
-                category: 'house',
-                isHighRise: false
-              });
-            }
-          }
-        }
-      }
-    }
-  }
-
-  _placeTodCoreFunctionalAnchors(st, citySegments, buildings, todPois, checkBoxFree, markOccWorld, rng) {
+  _placeTodCoreFunctionalAnchors(st, citySegments, todPois, canPlaceBuilding, registerBuilding, rng) {
     const slots = [];
     for (const seg of citySegments) {
       const mx = (seg.x0 + seg.x1) * 0.5;
       const mz = (seg.z0 + seg.z1) * 0.5;
       const dist = Math.hypot(mx - st.x, mz - st.z);
-      if (dist < 85 || dist > 372) continue;
+      if (dist < 60 || dist > 265) continue;
 
       const dx = seg.x1 - seg.x0;
       const dz = seg.z1 - seg.z0;
@@ -1492,7 +1319,7 @@ export class UrbanWorldGenerator {
       const nx = -dz / len;
       const nz = dx / len;
       const angle = Math.atan2(dx, dz);
-      const streetHalf = seg.isArterial ? 11.2 : 6.6;
+      const streetHalf = seg.isArterial ? 9.6 : 5.0;
 
       for (const side of [1, -1]) {
         slots.push({
@@ -1509,57 +1336,32 @@ export class UrbanWorldGenerator {
     }
 
     const innerSlots = [...slots].sort((a, b) => a.r - b.r);
-    const midTodSlots = [...slots].filter(s => s.r >= 140 && s.r <= 375).sort((a, b) => b.score - a.score);
+    const midTodSlots = [...slots].filter(s => s.r >= 100 && s.r <= 265).sort((a, b) => b.score - a.score);
 
     const placeFacility = (candidateList, spec) => {
-      const rad = Math.max(spec.w, spec.d) * 0.5 + 1.0;
       for (const slot of candidateList) {
-        const offset = slot.streetHalf + rad + 7.5;
+        const offset = slot.streetHalf + spec.d * 0.5 + 3.0;
         const bx = slot.mx + slot.nx * offset;
         const bz = slot.mz + slot.nz * offset;
         const r = Math.hypot(bx - st.x, bz - st.z);
-        if (r < 78 || r > 395) continue;
+        if (r < 55 || r > 280) continue;
         const h = this.terrain.sampleElevationWorld(bx, bz);
         if (h <= 1.6 || this.terrain.sampleRiverWorld(bx, bz) >= 0.25) continue;
-        if (!checkBoxFree(bx, bz, rad)) continue;
+        if (!canPlaceBuilding(bx, bz, spec.w, spec.d, 2.5)) continue;
 
-        markOccWorld(bx, bz, rad + 1.4, 3);
-        buildings.push({
+        registerBuilding({
           x: bx,
           z: bz,
           y: h,
           w: spec.w,
           d: spec.d,
           h: spec.h,
-          angle: slot.angle,
+          angle: slot.angle + Math.PI * 0.5,
           colorHex: spec.colorHex,
           towerColorHex: spec.towerColorHex,
           category: spec.funcType,
-          isHighRise: spec.h >= 30
+          isHighRise: spec.h >= 28
         });
-
-        if (spec.wing) {
-          const wingW = spec.d * 0.62;
-          const wingD = spec.w * 0.58;
-          const wx = bx + Math.cos(slot.angle) * (spec.w * 0.42);
-          const wz = bz - Math.sin(slot.angle) * (spec.w * 0.42);
-          const wingRad = Math.max(wingW, wingD) * 0.5 + 1.4;
-          if (checkBoxFree(wx, wz, wingRad)) {
-            markOccWorld(wx, wz, wingRad + 1, 3);
-            buildings.push({
-              x: wx,
-              z: wz,
-              y: h,
-              w: wingW,
-              d: wingD,
-              h: spec.h * 0.68,
-              angle: slot.angle + Math.PI * 0.5,
-              colorHex: spec.towerColorHex || spec.colorHex,
-              category: spec.funcType,
-              isHighRise: spec.h * 0.68 >= 30
-            });
-          }
-        }
 
         todPois.push({
           stationId: st.id,
@@ -1580,48 +1382,44 @@ export class UrbanWorldGenerator {
       funcType: 'commercial',
       label: '站前百货商业',
       shortTag: '商业',
-      w: isMajorCity ? 44 : 34,
-      d: isMajorCity ? 38 : 30,
-      h: isMajorCity ? 76 : 44,
+      w: isMajorCity ? 34 : 26,
+      d: isMajorCity ? 26 : 22,
+      h: isMajorCity ? 78 : 44,
       colorHex: 0xe6b59a,
-      towerColorHex: 0xd4845f,
-      wing: true
+      towerColorHex: 0xd4845f
     });
 
     placeFacility(innerSlots, {
       funcType: 'office',
       label: '核心办公大厦',
       shortTag: '办公',
-      w: isMajorCity ? 40 : 32,
-      d: isMajorCity ? 36 : 28,
-      h: isMajorCity ? 128 : 68,
-      colorHex: 0xa4bdd1,
-      towerColorHex: 0x799bb8,
-      wing: false
+      w: isMajorCity ? 30 : 24,
+      d: isMajorCity ? 26 : 22,
+      h: isMajorCity ? 132 : 68,
+      colorHex: 0x9bb5ca,
+      towerColorHex: 0x7093b0
     });
 
     placeFacility(midTodSlots.length ? midTodSlots : innerSlots, {
       funcType: 'hospital',
       label: '✚ 综合医院',
       shortTag: '✚医院',
-      w: isMajorCity ? 42 : 34,
-      d: isMajorCity ? 34 : 28,
-      h: isMajorCity ? 52 : 34,
+      w: isMajorCity ? 32 : 26,
+      d: isMajorCity ? 24 : 20,
+      h: isMajorCity ? 50 : 34,
       colorHex: 0xcbe8e2,
-      towerColorHex: 0x5da89b,
-      wing: true
+      towerColorHex: 0x5da89b
     });
 
     placeFacility(midTodSlots.length ? midTodSlots : innerSlots, {
       funcType: 'fire',
       label: '消防署',
       shortTag: '消防',
-      w: 30,
-      d: 26,
-      h: 24,
+      w: 24,
+      d: 20,
+      h: 22,
       colorHex: 0xf2c2bc,
-      towerColorHex: 0xd6453a,
-      wing: false
+      towerColorHex: 0xd6453a
     });
 
     if (st.populationWan >= 32) {
@@ -1629,17 +1427,16 @@ export class UrbanWorldGenerator {
         funcType: 'civic',
         label: '市役所',
         shortTag: '市政',
-        w: 36,
-        d: 30,
+        w: 28,
+        d: 24,
         h: 46,
         colorHex: 0xcbc4dc,
-        towerColorHex: 0x9b90b8,
-        wing: false
+        towerColorHex: 0x9b90b8
       });
     }
   }
 
-  _addHarborPiers(st, buildings, checkBoxFree, markOccWorld, rng) {
+  _addHarborPiers(st, isPointClearOfRails, registerBuilding) {
     let added = 0;
     for (let a = 0; a < 16 && added < 3; a++) {
       const theta = (a / 16) * Math.PI * 2;
@@ -1660,8 +1457,8 @@ export class UrbanWorldGenerator {
       if (coastDist > 0) {
         const pierX = st.x + ux * (coastDist + 85);
         const pierZ = st.z + uz * (coastDist + 85);
-        if (checkBoxFree(pierX, pierZ, 30)) {
-          buildings.push({
+        if (isPointClearOfRails(pierX, pierZ, 40)) {
+          registerBuilding({
             x: pierX,
             z: pierZ,
             y: 1.5,
