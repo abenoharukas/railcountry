@@ -1,6 +1,7 @@
 import { TerrainSystem } from './core/terrain.js';
 import { RailwayAutoPlanner, TRACK_SPECS } from './core/planner.js';
 import { UrbanRailPlanner } from './core/metro.js';
+import { applyUrbanViaductsAndGradeSeparation } from './core/gradeSeparation.js';
 import { UrbanWorldGenerator } from './core/urban.js';
 import { RailwayScene } from './scene/RailwayScene.js';
 import { ElevationChart } from './ui/ElevationChart.js';
@@ -321,6 +322,10 @@ class RailCountryApp {
     // Plan Tokyo 23-ward style intra-city loops, subways, streetcars & 2.5km suburban railway towns
     this.urbanRailData = this.urbanRailPlanner.planAllCities(this.stations, this.lines);
 
+    // Elevate urban-core railways onto viaducts, descend to ground in rural stretches, and grade-separate all crossings
+    applyUrbanViaductsAndGradeSeparation(this.terrain, this.stations, this.lines, this.urbanRailData);
+    this.summary = this.planner._computeNetworkSummary(this.lines, this.stations);
+
     // Generate cities, 1km TOD station neighborhoods, intercity highways & forests respecting all rail corridors!
     this.urbanData = this.urbanGen.generate(this.stations, this.lines, this.urbanRailData);
 
@@ -479,6 +484,7 @@ class RailCountryApp {
 
     if (replanned) {
       this.lines[idx] = replanned;
+      applyUrbanViaductsAndGradeSeparation(this.terrain, this.stations, this.lines, this.urbanRailData);
       this.summary = this.planner._computeNetworkSummary(this.lines, this.stations);
       this.scene.setNetwork(this.stations, this.lines, { animateConstruction: false });
       this._renderLedgerUI();

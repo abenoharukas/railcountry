@@ -10,6 +10,7 @@
 
 import { createRNG } from './noise.js';
 import { PlanarRoadGraph, segToSegDist } from './roadGraph.js';
+import { computeLinePassingZones, PASSING_TURNOUT_HALF_M } from './trains.js';
 
 function buildConvexPlazaPolygon(cx, cz, rawPoints) {
   // Deduplicate input points within 5m
@@ -448,12 +449,17 @@ export class UrbanWorldGenerator {
 
     // 3. Reserve ALL Intercity Railways (non-tunnel) & ALL Urban Railways (loop, metro, coastal, tram)
     for (const line of railwayLines) {
-      const coarseHalfM = line.trackSpec.trackCount === 4 ? 30 : line.trackSpec.trackCount === 2 ? 22 : 16;
-      const exactHalfM = line.trackSpec.trackCount === 4 ? 14.5 : line.trackSpec.trackCount === 2 ? 10.5 : 8.0;
+      const tc = line.trackSpec.trackCount;
+      const coarseHalfM = tc === 4 ? 30 : tc === 2 ? 22 : 16;
+      const baseExactHalfM = tc === 4 ? 15.5 : tc === 2 ? 10.5 : 8.0;
+      const passingZones = tc === 2 ? computeLinePassingZones(line, railwayLines) : [];
       for (let i = 0; i < line.stakes.length - 1; i++) {
         const a = line.stakes[i];
         const b = line.stakes[i + 1];
-        markGlobalSeg(a.x, a.z, b.x, b.z, coarseHalfM, 1);
+        const midDist = ((a.distM || 0) + (b.distM || 0)) * 0.5;
+        const inPassingZone = passingZones.some((z) => Math.abs(midDist - z.distM) <= PASSING_TURNOUT_HALF_M);
+        const exactHalfM = inPassingZone ? 15.5 : baseExactHalfM;
+        markGlobalSeg(a.x, a.z, b.x, b.z, inPassingZone ? 28 : coarseHalfM, 1);
         if (a.struct !== 'tunnel' || b.struct !== 'tunnel') {
           registerRailSeg(a.x, a.z, b.x, b.z, exactHalfM, line.id || 'intercity');
         }
@@ -685,11 +691,17 @@ export class UrbanWorldGenerator {
 
         matchedLineCount++;
         const tc = line.trackSpec?.trackCount || 2;
-        const baseLenM = isMain ? (isHub ? 94 : isMajor ? 78 : 64) : 40;
+        const hasFourTracksAtStation = tc === 4 || tc === 2;
+        const baseLenM = isMain ? (isHub ? 94 : isMajor ? 78 : 64) : 44;
         const baseWidthM =
-          (isMain ? (tc === 4 ? 34 : tc === 2 ? 26 : 20) : (tc === 4 ? 25 : 18.5)) +
+          (isMain ? (hasFourTracksAtStation ? 34 : 20) : (hasFourTracksAtStation ? 25 : 18.5)) +
           Math.min(7.0, Math.max(0, hit.bestD - 1.0) * 1.85);
-        const isElev = line.stakes[hit.bestI]?.struct === 'bridge' || line.stakes[hit.bestI + 1]?.struct === 'bridge';
+        const sHit0 = line.stakes[hit.bestI];
+        const sHit1 = line.stakes[Math.min(line.stakes.length - 1, hit.bestI + 1)];
+        const hitDesignY = (sHit0?.designY ?? y + 1.6) * (1 - hit.bestT) + (sHit1?.designY ?? y + 1.6) * hit.bestT;
+        const hitTerrY = (sHit0?.terrainY ?? y) * (1 - hit.bestT) + (sHit1?.terrainY ?? y) * hit.bestT;
+        const railRelElevM = Math.max(1.2, hitDesignY - hitTerrY);
+        const isElev = railRelElevM >= 3.6 || sHit0?.struct === 'bridge' || sHit1?.struct === 'bridge';
 
         let fwdArm = null;
         let bwdArm = null;
@@ -700,6 +712,7 @@ export class UrbanWorldGenerator {
             lenM: Math.max(22, Math.min(baseLenM, pFwd.moved)),
             widthM: baseWidthM,
             isElevated: isElev,
+            railRelElevM,
             isIntercity: true
           };
           rawArms.push(fwdArm);
@@ -711,6 +724,7 @@ export class UrbanWorldGenerator {
             lenM: Math.max(22, Math.min(baseLenM, pBwd.moved)),
             widthM: baseWidthM,
             isElevated: isElev,
+            railRelElevM,
             isIntercity: true
           };
           rawArms.push(bwdArm);
@@ -723,6 +737,7 @@ export class UrbanWorldGenerator {
             lenM: baseLenM * 0.86,
             widthM: baseWidthM,
             isElevated: isElev,
+            railRelElevM,
             isIntercity: true
           });
         }
@@ -733,8 +748,8 @@ export class UrbanWorldGenerator {
         const baseLenM = isHub ? 94 : isMajor ? 78 : 64;
         const baseWM = isHub ? 34 : isMajor ? 28 : 22;
         rawArms.push(
-          { angle: fallbackAngle, lenM: baseLenM, widthM: baseWM, isElevated: false, isIntercity: true },
-          { angle: fallbackAngle + Math.PI, lenM: baseLenM, widthM: baseWM, isElevated: false, isIntercity: true }
+          { angle: fallbackAngle, lenM: baseLenM, widthM: baseWM, isElevated: true, railRelElevM: 8.0, isIntercity: true },
+          { angle: fallbackAngle + Math.PI, lenM: baseLenM, widthM: baseWM, isElevated: true, railRelElevM: 8.0, isIntercity: true }
         );
       }
 
@@ -748,8 +763,12 @@ export class UrbanWorldGenerator {
 
         matchedLineCount++;
         const code = uLine.spec?.code || 'urban_metro';
-        const isLoopElev = code === 'urban_loop';
-        const isElev = isLoopElev || uLine.stakes[hit.bestI]?.struct === 'bridge';
+        const sHit0 = uLine.stakes[hit.bestI];
+        const sHit1 = uLine.stakes[Math.min(uLine.stakes.length - 1, hit.bestI + 1)];
+        const hitDesignY = (sHit0?.designY ?? y + 1.2) * (1 - hit.bestT) + (sHit1?.designY ?? y + 1.2) * hit.bestT;
+        const hitTerrY = (sHit0?.terrainY ?? y) * (1 - hit.bestT) + (sHit1?.terrainY ?? y) * hit.bestT;
+        const railRelElevM = Math.max(0.8, hitDesignY - hitTerrY);
+        const isElev = code === 'urban_loop' || railRelElevM >= 3.6 || sHit0?.struct === 'bridge';
         const baseLenM = isMain
           ? (isHub ? 66 : isMajor ? 56 : 46)
           : (isTransfer || tier === 'subcenter' ? 35 : tier === 'commuter_town' ? 36 : tier === 'ward' ? 28 : 18);
@@ -766,6 +785,7 @@ export class UrbanWorldGenerator {
             lenM: Math.max(18, Math.min(baseLenM, pFwd.moved)),
             widthM: baseWidthM,
             isElevated: isElev,
+            railRelElevM,
             isIntercity: false
           };
           rawArms.push(fwdArm);
@@ -777,6 +797,7 @@ export class UrbanWorldGenerator {
             lenM: Math.max(18, Math.min(baseLenM, pBwd.moved)),
             widthM: baseWidthM,
             isElevated: isElev,
+            railRelElevM,
             isIntercity: false
           };
           rawArms.push(bwdArm);
@@ -789,6 +810,7 @@ export class UrbanWorldGenerator {
             lenM: Math.max(15, baseLenM * 0.52),
             widthM: baseWidthM,
             isElevated: isElev,
+            railRelElevM,
             isIntercity: false
           });
         }
@@ -798,8 +820,8 @@ export class UrbanWorldGenerator {
         const defLen = tier === 'tram_stop' ? 19 : 29;
         const defW = tier === 'tram_stop' ? 12.5 : 16.0;
         rawArms.push(
-          { angle: fallbackAngle, lenM: defLen, widthM: defW, isElevated: false, isIntercity: false },
-          { angle: fallbackAngle + Math.PI, lenM: defLen, widthM: defW, isElevated: false, isIntercity: false }
+          { angle: fallbackAngle, lenM: defLen, widthM: defW, isElevated: false, railRelElevM: 1.2, isIntercity: false },
+          { angle: fallbackAngle + Math.PI, lenM: defLen, widthM: defW, isElevated: false, railRelElevM: 1.2, isIntercity: false }
         );
       }
 
@@ -830,6 +852,7 @@ export class UrbanWorldGenerator {
           hitCluster.widthM = Math.min(44, Math.max(hitCluster.widthM, cand.widthM) + spreadM + 4.8);
           hitCluster.lenM = Math.max(hitCluster.lenM, cand.lenM);
           hitCluster.isElevated = hitCluster.isElevated || cand.isElevated;
+          hitCluster.railRelElevM = Math.max(hitCluster.railRelElevM ?? 1.2, cand.railRelElevM ?? 1.2);
           hitCluster.isIntercity = hitCluster.isIntercity || cand.isIntercity;
         } else {
           mergedArms.push({ ...cand });
@@ -838,6 +861,7 @@ export class UrbanWorldGenerator {
       mergedArms.sort((a, b) => a.angle - b.angle);
 
       const hasElevated = mergedArms.some((a) => a.isElevated);
+      const maxRailRelElevM = mergedArms.reduce((mx, a) => Math.max(mx, a.railRelElevM ?? 1.2), 1.2);
       const isMultiCorridor = Boolean(isTransfer || matchedLineCount >= 2 || mergedArms.length >= 3);
 
       // Deterministic per-station architectural style (~82% flat-roofed boxes, ~11% simple pitched, ~7% heritage European!)
@@ -941,6 +965,7 @@ export class UrbanWorldGenerator {
         isTransfer,
         isMultiCorridor,
         hasElevated,
+        maxRailRelElevM,
         stationStyle,
         crossingPlan,
         arms: mergedArms,

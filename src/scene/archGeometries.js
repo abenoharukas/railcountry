@@ -369,7 +369,8 @@ export function buildMultiTrackStationComplexGeometry(
   stationComplexes,
   sampleTerrainY,
   worldScale,
-  bldgHScale
+  bldgHScale,
+  elevScale = 0.0128
 ) {
   const posArr = [];
   const normArr = [];
@@ -508,7 +509,17 @@ export function buildMultiTrackStationComplexGeometry(
     const isFlatStyle = style === 'flat_box' || style === 'flat_stepped';
     const crossingPlan = sc.crossingPlan || 'x_box'; // 'x_box' | 'joined_fans'
 
-    const clearH = sc.hasElevated ? 0.138 : isMain ? 0.096 : 0.082;
+    let maxRelElevM = Number.isFinite(sc.maxRailRelElevM) ? sc.maxRailRelElevM : 0;
+    for (let ai = 0; ai < arms.length; ai++) {
+      if (Number.isFinite(arms[ai].railRelElevM)) {
+        maxRelElevM = Math.max(maxRelElevM, arms[ai].railRelElevM);
+      }
+    }
+    if (maxRelElevM <= 0) {
+      maxRelElevM = sc.hasElevated ? 8.0 : 1.6;
+    }
+    const baseMinClear = sc.hasElevated ? 0.138 : isMain ? 0.096 : 0.082;
+    const clearH = Math.max(baseMinClear, (maxRelElevM + 5.2) * elevScale);
     const ySoffit = maxGroundY + clearH;
     const boxBodyH = (isMain ? 5.2 : isMultiCorridor ? 4.2 : 3.5) * bldgHScale;
     const yBoxTop = ySoffit + boxBodyH;
@@ -517,21 +528,43 @@ export function buildMultiTrackStationComplexGeometry(
     roofColorTmp.setHex(sc.roofColorHex || 0xd6dde4);
     crownRoofCol.setHex(sc.crownColorHex || sc.roofColorHex || 0xd6dde4);
 
-    // Helper: check if world-unit point (px, pz) is outside every railway arm's central train throat
-    // so clean solid box side-walls can drop to ground without ever blocking a crossing track!
-    const isClearOfAllTrackThroats = (px, pz) => {
+    // Helper: check if world-unit point (px, pz) spanning vertical interval [yBot, yTop] is outside
+    // every OTHER railway arm's 3D train clearance throat so solid walls drop cleanly to ground
+    // without ever blocking a crossing track on any level!
+    const isClearOfAllTrackThroats = (px, pz, skipArmIdx = -1, yBot = -Infinity, yTop = Infinity) => {
       const dx = px - cx;
       const dz = pz - cz;
+      const skipArm = skipArmIdx >= 0 ? arms[skipArmIdx] : null;
+      const skipUx = skipArm ? Math.sin(skipArm.angle) : 0;
+      const skipUz = skipArm ? Math.cos(skipArm.angle) : 0;
+      const skipRelM = skipArm && Number.isFinite(skipArm.railRelElevM)
+        ? skipArm.railRelElevM
+        : (sc.hasElevated ? 8.0 : 1.6);
+
       for (let k = 0; k < arms.length; k++) {
+        if (k === skipArmIdx) continue;
         const ak = arms[k];
         const ukx = Math.sin(ak.angle);
         const ukz = Math.cos(ak.angle);
+        const akRelM = Number.isFinite(ak.railRelElevM) ? ak.railRelElevM : (sc.hasElevated ? 8.0 : 1.6);
+
+        // Skip collinear opposing arm belonging to the exact same track corridor & elevation
+        if (skipArm && Math.abs(ukx * skipUx + ukz * skipUz) > 0.96 && Math.abs(akRelM - skipRelM) < 2.5) {
+          continue;
+        }
+
+        // Skip if vertical intervals do not overlap this arm's train envelope
+        const akDeckY = maxGroundY + (akRelM - 0.8) * elevScale;
+        const akTopY = maxGroundY + (akRelM + 4.4) * elevScale;
+        if (yTop <= akDeckY || yBot >= akTopY) continue;
+
         const rkx = Math.cos(ak.angle);
         const rkz = -Math.sin(ak.angle);
         const alongU = dx * ukx + dz * ukz;
         const latU = Math.abs(dx * rkx + dz * rkz);
-        const throatHalfU = ak.widthM * 0.36 * worldScale;
-        if (alongU > -0.04 && alongU < (ak.lenM + 3.0) * worldScale && latU < throatHalfU) {
+        // Exact inner train running throat (44% of station arm width, never wider than the arm's own walls!)
+        const throatHalfU = ak.widthM * 0.44 * worldScale;
+        if (alongU > -0.02 && alongU < (ak.lenM + 2.5) * worldScale && latU < throatHalfU) {
           return false;
         }
       }
@@ -551,37 +584,61 @@ export function buildMultiTrackStationComplexGeometry(
       // Micro-epsilon (0.35mm equivalent) completely eliminates coplanar GPU Z-fighting where flat X-wings cross!
       const yEps = ai * 0.00038;
 
-      // 1a. Solid clean box side-apron walls dropping to ground wherever clear of crossing track portals!
-      const wallThicknessU = 0.85 * worldScale;
-      const segSteps = Math.max(3, Math.ceil(arm.lenM / 8.5));
+      // 1a. Solid clean box side-apron walls:
+      // - Upper enclosure wall always runs from deck level (or ground) up to roof soffit (ySoffit)
+      // - Grounded lower wall / concourse podium drops all the way to terrain (gY) wherever clear of lower crossing tracks!
+      const armRelM = Number.isFinite(arm.railRelElevM) ? arm.railRelElevM : (sc.hasElevated ? 8.0 : 1.6);
+      const isElevArm = armRelM >= 3.8;
+      const armDeckBotY = maxGroundY + Math.max(0.025, (armRelM - 1.5) * elevScale);
+      const wallThicknessU = Math.max(0.85 * worldScale, 0.0085);
+      const segSteps = Math.max(4, Math.ceil(arm.lenM / 7.0));
+
       for (const side of [-1, 1]) {
         const wOuter = side * halfWU;
         const wInner = side * (halfWU - wallThicknessU);
         const w0 = Math.min(wInner, wOuter);
         const w1 = Math.max(wInner, wOuter);
 
-        let runStart = -1;
+        // Pass A: Full-height grounded wall (gY -> ySoffit) wherever clear of ALL other crossing tracks
+        let fullRunStart = -1;
+        // Pass B: Upper-only apron wall (armDeckBotY -> ySoffit) on elevated segments that fly over a lower crossing track
+        let upperRunStart = -1;
+
         for (let s = 0; s <= segSteps; s++) {
           const d0U = (s / segSteps) * lenU;
           const d1U = ((s + 1) / segSteps) * lenU;
           const dMidU = (d0U + d1U) * 0.5;
           const mx = cx + ux * dMidU + rx * wOuter;
           const mz = cz + uz * dMidU + rz * wOuter;
-          const ok =
-            s < segSteps &&
-            isClearOfAllTrackThroats(cx + ux * d0U + rx * wInner, cz + uz * d0U + rz * wInner) &&
-            isClearOfAllTrackThroats(mx, mz) &&
-            isClearOfAllTrackThroats(cx + ux * d1U + rx * wInner, cz + uz * d1U + rz * wInner);
+          const p0x = cx + ux * d0U + rx * wInner;
+          const p0z = cz + uz * d0U + rz * wInner;
+          const p1x = cx + ux * d1U + rx * wInner;
+          const p1z = cz + uz * d1U + rz * wInner;
+          const segGroundY = Math.max(0.003, sampleTerrainY(mx, mz)) - 0.014;
 
-          if (ok && runStart < 0) {
-            runStart = s;
-          } else if (!ok && runStart >= 0) {
-            const rsU = (runStart / segSteps) * lenU;
+          const fullOk =
+            s < segSteps &&
+            isClearOfAllTrackThroats(p0x, p0z, ai, segGroundY, ySoffit) &&
+            isClearOfAllTrackThroats(mx, mz, ai, segGroundY, ySoffit) &&
+            isClearOfAllTrackThroats(p1x, p1z, ai, segGroundY, ySoffit);
+
+          const upperOnlyOk =
+            !fullOk &&
+            isElevArm &&
+            s < segSteps &&
+            isClearOfAllTrackThroats(p0x, p0z, ai, armDeckBotY, ySoffit) &&
+            isClearOfAllTrackThroats(mx, mz, ai, armDeckBotY, ySoffit) &&
+            isClearOfAllTrackThroats(p1x, p1z, ai, armDeckBotY, ySoffit);
+
+          if (fullOk && fullRunStart < 0) {
+            fullRunStart = s;
+          } else if (!fullOk && fullRunStart >= 0) {
+            const rsU = (fullRunStart / segSteps) * lenU;
             const reU = (s / segSteps) * lenU;
-            if (reU - rsU > 0.025) {
+            if (reU - rsU > 0.018) {
               const smX = cx + ux * ((rsU + reU) * 0.5) + rx * wOuter;
               const smZ = cz + uz * ((rsU + reU) * 0.5) + rz * wOuter;
-              const gY = Math.max(0.003, sampleTerrainY(smX, smZ)) - 0.012;
+              const gY = Math.max(0.003, sampleTerrainY(smX, smZ)) - 0.015;
               if (ySoffit + 0.003 > gY + 0.01) {
                 pushOrientedBox(
                   cx, cz, ux, uz, rx, rz,
@@ -591,7 +648,23 @@ export function buildMultiTrackStationComplexGeometry(
                 );
               }
             }
-            runStart = -1;
+            fullRunStart = -1;
+          }
+
+          if (upperOnlyOk && upperRunStart < 0) {
+            upperRunStart = s;
+          } else if (!upperOnlyOk && upperRunStart >= 0) {
+            const rsU = (upperRunStart / segSteps) * lenU;
+            const reU = (s / segSteps) * lenU;
+            if (reU - rsU > 0.018 && ySoffit + 0.003 > armDeckBotY + 0.01) {
+              pushOrientedBox(
+                cx, cz, ux, uz, rx, rz,
+                rsU, reU, w0, w1,
+                armDeckBotY, ySoffit + 0.003,
+                0.0, 0.28, 0.45, wallColorTmp, roofColorTmp, true
+              );
+            }
+            upperRunStart = -1;
           }
         }
       }
@@ -701,11 +774,12 @@ export function buildMultiTrackStationComplexGeometry(
             const s1 = Math.sin(t1);
             const c1 = Math.cos(t1);
 
-            // Drop solid curved outer wall to ground if clear of track portals
+            // Drop solid outer corner concourse wall all the way to ground whenever clear of all track throats!
             const midArcX = cx + outX * rU;
             const midArcZ = cz + outZ * rU;
-            const wallBotY = isClearOfAllTrackThroats(midArcX, midArcZ)
-              ? Math.max(0.003, sampleTerrainY(midArcX, midArcZ)) - 0.012
+            const arcGroundY = Math.max(0.003, sampleTerrainY(midArcX, midArcZ)) - 0.015;
+            const wallBotY = isClearOfAllTrackThroats(midArcX, midArcZ, -1, arcGroundY, fanSoffitY)
+              ? arcGroundY
               : fanSoffitY;
 
             const pBot0 = [cx + s0 * rU, wallBotY, cz + c0 * rU];
@@ -739,13 +813,20 @@ export function buildMultiTrackStationComplexGeometry(
             const s1 = Math.sin(t1);
             const c1 = Math.cos(t1);
 
-            const pBot0 = [cx + s0 * rU, fanSoffitY, cz + c0 * rU];
-            const pBot1 = [cx + s1 * rU, fanSoffitY, cz + c1 * rU];
+            const midArcX = cx + outX * rU;
+            const midArcZ = cz + outZ * rU;
+            const arcGroundY = Math.max(0.003, sampleTerrainY(midArcX, midArcZ)) - 0.015;
+            const wallBotY = isClearOfAllTrackThroats(midArcX, midArcZ, -1, arcGroundY, fanSoffitY)
+              ? arcGroundY
+              : fanSoffitY;
+
+            const pBot0 = [cx + s0 * rU, wallBotY, cz + c0 * rU];
+            const pBot1 = [cx + s1 * rU, wallBotY, cz + c1 * rU];
             const pTop0 = [cx + s0 * rU, fanWallTopY, cz + c0 * rU];
             const pTop1 = [cx + s1 * rU, fanWallTopY, cz + c1 * rU];
 
-            pushQuad(pBot0, pBot1, pTop1, pTop0, outX, 0, outZ, 0.0, 0.36, 0.36, 0.74, 0.74, wallColorTmp, roofColorTmp);
-            pushTri(centerSoffit, pBot0, pBot1, 0, -1, 0, 0.25, 0.36, 0.36, 0.36, wallColorTmp, roofColorTmp);
+            pushQuad(pBot0, pBot1, pTop1, pTop0, outX, 0, outZ, 0.0, 0.08, 0.08, 0.74, 0.74, wallColorTmp, roofColorTmp);
+            pushTri(centerSoffit, [cx + s0 * rU, fanSoffitY, cz + c0 * rU], [cx + s1 * rU, fanSoffitY, cz + c1 * rU], 0, -1, 0, 0.25, 0.36, 0.36, 0.36, wallColorTmp, roofColorTmp);
             pushTri(centerApex, pTop0, pTop1, outX * 0.45, 0.9, outZ * 0.45, 1.0, 0.98, 0.76, 0.76, wallColorTmp, roofColorTmp);
           }
         }

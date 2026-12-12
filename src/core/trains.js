@@ -122,16 +122,88 @@ export const TRAIN_CLASSES = {
   }
 };
 
-// Exact throat geometry constants shared 1-to-1 with RailwayScene 2D turnout/crossover renderer
+// Exact throat & 4-track passing-station geometry constants shared 1-to-1 with RailwayScene 3D renderer
 export const THROAT_XOVER_START_M = 175;
 export const THROAT_XOVER_END_M = 365;
 export const SINGLE_PLAT_END_M = 150;
 export const SINGLE_TURNOUT_END_M = 290;
 export const SIDING_HALF_LEN_M = 300; // Matches +-4 stakes * 75m = 300m in RailwayScene
+export const PASSING_PLAT_HALF_M = 130;    // 260m 4-track station platform zone (outer +-1.5 stopping, inner +-0.5 express)
+export const PASSING_TURNOUT_HALF_M = 275; // 145m smooth turnout flare from +-0.5 to +-1.5 on each approach
 
 function smooth01(t) {
   const c = t < 0 ? 0 : t > 1 ? 1 : t;
   return c * c * (3 - 2 * c);
+}
+
+/**
+ * Compute all 4-track passing-loop station zones (2台4线越行站) along a double-track (tc===2) corridor.
+ * Shared 1-to-1 between TrainSimulator (kinematics/routing) and RailwayScene (3D track & platform geometry).
+ * @param {object} line
+ * @param {Array} allLines
+ * @returns {Array<{distM: number, kind: 'start'|'end'|'mid', stationId: string, stationName: string}>}
+ */
+export function computeLinePassingZones(line, allLines = []) {
+  if (!line || !line.stakes || line.stakes.length < 5) return [];
+  if (line.trackSpec?.trackCount !== 2) return [];
+  const totalM = line.stakes[line.stakes.length - 1].distM;
+  if (totalM < 800) return [];
+
+  const zones = [];
+
+  const hasOppositeThroat = (stationId, ownThroatSign) => {
+    for (let i = 0; i < allLines.length; i++) {
+      const other = allLines[i];
+      if (!other || other === line || !other.stakes || other.stakes.length < 5) continue;
+      if (other.fromStation?.id === stationId && other.throatSignA !== ownThroatSign) return true;
+      if (other.toStation?.id === stationId && other.throatSignB !== ownThroatSign) return true;
+    }
+    return false;
+  };
+
+  if (line.fromStation && hasOppositeThroat(line.fromStation.id, line.throatSignA)) {
+    const midS = line.stakes[Math.min(line.stakes.length - 1, 2)];
+    if (!midS || midS.struct !== 'tunnel') {
+      zones.push({
+        distM: 0,
+        kind: 'start',
+        stationId: line.fromStation.id,
+        stationName: line.fromStation.name
+      });
+    }
+  }
+
+  if (line.toStation && hasOppositeThroat(line.toStation.id, line.throatSignB)) {
+    const midE = line.stakes[Math.max(0, line.stakes.length - 3)];
+    if (!midE || midE.struct !== 'tunnel') {
+      zones.push({
+        distM: totalM,
+        kind: 'end',
+        stationId: line.toStation.id,
+        stationName: line.toStation.name
+      });
+    }
+  }
+
+  if (line.commuterStops && line.commuterStops.length > 0) {
+    for (const cs of line.commuterStops) {
+      if (cs.distM <= 320 || cs.distM >= totalM - 320) continue;
+      const approxIdx = Math.min(
+        line.stakes.length - 1,
+        Math.max(0, Math.round((cs.distM / totalM) * (line.stakes.length - 1)))
+      );
+      if (line.stakes[approxIdx]?.struct === 'tunnel') continue;
+      zones.push({
+        distM: cs.distM,
+        kind: 'mid',
+        stationId: cs.id,
+        stationName: cs.name
+      });
+    }
+  }
+
+  zones.sort((a, b) => a.distM - b.distM);
+  return zones;
 }
 
 export class TrainSimulator {
@@ -336,6 +408,9 @@ export class TrainSimulator {
    */
   buildFleet(lines, urbanLines = []) {
     this.trains = [];
+    for (const l of lines) {
+      l._passingZones = computeLinePassingZones(l, lines);
+    }
     this.routes = this._buildThroughRoutes(lines);
     let serialNum = 101;
 
@@ -355,6 +430,7 @@ export class TrainSimulator {
         const centerS = Math.max(420, Math.min(totalM - 420, phase * totalM));
 
         const stopIndices = this._buildStopSchedule(route, cls);
+        const stopStationIds = new Set(stopIndices.map(si => route.stations[si].id));
         const nextStopIdx = this._findNextStopIndex(route, stopIndices, centerS, routeDir);
         const legInfo = this._locateLeg(route, centerS);
 
@@ -370,6 +446,7 @@ export class TrainSimulator {
           centerS,
           visualHalfSpanM: 60,
           stopIndices,
+          stopStationIds,
           nextStopIdx,
           turnback: null,   // Active physical throat crossover state right after terminal cab reversal
           // Corridor-level synced properties for UI & block signaling
@@ -400,11 +477,12 @@ export class TrainSimulator {
       );
 
       if (maxTc === 4) {
-        // Quadruple-track trunk route: Inner fast G trains (0.5) + Outer slow D/Freight trains (1.5)
+        // Quadruple-track trunk route: Inner through tracks (0.5) for non-stop express G & freight H;
+        // Outer platform tracks (1.5) for all-stops intercity D
         addRouteTrain('express_emu', 0.5, +1, 0.16, '快线贯通特快');
         addRouteTrain('express_emu', 0.5, -1, 0.74, '快线贯通特快');
         addRouteTrain('intercity', 1.5, +1, 0.46, '慢线站站停');
-        addRouteTrain('freight', 1.5, -1, 0.34, '干线重载货列');
+        addRouteTrain('freight', 0.5, -1, 0.34, '干线重载货列');
 
         if (totalM >= 34000) {
           addRouteTrain('express_emu', 0.5, +1, 0.66, '快线贯通特快');
@@ -412,7 +490,7 @@ export class TrainSimulator {
         }
         if (totalM >= 58000) {
           addRouteTrain('express_emu', 0.5, -1, 0.24, '快线贯通特快');
-          addRouteTrain('freight', 1.5, +1, 0.88, '干线重载货列');
+          addRouteTrain('freight', 0.5, +1, 0.88, '干线重载货列');
         }
       } else if (maxTc === 2 && minTc >= 2) {
         // Pure Double-track regional route
@@ -555,18 +633,51 @@ export class TrainSimulator {
     }
   }
 
+  _stationHasFourTrackPassing(route, stationIdx) {
+    const sVal = route.stationS[stationIdx];
+    const st = route.stations[stationIdx];
+    const { legIdx, leg, sInLeg } = this._locateLeg(route, sVal);
+    // Intermediate commuter town inside a leg
+    if (sInLeg > 100 && sInLeg < leg.lengthM - 100) {
+      if (leg.trackCount === 4) return true;
+      if (leg.trackCount === 2 && leg.line._passingZones) {
+        return leg.line._passingZones.some(z => z.stationId === st.id);
+      }
+      return false;
+    }
+    // Boundary station between two legs: must have 4 tracks (tc===4 or tc===2 passing zone) on BOTH sides
+    const prevLeg = sInLeg <= 100 ? route.legs[legIdx - 1] : leg;
+    const nextLeg = sInLeg <= 100 ? leg : route.legs[legIdx + 1];
+    const legSupports4 = l => {
+      if (!l) return true;
+      if (l.trackCount === 4) return true;
+      if (l.trackCount === 2 && l.line._passingZones) {
+        return l.line._passingZones.some(z => z.stationId === st.id);
+      }
+      return false;
+    };
+    return legSupports4(prevLeg) && legSupports4(nextLeg);
+  }
+
   _buildStopSchedule(route, cls) {
     const lastIdx = route.stations.length - 1;
     if (cls.isFreight) {
-      // Heavy freight runs non-stop between route terminals (except signal/passing waits)
-      return [0, lastIdx];
+      // Heavy freight skips ONLY intermediate stations that have 4-track passing lines (越行线)
+      const stops = [0];
+      for (let i = 1; i < lastIdx; i++) {
+        if (!this._stationHasFourTrackPassing(route, i)) {
+          stops.push(i);
+        }
+      }
+      stops.push(lastIdx);
+      return stops;
     }
     if (cls.expressSkipMinor && route.stations.length >= 3) {
-      // Express G-trains stop ONLY at terminals & prime hubs, overtaking commuter D-trains at 2.4km towns!
+      // Express G-trains stop at terminals, prime hubs, and any station lacking 4-track passing lines
       const stops = [0];
       for (let i = 1; i < lastIdx; i++) {
         const st = route.stations[i];
-        if (st.tier === '特等枢纽' || st.tier === '一等干线站') {
+        if (st.tier === '特等枢纽' || st.tier === '一等干线站' || !this._stationHasFourTrackPassing(route, i)) {
           stops.push(i);
         }
       }
@@ -660,7 +771,27 @@ export class TrainSimulator {
         return 0.0;
       }
     } else if (tc === 2) {
-      return baseSign * 0.5;
+      // At 4-track passing stations (2台4线越行站): stopping trains diverge onto outer platform tracks (+-1.5),
+      // while non-stop express/freight trains stay straight on inner express through-tracks (+-0.5)!
+      let absLane = 0.5;
+      const zones = leg.line._passingZones;
+      if (zones && zones.length > 0 && tr.stopStationIds) {
+        for (let zi = 0; zi < zones.length; zi++) {
+          const z = zones[zi];
+          if (!tr.stopStationIds.has(z.stationId)) continue;
+          const dZone = Math.abs(lineDistM - z.distM);
+          if (dZone < PASSING_TURNOUT_HALF_M) {
+            if (dZone <= PASSING_PLAT_HALF_M) {
+              absLane = 1.5;
+              break;
+            }
+            const u = (dZone - PASSING_PLAT_HALF_M) / (PASSING_TURNOUT_HALF_M - PASSING_PLAT_HALF_M);
+            const flareLane = 1.5 - 1.0 * smooth01(u);
+            if (flareLane > absLane) absLane = flareLane;
+          }
+        }
+      }
+      return baseSign * absLane;
     } else {
       if (tr.preferredAbsLane <= 0.5) {
         return baseSign * 0.5;
@@ -668,8 +799,9 @@ export class TrainSimulator {
       let absLane = 1.5;
       const dStart = Math.max(0, sInLeg);
       const dEnd = Math.max(0, leg.lengthM - sInLeg);
-      const taperAtStart = legIdx === 0 || route.legs[legIdx - 1].trackCount < 4;
-      const taperAtEnd = legIdx === route.legs.length - 1 || route.legs[legIdx + 1].trackCount < 4;
+      // Only taper 4-track outer rails when meeting a single-track branch (tc===1); tc===2 stations now flare to 4 tracks!
+      const taperAtStart = legIdx > 0 && route.legs[legIdx - 1].trackCount < 2;
+      const taperAtEnd = legIdx < route.legs.length - 1 && route.legs[legIdx + 1].trackCount < 2;
 
       if (taperAtStart && dStart < THROAT_XOVER_END_M) {
         const u = (dStart - THROAT_XOVER_START_M) / (THROAT_XOVER_END_M - THROAT_XOVER_START_M);
@@ -1004,8 +1136,19 @@ export class TrainSimulator {
       this._syncCorridorState(tr);
 
       // 5. Live operational telemetry text
+      let bypassName = '';
+      if (legInfo.leg.line._passingZones && tr.stopStationIds) {
+        for (const z of legInfo.leg.line._passingZones) {
+          if (!tr.stopStationIds.has(z.stationId) && Math.abs(legInfo.lineDistM - z.distM) < PASSING_TURNOUT_HALF_M) {
+            bypassName = z.stationName;
+            break;
+          }
+        }
+      }
       if (statusOverride) {
         tr.statusText = statusOverride;
+      } else if (bypassName) {
+        tr.statusText = `越行通过 ${bypassName}`;
       } else if (tr.turnback) {
         tr.statusText = '咽喉渡线转轨中';
       } else if (tr.inTunnel) {
