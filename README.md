@@ -2,6 +2,8 @@
 
 3D procedural Japanese-style railway & urban auto-planning sandbox with Google Earth navigation, built with Vite and Three.js. Generates bay, strait, and mountain-valley 3D terrains, solves civil-engineering intercity alignments and intra-city/coastal transit networks, builds polycentric 1km 3-ring 3D TOD cities, and simulates live 3D multi-corridor trains across viaducts and mountain tunnels.
 
+![RailCountry screenshot](docs/screenshot.png)
+
 ## Quick Start
 
 ```bash

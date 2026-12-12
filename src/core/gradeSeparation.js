@@ -154,11 +154,38 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
   // PHASE A: Urban-Center Viaduct Elevation & Rural Ground-Level Descent
   // =========================================================================
 
-  // 1. Lock a shared elevated viaduct deck height for every primary intercity station
+  // 1. Lock a fixed, low, realistic deck height for every primary intercity station (NEVER ratchets upward!)
+  // Sample max terrain within the 155m station footprint so street-level trams (+0.8m) always clear >= 6.8m underneath.
   const stationIntercityY = new Map();
   for (const st of stations) {
-    const h = terrain.sampleElevationWorld(st.x, st.z);
-    const deckY = Math.max(9.5, h + 8.0);
+    let maxH = terrain.sampleElevationWorld(st.x, st.z);
+    for (const line of railwayLines) {
+      const stakes = line.stakes;
+      if (!stakes || stakes.length < 2) continue;
+      const totalM = stakes[stakes.length - 1].distM || 0;
+      if (line.fromStation?.id === st.id) {
+        for (let k = 0; k < stakes.length && stakes[k].distM <= 155; k++) {
+          const sh = stakes[k].terrainY ?? terrain.sampleElevationWorld(stakes[k].x, stakes[k].z);
+          if (sh > maxH) maxH = sh;
+        }
+      }
+      if (line.toStation?.id === st.id) {
+        for (let k = stakes.length - 1; k >= 0 && totalM - stakes[k].distM <= 155; k--) {
+          const sh = stakes[k].terrainY ?? terrain.sampleElevationWorld(stakes[k].x, stakes[k].z);
+          if (sh > maxH) maxH = sh;
+        }
+      }
+    }
+    for (const ul of urbanLines) {
+      if ((ul.spec?.code || '') !== 'urban_tram' || !ul.stakes) continue;
+      for (const s of ul.stakes) {
+        if (Math.hypot(s.x - st.x, s.z - st.z) <= 165) {
+          const sh = s.terrainY ?? terrain.sampleElevationWorld(s.x, s.z);
+          if (sh > maxH) maxH = sh;
+        }
+      }
+    }
+    const deckY = Math.max(8.8, maxH + 7.8);
     stationIntercityY.set(st.id, deckY);
     st.intercityDesignY = deckY;
   }
@@ -193,21 +220,23 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
       }
     }
 
-    // Pin exact station endpoints so all intercity lines meeting at a hub share 0.000m step
-    if (line.fromStation && stationIntercityY.has(line.fromStation.id)) {
-      const y0 = stationIntercityY.get(line.fromStation.id);
-      targetY[0] = y0;
-      minFloorY[0] = y0;
-    }
-    if (line.toStation && stationIntercityY.has(line.toStation.id)) {
-      const y1 = stationIntercityY.get(line.toStation.id);
-      targetY[n - 1] = y1;
-      minFloorY[n - 1] = y1;
-    }
-
-    // Grade-smooth transitions (intercity viaduct ramp <= 24‰) while preserving urban decks & water bridges
+    // Pin exact station platform zones (<= 155m) so all intercity lines meeting at a hub are dead-flat 0‰
+    const totalLineM = stakes[n - 1].distM || 0;
+    const IC_STATION_FLAT_M = 155;
     const pinStartY = line.fromStation && stationIntercityY.has(line.fromStation.id) ? stationIntercityY.get(line.fromStation.id) : null;
     const pinEndY = line.toStation && stationIntercityY.has(line.toStation.id) ? stationIntercityY.get(line.toStation.id) : null;
+    for (let i = 0; i < n; i++) {
+      if (pinStartY !== null && stakes[i].distM <= IC_STATION_FLAT_M) {
+        targetY[i] = pinStartY;
+        minFloorY[i] = pinStartY;
+      }
+      if (pinEndY !== null && totalLineM - stakes[i].distM <= IC_STATION_FLAT_M) {
+        targetY[i] = pinEndY;
+        minFloorY[i] = pinEndY;
+      }
+    }
+
+    // Grade-smooth transitions (intercity viaduct ramp <= 24‰) while preserving flat station plateaus & water bridges
     const maxSlope = Math.max(0.022, (line.trackSpec?.maxGradePermille || 18) / 1000 * 1.25);
     const y = new Float32Array(targetY);
     for (let pass = 0; pass < 6; pass++) {
@@ -230,8 +259,10 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
           y[i] = Math.max(minFloorY[i], y[i + 1] + maxSlope * ds);
         }
       }
-      if (pinStartY !== null) y[0] = pinStartY;
-      if (pinEndY !== null) y[n - 1] = pinEndY;
+      for (let i = 0; i < n; i++) {
+        if (pinStartY !== null && stakes[i].distM <= IC_STATION_FLAT_M) y[i] = pinStartY;
+        if (pinEndY !== null && totalLineM - stakes[i].distM <= IC_STATION_FLAT_M) y[i] = pinEndY;
+      }
     }
 
     for (let i = 0; i < n; i++) {
@@ -239,12 +270,30 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
     }
   }
 
-  // 3. Urban lines: urban_tram ground (+0.8m); urban_loop elevated (+8.0m); metro & coastal elevated in cities, ground outside!
+  // 3. Urban lines: urban_tram ground (+0.8m); urban_loop & coastal elevated (+8.0m, max 2 levels above ground);
+  //    urban_metro runs UNDERGROUND (-13m / -21m / -29m per trunk) inside city cores so stations NEVER stack 3-5 levels into the sky!
+  const metroSubDepthById = new Map();
+  const metroCountByCity = new Map();
+  const urbanOrdered = [...urbanLines].sort((a, b) => Number(Boolean(a.isBranch)) - Number(Boolean(b.isBranch)));
+  for (const ul of urbanOrdered) {
+    const code = ul.spec?.code || 'urban_metro';
+    if (code !== 'urban_metro') continue;
+    if (ul.isBranch && ul.parentLineId && metroSubDepthById.has(ul.parentLineId)) {
+      metroSubDepthById.set(ul.id, metroSubDepthById.get(ul.parentLineId));
+    } else {
+      const cid = ul.cityId || 'default';
+      const idx = metroCountByCity.get(cid) || 0;
+      metroCountByCity.set(cid, idx + 1);
+      metroSubDepthById.set(ul.id, 13.0 + idx * 8.0);
+    }
+  }
+
   for (const ul of urbanLines) {
     const stakes = ul.stakes;
     const n = stakes.length;
     if (n < 2) continue;
     const code = ul.spec?.code || 'urban_metro';
+    const subDepth = metroSubDepthById.get(ul.id) || 0;
 
     for (let i = 0; i < n; i++) {
       const s = stakes[i];
@@ -257,11 +306,30 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
         s.designY = Math.max(waterClear, h + 0.8);
       } else if (code === 'urban_loop') {
         s.designY = Math.max(waterClear, h + 8.0);
+      } else if (code === 'urban_metro' && subDepth > 0) {
+        // Subway runs underground at dedicated per-line depth (-12m / -20m / -28m / -36m) everywhere on land
+        // so urban metro lines NEVER stack 3-5 levels into the sky at main hubs OR suburban transfer stations!
+        if (waterClear > -Infinity) {
+          s.designY = Math.max(waterClear, h + 1.1);
+          s.struct = 'bridge';
+        } else {
+          s.designY = h - subDepth;
+          s.struct = 'tunnel';
+        }
       } else {
-        // urban_metro & coastal_rail: elevated viaduct (+8.0m) in urban cores, smooth descent to ground (+1.1m) in remote/suburban areas
-        const uFac = computeUrbanFactor(s.x, s.z, cityZones, 600);
-        const relH = 1.1 + uFac * 6.9;
-        s.designY = Math.max(waterClear, h + relH);
+        // coastal_rail: dips underground (-12.5m) inside dense city-hub cores so hubs NEVER exceed 2 above-ground levels
+        // (Intercity +8m + Urban Loop +15m), while running scenic ground/low-viaduct along the coast!
+        const uFac = computeUrbanFactor(s.x, s.z, cityZones, 420);
+        if (waterClear > -Infinity) {
+          s.designY = Math.max(waterClear, h + 1.1);
+          s.struct = 'bridge';
+        } else if (uFac > 0.35) {
+          const depthT = smoothstep01((uFac - 0.35) / 0.45);
+          s.designY = h + 1.1 - depthT * 13.6;
+          if (h - s.designY > 10.5) s.struct = 'tunnel';
+        } else {
+          s.designY = h + 1.1;
+        }
       }
     }
   }
@@ -855,7 +923,7 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
   // Run up to 5 full sweeps in ascending priority order for TRUE crossings only
   let totalCrossingsSeparated = 0;
 
-  for (let sweep = 0; sweep < 5; sweep++) {
+  for (let sweep = 0; sweep < 6; sweep++) {
     let sweepLifts = 0;
     for (let hiIdx = 0; hiIdx < corridors.length; hiIdx++) {
       const cHi = corridors[hiIdx];
@@ -992,9 +1060,11 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
         const branchPinEnd = cHi.isBranch
           ? (Math.hypot(sHi[nHi - 1].x - cHi.junctionX, sHi[nHi - 1].z - cHi.junctionZ) < Math.hypot(sHi[0].x - cHi.junctionX, sHi[0].z - cHi.junctionZ) ? nHi - 1 : 0)
           : -1;
+        const totalHiM = sHi[nHi - 1].distM;
+        const isICStationZone = i => cHi.kind === 'intercity' && (sHi[i].distM <= 135 || totalHiM - sHi[i].distM <= 135);
         for (let i = 0; i < nHi; i++) {
           let l = Math.max(0, reqFloor[i] - baseY[i]);
-          if (i === branchPinEnd) l = 0;
+          if (i === branchPinEnd || isICStationZone(i)) l = 0;
           reqLift[i] = l;
           lift[i] = l;
         }
@@ -1009,6 +1079,11 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
             if (lift[i] < lift[i + 1] - maxSlope * ds) lift[i] = lift[i + 1] - maxSlope * ds;
           }
           if (branchPinEnd >= 0) lift[branchPinEnd] = 0;
+          if (cHi.kind === 'intercity') {
+            for (let i = 0; i < nHi; i++) {
+              if (isICStationZone(i)) lift[i] = 0;
+            }
+          }
           if (cHi.isLoop && nHi > 2) {
             const wrapL = Math.max(lift[0], lift[nHi - 1]);
             lift[0] = wrapL;
@@ -1055,52 +1130,84 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
         }
       }
     }
-    // Station & Branch Junction Pinning INSIDE the convergence sweep so any pin-induced lift
-    // is automatically re-checked on the next sweep -> 0 steps AND 0 3D overlaps simultaneously!
+    // Fixed Station Plateau Pinning (strictly locked to Phase-A low stationIntercityY — ZERO upward ratcheting!)
     let pinChanged = false;
-    const finalStationY = new Map();
-    for (const line of railwayLines) {
-      const stakes = line.stakes;
-      if (!stakes || stakes.length < 2) continue;
-      if (line.fromStation) {
-        const prev = finalStationY.get(line.fromStation.id) ?? -Infinity;
-        finalStationY.set(line.fromStation.id, Math.max(prev, stakes[0].designY));
-      }
-      if (line.toStation) {
-        const prev = finalStationY.get(line.toStation.id) ?? -Infinity;
-        finalStationY.set(line.toStation.id, Math.max(prev, stakes[stakes.length - 1].designY));
-      }
-    }
-    const stationBlendM = 190;
+    const IC_FLAT_M = 135;
+    const IC_RAMP_M = 320;
     for (const line of railwayLines) {
       const stakes = line.stakes;
       const n = stakes?.length || 0;
       if (n < 2) continue;
       const totalM = stakes[n - 1].distM;
-      if (line.fromStation && finalStationY.has(line.fromStation.id)) {
-        const targetY = finalStationY.get(line.fromStation.id);
-        const delta = targetY - stakes[0].designY;
-        if (Math.abs(delta) > 0.05) {
-          pinChanged = true;
-          for (let k = 0; k < n; k++) {
-            const d = stakes[k].distM;
-            if (d >= stationBlendM) break;
-            stakes[k].designY += delta * (1 - smoothstep01(d / stationBlendM));
-          }
-          stakes[0].designY = targetY;
+      if (line.fromStation && stationIntercityY.has(line.fromStation.id)) {
+        const targetY = stationIntercityY.get(line.fromStation.id);
+        for (let k = 0; k < n; k++) {
+          const d = stakes[k].distM;
+          if (d > IC_FLAT_M) break;
+          if (Math.abs(targetY - stakes[k].designY) > 0.04) pinChanged = true;
+          stakes[k].designY = targetY;
         }
       }
-      if (line.toStation && finalStationY.has(line.toStation.id)) {
-        const targetY = finalStationY.get(line.toStation.id);
-        const delta = targetY - stakes[n - 1].designY;
-        if (Math.abs(delta) > 0.05) {
-          pinChanged = true;
-          for (let k = n - 1; k >= 0; k--) {
-            const d = totalM - stakes[k].distM;
-            if (d >= stationBlendM) break;
-            stakes[k].designY += delta * (1 - smoothstep01(d / stationBlendM));
+      if (line.toStation && stationIntercityY.has(line.toStation.id)) {
+        const targetY = stationIntercityY.get(line.toStation.id);
+        for (let k = n - 1; k >= 0; k--) {
+          const d = totalM - stakes[k].distM;
+          if (d > IC_FLAT_M) break;
+          if (Math.abs(targetY - stakes[k].designY) > 0.04) pinChanged = true;
+          stakes[k].designY = targetY;
+        }
+      }
+      // Flatten 4-track passing/commuter stations (±135m dead-flat, 135..310m smooth ramp)
+      if (line.commuterStops && line.commuterStops.length > 0) {
+        const CS_FLAT_M = 135;
+        const CS_RAMP_M = 310;
+        for (const cs of line.commuterStops) {
+          const cd = cs.distM;
+          if (cd < IC_RAMP_M + 80 || totalM - cd < IC_RAMP_M + 80) continue;
+          let platY = -Infinity;
+          for (let k = 0; k < n; k++) {
+            if (Math.abs(stakes[k].distM - cd) <= CS_FLAT_M && stakes[k].designY > platY) {
+              platY = stakes[k].designY;
+            }
           }
-          stakes[n - 1].designY = targetY;
+          if (!Number.isFinite(platY)) continue;
+          for (let k = 0; k < n; k++) {
+            const dk = Math.abs(stakes[k].distM - cd);
+            if (dk >= CS_RAMP_M) continue;
+            if (stakes[k].distM <= IC_FLAT_M || totalM - stakes[k].distM <= IC_FLAT_M) continue;
+            const w = dk <= CS_FLAT_M ? 1.0 : 1.0 - smoothstep01((dk - CS_FLAT_M) / (CS_RAMP_M - CS_FLAT_M));
+            const nextY = stakes[k].designY + (platY - stakes[k].designY) * w;
+            if (Math.abs(nextY - stakes[k].designY) > 0.04) pinChanged = true;
+            stakes[k].designY = dk <= CS_FLAT_M ? platY : nextY;
+          }
+        }
+      }
+    }
+    // Flatten urban rail stops (±55m dead-flat, 55..140m smooth ramp)
+    for (const ul of urbanLines) {
+      const stakes = ul.stakes;
+      const n = stakes?.length || 0;
+      if (n < 2 || !ul.stops?.length) continue;
+      const isLoop = Boolean(ul.isLoop);
+      const totalM = stakes[n - 1].distM;
+      const U_FLAT_M = 55;
+      const U_RAMP_M = 140;
+      for (const st of ul.stops) {
+        const sd = st.distM;
+        if (ul.isBranch && (sd < 105 || totalM - sd < 105)) continue;
+        let platY = -Infinity;
+        for (let k = 0; k < n; k++) {
+          const dk = arcDist(stakes, isLoop, stakes[k].distM, sd);
+          if (dk <= U_FLAT_M && stakes[k].designY > platY) platY = stakes[k].designY;
+        }
+        if (!Number.isFinite(platY)) continue;
+        for (let k = 0; k < n; k++) {
+          const dk = arcDist(stakes, isLoop, stakes[k].distM, sd);
+          if (dk >= U_RAMP_M) continue;
+          const w = dk <= U_FLAT_M ? 1.0 : 1.0 - smoothstep01((dk - U_FLAT_M) / (U_RAMP_M - U_FLAT_M));
+          const nextY = stakes[k].designY + (platY - stakes[k].designY) * w;
+          if (Math.abs(nextY - stakes[k].designY) > 0.04) pinChanged = true;
+          stakes[k].designY = dk <= U_FLAT_M ? platY : nextY;
         }
       }
     }
@@ -1274,6 +1381,61 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
         if (stakes[i].struct === 'bridge' && stakes[i].designY - stakes[i].terrainY >= 3.6) continue;
         stakes[i].struct = stakes[i - 1].struct;
       }
+    }
+  }
+
+  // 3. Relocate or prune any commuter town stop that ended up on a high valley bridge (> 13.5m above ground)
+  const removedStopIds = new Set();
+  for (const line of railwayLines) {
+    if (!line.commuterStops || line.commuterStops.length === 0) continue;
+    const stakes = line.stakes;
+    const n = stakes?.length || 0;
+    if (n < 4) continue;
+    const totalM = stakes[n - 1].distM;
+    const kept = [];
+    for (const cs of line.commuterStops) {
+      let curIdx = 0;
+      let bestD = Infinity;
+      for (let k = 0; k < n; k++) {
+        const d = Math.abs(stakes[k].distM - cs.distM);
+        if (d < bestD) { bestD = d; curIdx = k; }
+      }
+      const curAbove = stakes[curIdx].designY - stakes[curIdx].terrainY;
+      if (curAbove <= 13.5 && stakes[curIdx].struct !== 'tunnel') {
+        kept.push(cs);
+        continue;
+      }
+      let altIdx = -1;
+      let altDist = Infinity;
+      for (let k = 4; k < n - 4; k++) {
+        const s = stakes[k];
+        if (s.distM < 450 || totalM - s.distM < 450) continue;
+        if (s.struct === 'tunnel') continue;
+        const above = s.designY - s.terrainY;
+        if (above > 11.5 || s.terrainY < 1.5) continue;
+        const d = Math.abs(s.distM - cs.distM);
+        if (d <= 900 && d < altDist) { altDist = d; altIdx = k; }
+      }
+      if (altIdx >= 0) {
+        const ns = stakes[altIdx];
+        cs.x = ns.x;
+        cs.z = ns.z;
+        cs.distM = ns.distM;
+        cs.elevation = Math.round(ns.terrainY);
+        cs.trackAngle = Math.atan2(ns.tx, ns.tz);
+        kept.push(cs);
+      } else {
+        removedStopIds.add(cs.id);
+      }
+    }
+    line.commuterStops = kept;
+  }
+  if (removedStopIds.size > 0 && urbanRailData) {
+    if (Array.isArray(urbanRailData.commuterTowns)) {
+      urbanRailData.commuterTowns = urbanRailData.commuterTowns.filter(t => !removedStopIds.has(t.id));
+    }
+    if (Array.isArray(urbanRailData.wardStations)) {
+      urbanRailData.wardStations = urbanRailData.wardStations.filter(w => !removedStopIds.has(w.id));
     }
   }
 

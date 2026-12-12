@@ -1147,11 +1147,12 @@ export class RailwayScene {
    * so tunnel portals have zero vertical cliff drop and tracks/portals/bores/trains
    * all share one continuous longitudinal profile.
    */
-  _precomputeSmoothStakeY(stakes, elevMode = 'auto') {
+  _precomputeSmoothStakeY(stakes, elevMode = 'auto', flatZones = null) {
     const n = stakes.length;
     if (n === 0) return;
     const ys = new Float32Array(n);
     const isPortalZone = new Uint8Array(n);
+    const isFlatZone = new Uint8Array(n);
 
     for (let i = 0; i < n; i++) {
       const s = stakes[i];
@@ -1165,6 +1166,28 @@ export class RailwayScene {
         ys[i] = Math.min(rawDesignY, terrY - 0.035);
       } else {
         ys[i] = Math.max(rawDesignY, Math.max(0.012, terrY + 0.014));
+      }
+    }
+
+    // Lock dead-flat (0‰) station platform zones before smoothing so tracks inside stations never slope
+    if (Array.isArray(flatZones) && flatZones.length > 0) {
+      for (const fz of flatZones) {
+        let maxY = -Infinity;
+        for (let i = 0; i < n; i++) {
+          const d = stakes[i].distM;
+          if (d >= fz.startM && d <= fz.endM && stakes[i].struct !== 'tunnel') {
+            if (ys[i] > maxY) maxY = ys[i];
+          }
+        }
+        if (maxY > -Infinity) {
+          for (let i = 0; i < n; i++) {
+            const d = stakes[i].distM;
+            if (d >= fz.startM && d <= fz.endM && stakes[i].struct !== 'tunnel') {
+              ys[i] = maxY;
+              isFlatZone[i] = 1;
+            }
+          }
+        }
       }
     }
 
@@ -1182,7 +1205,9 @@ export class RailwayScene {
       tmp[0] = ys[0];
       tmp[n - 1] = ys[n - 1];
       for (let i = 1; i < n - 1; i++) {
-        if (pass < 3 || isPortalZone[i]) {
+        if (isFlatZone[i]) {
+          tmp[i] = ys[i];
+        } else if (pass < 3 || isPortalZone[i]) {
           tmp[i] = 0.25 * ys[i - 1] + 0.5 * ys[i] + 0.25 * ys[i + 1];
         } else {
           tmp[i] = ys[i];
@@ -2160,7 +2185,7 @@ export class RailwayScene {
   /**
    * Builds a 3D Concrete Box-Girder Viaduct Deck beneath bridge / elevated railway segments
    */
-  _build3DViaductGirderMesh(stakes, i0, i1, halfDeckW, deckThick, elevMode = 'viaduct', colorHex = 0xd6dce2, yLift = 0.008) {
+  _build3DViaductGirderMesh(stakes, i0, i1, halfDeckW, deckThick, elevMode = 'viaduct', colorHex = 0xd6dce2, yLift = 0.0195, groundEmbed = false) {
     const positions = [];
     const normals = [];
     const indices = [];
@@ -2171,7 +2196,13 @@ export class RailwayScene {
       const cx = s.x * WORLD_SCALE;
       const cz = s.z * WORLD_SCALE;
       const topY = this._stake3DY(s, yLift, elevMode);
-      const botY = topY - deckThick;
+      let botY = topY - deckThick;
+      if (groundEmbed) {
+        const terrL = this._sampleTerrainMeshY(cx - (-s.tz) * halfDeckW, cz - s.tx * halfDeckW);
+        const terrR = this._sampleTerrainMeshY(cx + (-s.tz) * halfDeckW, cz + s.tx * halfDeckW);
+        const terrC = this._sampleTerrainMeshY(cx, cz);
+        botY = Math.min(botY, Math.min(terrL, terrR, terrC) - 0.025);
+      }
       const nx = -s.tz;
       const nz = s.tx;
 
@@ -2442,8 +2473,19 @@ export class RailwayScene {
       const progressiveGeometries = [];
 
       const stakes = line.stakes;
-      this._precomputeSmoothStakeY(stakes, 'auto');
       const totalM = stakes[stakes.length - 1].distM;
+      const flatZones = [
+        { startM: 0, endM: 135 },
+        { startM: Math.max(0, totalM - 135), endM: totalM }
+      ];
+      if (Array.isArray(line.commuterStops)) {
+        for (const cs of line.commuterStops) {
+          if (cs && Number.isFinite(cs.distM)) {
+            flatZones.push({ startM: Math.max(0, cs.distM - 135), endM: Math.min(totalM, cs.distM + 135) });
+          }
+        }
+      }
+      this._precomputeSmoothStakeY(stakes, 'auto', flatZones);
       const trackCount = line.trackSpec.trackCount;
       const laneIndices =
         trackCount === 4 ? [-1.5, -0.5, 0.5, 1.5] :
@@ -2569,7 +2611,7 @@ export class RailwayScene {
 
           // 3D Concrete Box-Girder Viaduct + Vertical Concrete Piers dropping to valley/seabed!
           if (isBridge) {
-            const girder = this._build3DViaductGirderMesh(stakes, i0, i1, deckHalfW, 0.036, 'viaduct', 0xd7dde3);
+            const girder = this._build3DViaductGirderMesh(stakes, i0, i1, deckHalfW, 0.036, 'viaduct', 0xd7dde3, 0.0195);
             group.add(girder.mesh);
             progressiveGeometries.push({ geo: girder.geo, startR: stakeStartRatio, endR: stakeEndRatio });
 
@@ -2580,7 +2622,7 @@ export class RailwayScene {
               lastPierDistM = ps.distM;
               const ux = ps.x * WORLD_SCALE;
               const uz = ps.z * WORLD_SCALE;
-              const yTop = this._stake3DY(ps, 0.004, 'viaduct') - 0.032;
+              const yTop = this._stake3DY(ps, 0.0195, 'viaduct') - 0.032;
               const yBot = this._sampleTerrainMeshY(ux, uz) - 0.05;
               if (yTop - yBot > 0.035) {
                 allPiers.push({
@@ -2607,10 +2649,10 @@ export class RailwayScene {
             const b1 = trackCount === 4 && taperQuadOuterB ? Math.min(s1, stakes.length - 6) : s1;
 
             if (b1 > b0) {
-              const outerCaseGeo = this._createZoomRibbonGeometry3D(stakes, b0, b1, bedMinL, bedMaxL, 0.012, { elevMode });
+              const outerCaseGeo = this._createZoomRibbonGeometry3D(stakes, b0, b1, bedMinL, bedMaxL, 0.0200, { elevMode });
               const outerCaseMat = this._createZoomRibbonMaterial({
                 colorHex: isBridge ? 0xcad0d6 : 0xada79c,
-                opacity: isBridge ? 0.92 : 0.78,
+                opacity: isBridge ? 0.96 : 0.85,
                 physHalfW: 0.024,
                 pxHalfW: 1.75,
                 depthWrite: true,
@@ -2622,10 +2664,10 @@ export class RailwayScene {
               group.add(outerCaseMesh);
               progressiveGeometries.push({ geo: outerCaseGeo, startR: stakeStartRatio, endR: stakeEndRatio });
 
-              const bedGeo = this._createZoomRibbonGeometry3D(stakes, b0, b1, bedMinL, bedMaxL, 0.016, { elevMode });
+              const bedGeo = this._createZoomRibbonGeometry3D(stakes, b0, b1, bedMinL, bedMaxL, 0.0206, { elevMode });
               const bedMat = this._createZoomRibbonMaterial({
                 colorHex: isBridge ? 0xe5e9ed : 0xdcd7ce,
-                opacity: 0.97,
+                opacity: 0.99,
                 physHalfW: 0.019,
                 pxHalfW: 1.36,
                 depthWrite: true,
@@ -2647,7 +2689,7 @@ export class RailwayScene {
               if (r1 <= r0) continue;
 
               const isInnerExpress = trackCount === 4 && (ti === 1 || ti === 2);
-              const tGeo = this._createZoomRibbonGeometry3D(stakes, r0, r1, lane, lane, 0.022, { elevMode });
+              const tGeo = this._createZoomRibbonGeometry3D(stakes, r0, r1, lane, lane, 0.0216, { elevMode });
               const tMat = this._createZoomRibbonMaterial({
                 colorHex: isInnerExpress ? 0xd93829 : line.trackSpec.colorHex,
                 opacity: 0.99,
@@ -2773,13 +2815,13 @@ export class RailwayScene {
 
       if (isElev) {
         const deckHalfW = info.maxTc === 4 ? 0.115 : 0.064;
-        const girder = this._build3DViaductGirderMesh(stubStakes, 0, 2, deckHalfW, 0.036, 'viaduct', 0xd7dde3);
+        const girder = this._build3DViaductGirderMesh(stubStakes, 0, 2, deckHalfW, 0.036, 'viaduct', 0xd7dde3, 0.0195);
         stubGroup.add(girder.mesh);
         if (allPiers) {
           for (const ps of [stubStakes[1], stubStakes[2]]) {
             const ux = ps.x * WORLD_SCALE;
             const uz = ps.z * WORLD_SCALE;
-            const yTop = this._stake3DY(ps, 0.004, 'viaduct') - 0.032;
+            const yTop = this._stake3DY(ps, 0.0195, 'viaduct') - 0.032;
             const yBot = this._sampleTerrainMeshY(ux, uz) - 0.05;
             if (yTop - yBot > 0.035) {
               allPiers.push({
@@ -2796,10 +2838,10 @@ export class RailwayScene {
         }
       }
 
-      const caseGeo = this._createZoomRibbonGeometry3D(stubStakes, 0, 2, minL, maxL, 0.012, { elevMode });
+      const caseGeo = this._createZoomRibbonGeometry3D(stubStakes, 0, 2, minL, maxL, 0.0200, { elevMode });
       const caseMat = this._createZoomRibbonMaterial({
         colorHex: isElev ? 0xcad0d6 : 0xada79c,
-        opacity: isElev ? 0.92 : 0.78,
+        opacity: isElev ? 0.96 : 0.85,
         physHalfW: 0.024,
         pxHalfW: 1.75,
         depthWrite: true,
@@ -2807,10 +2849,10 @@ export class RailwayScene {
       });
       stubGroup.add(new THREE.Mesh(caseGeo, caseMat));
 
-      const bedGeo = this._createZoomRibbonGeometry3D(stubStakes, 0, 2, minL, maxL, 0.016, { elevMode });
+      const bedGeo = this._createZoomRibbonGeometry3D(stubStakes, 0, 2, minL, maxL, 0.0206, { elevMode });
       const bedMat = this._createZoomRibbonMaterial({
         colorHex: isElev ? 0xe5e9ed : 0xdcd7ce,
-        opacity: 0.97,
+        opacity: 0.99,
         physHalfW: 0.019,
         pxHalfW: 1.36,
         depthWrite: true,
@@ -2821,7 +2863,7 @@ export class RailwayScene {
       for (let ti = 0; ti < lanes.length; ti++) {
         const lane = lanes[ti];
         const isInnerExpress = info.maxTc === 4 && (ti === 1 || ti === 2);
-        const rGeo = this._createZoomRibbonGeometry3D(stubStakes, 0, 2, lane, lane, 0.022, { elevMode });
+        const rGeo = this._createZoomRibbonGeometry3D(stubStakes, 0, 2, lane, lane, 0.0216, { elevMode });
         const rMat = this._createZoomRibbonMaterial({
           colorHex: isInnerExpress ? 0xd93829 : info.colorHex,
           opacity: 0.99,
@@ -2838,7 +2880,7 @@ export class RailwayScene {
         { x: st.x + dx * (stubLenM - 5), z: st.z + dz * (stubLenM - 5), distM: 0, designY: baseDesignY, struct: stubStruct, tx: dx, tz: dz },
         { x: st.x + dx * (stubLenM + 2), z: st.z + dz * (stubLenM + 2), distM: 7, designY: baseDesignY, struct: stubStruct, tx: dx, tz: dz }
       ];
-      const stopGeo = this._createZoomRibbonGeometry3D(endStakes, 0, 1, minL - 0.15, maxL + 0.15, 0.028, { elevMode });
+      const stopGeo = this._createZoomRibbonGeometry3D(endStakes, 0, 1, minL - 0.15, maxL + 0.15, 0.0245, { elevMode });
       const stopMat = this._createZoomRibbonMaterial({
         colorHex: 0x1e2933,
         opacity: 0.96,
@@ -2924,10 +2966,10 @@ export class RailwayScene {
         dEnd,
         fn,
         fn,
-        0.023,
+        0.0218,
         {
           colorHex,
-          opacity: 0.98,
+          opacity: 0.99,
           physHalfW: REAL_RAIL_HALF_W * 0.96,
           pxHalfW: SCREEN_RAIL_HALF_W_PX * 0.96,
           trackStyle: true,
@@ -2964,7 +3006,7 @@ export class RailwayScene {
           for (let k = 0; k <= 8; k++) {
             deckSamples.push(this.trainSim.sampleStake(stakes, dMin + ((dMax - dMin) * k) / 8));
           }
-          const widened = this._build3DViaductGirderMesh(deckSamples, 0, deckSamples.length - 1, 0.064, 0.036, 'viaduct', 0xd7dde3);
+          const widened = this._build3DViaductGirderMesh(deckSamples, 0, deckSamples.length - 1, 0.064, 0.036, 'viaduct', 0xd7dde3, 0.0195);
           group.add(widened.mesh);
           progressiveGeometries.push({ geo: widened.geo, startR: dMin / totalM, endR: dMax / totalM });
         }
@@ -2974,8 +3016,8 @@ export class RailwayScene {
           dMax,
           (u, d) => -envFn(u, d),
           (u, d) => +envFn(u, d),
-          0.012,
-          { colorHex: 0x8a8277, opacity: 0.72, physHalfW: 0.024, pxHalfW: 1.75, depthWrite: true, polygonOffsetFactor: -2 },
+          0.0200,
+          { colorHex: 0x8a8277, opacity: 0.85, physHalfW: 0.024, pxHalfW: 1.75, depthWrite: true, polygonOffsetFactor: -2 },
           15
         );
         addCurvedSpan(
@@ -2983,7 +3025,7 @@ export class RailwayScene {
           dMax,
           (u, d) => -envFn(u, d),
           (u, d) => +envFn(u, d),
-          0.016,
+          0.0206,
           { colorHex: 0xfaf8f2, opacity: 0.97, physHalfW: 0.019, pxHalfW: 1.36, depthWrite: true, polygonOffsetFactor: -3 },
           16
         );
@@ -3134,7 +3176,7 @@ export class RailwayScene {
         dMax,
         fn,
         fn,
-        0.025,
+        0.0220,
         {
           colorHex,
           opacity: 0.99,
@@ -3163,29 +3205,40 @@ export class RailwayScene {
         return 1.5 - 1.0 * (u * u * (3 - 2 * u));
       };
 
-      // 0. Widened 4-track concrete box-girder deck (offset 4mm below mainline girder top to eliminate coplanar Z-fighting)
-      const sZoneMid = this.trainSim.sampleStake(stakes, (dOuter0 + dOuter1) * 0.5);
-      const isBridgeZone = Boolean(sZoneMid && sZoneMid.struct === 'bridge');
-      if (isBridgeZone) {
-        const deckSamples = [];
-        for (let k = 0; k <= 12; k++) {
-          deckSamples.push(this.trainSim.sampleStake(stakes, dOuter0 + ((dOuter1 - dOuter0) * k) / 12));
-        }
-        const widened = this._build3DViaductGirderMesh(deckSamples, 0, deckSamples.length - 1, 0.140, 0.036, 'viaduct', 0xd7dde3, 0.004);
+      // 0. Solid 4-track station concrete deck / embankment spanning both outer tracks AND side platforms (zero floating gap!)
+      const deckSamples = [];
+      for (let k = 0; k <= 12; k++) {
+        deckSamples.push(this.trainSim.sampleStake(stakes, dOuter0 + ((dOuter1 - dOuter0) * k) / 12));
+      }
+      const isBridgeZone = deckSamples.some(s => s && s.struct === 'bridge');
+      const isTunnelZone = deckSamples.every(s => s && s.struct === 'tunnel');
+      if (!isTunnelZone) {
+        const deckColor = isBridgeZone ? 0xd7dde3 : 0xcfc9bf;
+        const widened = this._build3DViaductGirderMesh(
+          deckSamples,
+          0,
+          deckSamples.length - 1,
+          0.148,
+          0.036,
+          isBridgeZone ? 'viaduct' : 'auto',
+          deckColor,
+          0.0190,
+          !isBridgeZone
+        );
         group.add(widened.mesh);
         progressiveGeometries.push({ geo: widened.geo, startR: dOuter0 / totalM, endR: dOuter1 / totalM });
       }
 
-      // 1. Widened 4-track ballast casing & roadbed (strictly above mainline 0.012/0.016 layers + matching bridge palette)
+      // 1. Widened 4-track ballast casing & roadbed flush on top of the solid station deck
       addSpan(
         dOuter0,
         dOuter1,
         (u, d) => -envFn(u, d),
         (u, d) => +envFn(u, d),
-        0.014,
+        0.0202,
         {
           colorHex: isBridgeZone ? 0xcad0d6 : 0xada79c,
-          opacity: isBridgeZone ? 0.92 : 0.78,
+          opacity: isBridgeZone ? 0.96 : 0.88,
           physHalfW: 0.025,
           pxHalfW: 1.75,
           depthWrite: true,
@@ -3199,10 +3252,10 @@ export class RailwayScene {
         dOuter1,
         (u, d) => -envFn(u, d),
         (u, d) => +envFn(u, d),
-        0.0185,
+        0.0208,
         {
           colorHex: isBridgeZone ? 0xe5e9ed : 0xdcd7ce,
-          opacity: 0.97,
+          opacity: 0.99,
           physHalfW: 0.019,
           pxHalfW: 1.36,
           depthWrite: true,
@@ -3230,42 +3283,50 @@ export class RailwayScene {
         addRail(dPlat1, +1.5, dOuter1, +0.5, baseHex);
       }
 
-      // 5. Low-level flush passenger platforms cleanly OUTSIDE the outer +-1.5 track & train gauge!
-      // Flush with track roadbed (yLift 0.020 vs roadbed 0.0185) so platforms never float in mid-air.
+      // 5. Solid 3D concrete side platforms grounded into the station deck/embankment (zero see-through gap underneath!)
       // Outer track center = 1.5 * 4.6 = 6.90m, train body outer edge = 8.45m; platLane 2.48 -> 11.41m center, inner edge 9.21m (0.76m clean clearance!)
       const pStart = Math.min(dPlat1 - 12, dPlat0 + (z.kind === 'start' ? 4 : 18));
       const pEnd = Math.max(dPlat0 + 12, dPlat1 - (z.kind === 'end' ? 4 : 18));
-      if (pEnd - pStart >= 24) {
+      if (pEnd - pStart >= 24 && !isTunnelZone) {
         for (const side of [-1, 1]) {
           const platLane = side * 2.48;
-          addSpan(
-            pStart,
-            pEnd,
-            () => platLane,
-            () => platLane,
-            0.020,
-            {
-              colorHex: 0xd9dfe5,
-              opacity: 0.98,
-              physHalfW: 0.022,
-              pxHalfW: 1.35,
-              depthWrite: true,
-              polygonOffsetFactor: -4
-            },
-            18,
-            10
+          const latOffset = platLane * REAL_TRACK_SPACING;
+          const platSamples = [];
+          for (let k = 0; k <= 10; k++) {
+            const ps = this.trainSim.sampleStake(stakes, pStart + ((pEnd - pStart) * k) / 10);
+            const tLen = Math.hypot(ps.tx, ps.tz) || 1;
+            const nx = -ps.tz / tLen;
+            const nz = ps.tx / tLen;
+            platSamples.push({
+              ...ps,
+              x: ps.x + (nx * latOffset) / WORLD_SCALE,
+              z: ps.z + (nz * latOffset) / WORLD_SCALE
+            });
+          }
+          const platBlock = this._build3DViaductGirderMesh(
+            platSamples,
+            0,
+            platSamples.length - 1,
+            0.023,
+            0.036,
+            isBridgeZone ? 'viaduct' : 'auto',
+            0xd9dfe5,
+            0.0216,
+            !isBridgeZone
           );
-          // 3D Station Platform Canopy & Totem Mast (grounded flush on low platform)
+          group.add(platBlock.mesh);
+          progressiveGeometries.push({ geo: platBlock.geo, startR: pStart / totalM, endR: pEnd / totalM });
+
+          // 3D Station Platform Canopy & Totem Mast (grounded flush on top of the solid platform)
           const sMid = this.trainSim.sampleStake(stakes, (pStart + pEnd) * 0.5);
           if (sMid && sMid.struct !== 'tunnel') {
             const tLen = Math.hypot(sMid.tx, sMid.tz) || 1;
             const nx = -sMid.tz / tLen;
             const nz = sMid.tx / tLen;
-            const latOffset = platLane * REAL_TRACK_SPACING;
             if (!this._canopyMaterials) this._canopyMaterials = createCanopyMaterials();
             const canopy = buildPlatformCanopyGroup({
               ux: sMid.x * WORLD_SCALE + nx * latOffset,
-              uy: this._stake3DY(sMid, 0.020),
+              uy: this._stake3DY(sMid, 0.0216),
               uz: sMid.z * WORLD_SCALE + nz * latOffset,
               angle: Math.atan2(sMid.tx, sMid.tz),
               side,
@@ -3301,7 +3362,7 @@ export class RailwayScene {
       const s = stakes[i];
       const cx = s.x * WORLD_SCALE;
       const cz = s.z * WORLD_SCALE;
-      const cy = this._stake3DY(s, 0.022);
+      const cy = this._stake3DY(s, 0.0216);
       const nx = -s.tz;
       const nz = s.tx;
       const dm = Number.isFinite(s.distM) ? s.distM : i * 25.0;
@@ -3356,7 +3417,16 @@ export class RailwayScene {
       const isCoastal = uLine.spec.code === 'coastal_rail';
       const isBranch = Boolean(uLine.isBranch);
       const elevMode = isLoop ? 'viaduct' : 'auto';
-      this._precomputeSmoothStakeY(stakes, elevMode);
+      const uTotalM = stakes[stakes.length - 1].distM;
+      const uFlatZones = [];
+      if (Array.isArray(uLine.stops)) {
+        for (const st of uLine.stops) {
+          if (!st || !Number.isFinite(st.distM)) continue;
+          if (isBranch && (st.distM < 105 || st.distM > uTotalM - 105)) continue;
+          uFlatZones.push({ startM: Math.max(0, st.distM - 55), endM: Math.min(uTotalM, st.distM + 55) });
+        }
+      }
+      this._precomputeSmoothStakeY(stakes, elevMode, uFlatZones);
 
       const physSpacing = isTram ? 0.034 : isCoastal ? 0.042 : 0.040;
       const pxSpacing = isTram || isBranch ? 2.15 : isCoastal ? 2.70 : 2.50;
@@ -3366,7 +3436,7 @@ export class RailwayScene {
 
       // Elevated 3D Urban Loop Viaduct Girder & Slender Urban Concrete Columns!
       if (isLoop) {
-        const girder = this._build3DViaductGirderMesh(stakes, 0, stakes.length - 1, 0.050, 0.026, 'viaduct', 0xd3dae0);
+        const girder = this._build3DViaductGirderMesh(stakes, 0, stakes.length - 1, 0.050, 0.026, 'viaduct', 0xd3dae0, 0.0172);
         this.structureGroup.add(girder.mesh);
 
         let lastLoopPierM = -Infinity;
@@ -3376,7 +3446,7 @@ export class RailwayScene {
           lastLoopPierM = ps.distM;
           const ux = ps.x * WORLD_SCALE;
           const uz = ps.z * WORLD_SCALE;
-          const yTop = this._stake3DY(ps, 0.004, 'viaduct') - 0.022;
+          const yTop = this._stake3DY(ps, 0.0172, 'viaduct') - 0.022;
           const yBot = this._sampleTerrainMeshY(ux, uz) - 0.04;
           if (yTop - yBot > 0.03) {
             allPiers.push({
@@ -3403,7 +3473,7 @@ export class RailwayScene {
             const i0 = Math.max(0, spanStart - 1);
             const i1 = Math.min(stakes.length - 1, si);
             if (i1 > i0) {
-              const girder = this._build3DViaductGirderMesh(stakes, i0, i1, uDeckHalfW, 0.024, 'auto', 0xd5dce2);
+              const girder = this._build3DViaductGirderMesh(stakes, i0, i1, uDeckHalfW, 0.024, 'auto', 0xd5dce2, 0.0172);
               this.structureGroup.add(girder.mesh);
             }
             let lastBrPierM = -Infinity;
@@ -3413,7 +3483,7 @@ export class RailwayScene {
               lastBrPierM = ps.distM;
               const ux = ps.x * WORLD_SCALE;
               const uz = ps.z * WORLD_SCALE;
-              const yTop = this._stake3DY(ps, 0.004, 'viaduct') - 0.022;
+              const yTop = this._stake3DY(ps, 0.0172, 'viaduct') - 0.020;
               const yBot = this._sampleTerrainMeshY(ux, uz) - 0.04;
               if (yTop - yBot > 0.03) {
                 allPiers.push({
@@ -3434,10 +3504,10 @@ export class RailwayScene {
       }
 
       if (isLoop || isTram || isCoastal) {
-        const caseGeo = this._createZoomRibbonGeometry3D(stakes, 0, stakes.length - 1, minL, maxL, 0.010, { elevMode });
+        const caseGeo = this._createZoomRibbonGeometry3D(stakes, 0, stakes.length - 1, minL, maxL, 0.0176, { elevMode });
         const caseMat = this._createZoomRibbonMaterial({
           colorHex: isLoop ? 0xcad0d6 : 0xb0aba1,
-          opacity: 0.82,
+          opacity: 0.88,
           physSpacing,
           pxSpacing,
           physHalfW: isTram || isBranch ? 0.019 : 0.022,
@@ -3450,10 +3520,10 @@ export class RailwayScene {
         this.urbanRailGroup.add(caseMesh);
       }
 
-      const bedGeo = this._createZoomRibbonGeometry3D(stakes, 0, stakes.length - 1, minL, maxL, 0.014, { elevMode });
+      const bedGeo = this._createZoomRibbonGeometry3D(stakes, 0, stakes.length - 1, minL, maxL, 0.0181, { elevMode });
       const bedMat = this._createZoomRibbonMaterial({
         colorHex: isLoop ? 0xe5e9ed : 0xdcd7ce,
-        opacity: 0.96,
+        opacity: 0.99,
         physSpacing,
         pxSpacing,
         physHalfW: isTram || isBranch ? 0.015 : 0.019,
@@ -3466,7 +3536,7 @@ export class RailwayScene {
       this.urbanRailGroup.add(bedMesh);
 
       for (const lane of lanes) {
-        const tGeo = this._createZoomRibbonGeometry3D(stakes, 0, stakes.length - 1, lane, lane, 0.019, { elevMode });
+        const tGeo = this._createZoomRibbonGeometry3D(stakes, 0, stakes.length - 1, lane, lane, 0.0188, { elevMode });
         const tMat = this._createZoomRibbonMaterial({
           colorHex: uLine.colorHex,
           opacity: 0.99,
