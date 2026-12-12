@@ -481,6 +481,49 @@ export function buildMultiTrackStationComplexGeometry(
     const cz = sc.z * worldScale;
 
     const centerTerrY = Math.max(0.012, sampleTerrainY(cx, cz));
+
+    // Compact modern subway entrance pavilion for pure-underground metro stations (no empty train shed!)
+    if (sc.isSubwayEntrance) {
+      const ang = arms[0]?.angle || 0;
+      const ux = Math.sin(ang);
+      const uz = Math.cos(ang);
+      const rx = Math.cos(ang);
+      const rz = -Math.sin(ang);
+      const halfL = 6.2 * worldScale;
+      const halfW = 4.6 * worldScale;
+      const baseY = centerTerrY - 0.012;
+      const wallTopY = centerTerrY + 4.0 * bldgHScale;
+      const roofTopY = wallTopY + 0.65 * bldgHScale;
+      const colW = Math.max(0.42 * worldScale, 0.0042);
+
+      // Sleek architectural steel frame + overhanging flat canopy + glass entrance enclosure
+      pushOrientedSteelBox(cx, cz, ux, uz, rx, rz, -halfL, +halfL, -halfW, +halfW, baseY, centerTerrY + 0.45 * bldgHScale, steelMid);
+      pushOrientedSteelBox(cx, cz, ux, uz, rx, rz, -halfL * 1.12, +halfL * 1.12, -halfW * 1.12, +halfW * 1.12, wallTopY, roofTopY, steelDark);
+      for (const sd of [-1, 1]) {
+        for (const sw of [-1, 1]) {
+          const d0 = sd * (halfL - colW);
+          const d1 = sd * halfL;
+          const w0 = sw * (halfW - colW);
+          const w1 = sw * halfW;
+          pushOrientedSteelBox(
+            cx, cz, ux, uz, rx, rz,
+            Math.min(d0, d1), Math.max(d0, d1),
+            Math.min(w0, w1), Math.max(w0, w1),
+            baseY, wallTopY, steelDark
+          );
+        }
+      }
+      // Glass walls on all 4 sides of the compact subway headhouse
+      const pt = (d, w, y) => [cx + ux * d + rx * w, y, cz + uz * d + rz * w];
+      const yG0 = centerTerrY + 0.45 * bldgHScale;
+      const yG1 = wallTopY;
+      pushGlassQuad(pt(-halfL, -halfW, yG0), pt(+halfL, -halfW, yG0), pt(+halfL, -halfW, yG1), pt(-halfL, -halfW, yG1), -rx, 0, -rz);
+      pushGlassQuad(pt(+halfL, +halfW, yG0), pt(-halfL, +halfW, yG0), pt(-halfL, +halfW, yG1), pt(+halfL, +halfW, yG1), rx, 0, rz);
+      pushGlassQuad(pt(-halfL, +halfW, yG0), pt(-halfL, -halfW, yG0), pt(-halfL, -halfW, yG1), pt(-halfL, +halfW, yG1), -ux, 0, -uz);
+      pushGlassQuad(pt(+halfL, -halfW, yG0), pt(+halfL, +halfW, yG0), pt(+halfL, +halfW, yG1), pt(+halfL, -halfW, yG1), ux, 0, uz);
+      continue;
+    }
+
     let maxGroundY = centerTerrY;
     for (let ai = 0; ai < arms.length; ai++) {
       const arm = arms[ai];

@@ -770,6 +770,7 @@ export class UrbanWorldGenerator {
         const sHit1 = uLine.stakes[Math.min(uLine.stakes.length - 1, hit.bestI + 1)];
         const hitDesignY = (sHit0?.designY ?? y + 1.2) * (1 - hit.bestT) + (sHit1?.designY ?? y + 1.2) * hit.bestT;
         const hitTerrY = (sHit0?.terrainY ?? y) * (1 - hit.bestT) + (sHit1?.terrainY ?? y) * hit.bestT;
+        if (sHit0?.struct === 'tunnel' || sHit1?.struct === 'tunnel' || (hitDesignY - hitTerrY) < -2.0) continue;
         const railRelElevM = Math.max(0.8, hitDesignY - hitTerrY);
         const isElev = code === 'urban_loop' || railRelElevM >= 3.6 || sHit0?.struct === 'bridge';
         const baseLenM = isMain
@@ -817,6 +818,35 @@ export class UrbanWorldGenerator {
             isIntercity: false
           });
         }
+      }
+
+      const isSubwayEntrance = !isMain && rawArms.length === 0 && tier !== 'tram_stop';
+      if (isSubwayEntrance) {
+        // Pure underground subway station: build a compact modern metro entrance pavilion
+        // instead of a giant 58m empty glass train hall with no surface tracks!
+        registerStationBox(x, z, 11.0, 14.0, fallbackAngle, 1.4, id);
+        const complex = {
+          kind: 'station_complex',
+          stationId: id,
+          x,
+          z,
+          y,
+          isMain: false,
+          isTransfer,
+          isMultiCorridor: false,
+          isSubwayEntrance: true,
+          hasElevated: false,
+          maxRailRelElevM: 0,
+          stationStyle: 'flat_box',
+          crossingPlan: 'x_box',
+          arms: [{ angle: fallbackAngle, lenM: 12.0, widthM: 10.0, isElevated: false, railRelElevM: 0, isIntercity: false }],
+          wallColorHex: 0xeeeff2,
+          roofColorHex: 0xd7dee5,
+          crownColorHex: 0x3b82f6,
+          isHighRise: false
+        };
+        stationStructures.push(complex);
+        return complex;
       }
 
       if (rawArms.length === 0) {

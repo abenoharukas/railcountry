@@ -307,15 +307,11 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
       } else if (code === 'urban_loop') {
         s.designY = Math.max(waterClear, h + 8.0);
       } else if (code === 'urban_metro' && subDepth > 0) {
-        // Subway runs underground at dedicated per-line depth (-12m / -20m / -28m / -36m) everywhere on land
-        // so urban metro lines NEVER stack 3-5 levels into the sky at main hubs OR suburban transfer stations!
-        if (waterClear > -Infinity) {
-          s.designY = Math.max(waterClear, h + 1.1);
-          s.struct = 'bridge';
-        } else {
-          s.designY = h - subDepth;
-          s.struct = 'tunnel';
-        }
+        // Subway runs underground at dedicated per-line depth (-13m / -21m / -29m) EVERYWHERE,
+        // including under-river / under-bay submarine tunnels, so metro lines NEVER pop up onto
+        // 30-50m sky bridges or stack 3-5 levels at transfer stations!
+        s.designY = Math.min(h, 0) - subDepth;
+        s.struct = 'tunnel';
       } else {
         // coastal_rail: dips underground (-12.5m) inside dense city-hub cores so hubs NEVER exceed 2 above-ground levels
         // (Intercity +8m + Urban Loop +15m), while running scenic ground/low-viaduct along the coast!
