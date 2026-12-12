@@ -140,12 +140,7 @@ class RailCountryApp {
     });
 
     elTrainSpeed.addEventListener('input', () => {
-      const mult = Number(elTrainSpeed.value);
-      this.scene.setTrainTimeMultiplier(mult);
-      const lbl = Math.abs(mult - 1.0) < 0.05 ? '1.0× 真实时间' : `${mult.toFixed(1)}× 加速仿真`;
-      document.getElementById('val-train-speed').textContent = lbl;
-      const rateEl = document.getElementById('hud-sim-rate');
-      if (rateEl) rateEl.textContent = `${mult.toFixed(1)}×`;
+      this.setSimSpeed(Number(elTrainSpeed.value));
     });
 
     elChkBadges.addEventListener('change', () => {
@@ -207,12 +202,48 @@ class RailCountryApp {
       this.scene.tiltBy(0.16);
     });
 
-    // Follow Train Hero Buttons (Aerial Helicopter Tracking vs Onboard Cabin Tour) & HUD Controls
+    // Collapsible Left & Right Side Panels (collapsed by default)
+    const appEl = document.getElementById('app');
+    const leftPanelEl = document.getElementById('left-panel');
+    const rightPanelEl = document.getElementById('right-panel');
+    const setLeftPanelOpen = open => {
+      leftPanelEl?.classList.toggle('is-collapsed', !open);
+      appEl?.classList.toggle('left-open', open);
+      if (this.state.selectedLineId) {
+        setTimeout(() => {
+          const line = this.lines.find(l => l.id === this.state.selectedLineId);
+          if (line) this.elevationChart.render(line);
+        }, 230);
+      }
+    };
+    const setRightPanelOpen = open => {
+      rightPanelEl?.classList.toggle('is-collapsed', !open);
+      appEl?.classList.toggle('right-open', open);
+      if (this.state.selectedLineId) {
+        setTimeout(() => {
+          const line = this.lines.find(l => l.id === this.state.selectedLineId);
+          if (line) this.elevationChart.render(line);
+        }, 230);
+      }
+    };
+    document.getElementById('btn-toggle-left-panel')?.addEventListener('click', () => setLeftPanelOpen(true));
+    document.getElementById('btn-close-left-panel')?.addEventListener('click', () => setLeftPanelOpen(false));
+    document.getElementById('btn-toggle-right-panel')?.addEventListener('click', () => setRightPanelOpen(true));
+    document.getElementById('btn-close-right-panel')?.addEventListener('click', () => setRightPanelOpen(false));
+
+    // Outer Top-Bar Train Tracking Mode Toggle (Enter / Exit) & Inner Sub-Menu HUD Controls
     document.getElementById('btn-follow-random').addEventListener('click', () => {
-      this.cycleFollowedTrain('track');
+      if (this.state.followedTrainId) {
+        this.scene.followTrain(null);
+      } else {
+        this.cycleFollowedTrain('track');
+      }
     });
-    document.getElementById('btn-ride-random')?.addEventListener('click', () => {
-      this.cycleFollowedTrain('ride');
+    document.getElementById('hud-train-select')?.addEventListener('change', e => {
+      const targetId = e.target.value;
+      if (!targetId) return;
+      if (this.scene.isConstructing) this.scene.finishConstructionImmediately();
+      this.scene.followTrain(targetId, this.state.followMode);
     });
     document.getElementById('btn-next-train').addEventListener('click', () => {
       this.cycleFollowedTrain(this.state.followMode, { forceNext: true });
@@ -250,22 +281,15 @@ class RailCountryApp {
       });
     });
 
-    // Construction playback speed & replay buttons
+    // Unified simulation & construction speed buttons (1x / 3.5x / 10x) & replay button
     document.querySelectorAll('.speed-pills .pill-btn[data-speed]').forEach(btn => {
       btn.addEventListener('click', () => {
-        document.querySelectorAll('.speed-pills .pill-btn[data-speed]').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
-        this.scene.setConstructionSpeed(Number(btn.dataset.speed));
+        this.setSimSpeed(Number(btn.dataset.speed));
       });
     });
 
     document.getElementById('btn-replay').addEventListener('click', () => {
-      if (this.scene.constructionSpeed >= 100) {
-        this.scene.setConstructionSpeed(1.0);
-        document.querySelectorAll('.speed-pills .pill-btn[data-speed]').forEach(b => {
-          b.classList.toggle('active', b.dataset.speed === '1');
-        });
-      }
+      this.scene.followTrain(null);
       this.scene.setNetwork(this.stations, this.lines, { animateConstruction: true });
     });
 
@@ -284,6 +308,26 @@ class RailCountryApp {
         const line = this.lines.find(l => l.id === this.state.selectedLineId);
         if (line) this.elevationChart.render(line);
       }
+    });
+  }
+
+  setSimSpeed(mult) {
+    const clamped = Math.max(0.5, Math.min(20, Number(mult) || 1.0));
+    this.scene.setTrainTimeMultiplier(clamped);
+    this.scene.setConstructionSpeed(clamped);
+
+    const elTrainSpeed = document.getElementById('input-train-speed');
+    if (elTrainSpeed) elTrainSpeed.value = String(clamped);
+    const valEl = document.getElementById('val-train-speed');
+    if (valEl) {
+      valEl.textContent = Math.abs(clamped - 1.0) < 0.05 ? '1.0× 真实时间' : `${clamped.toFixed(1)}× 加速仿真`;
+    }
+    const rateEl = document.getElementById('hud-sim-rate');
+    if (rateEl) rateEl.textContent = `${clamped.toFixed(1)}×`;
+
+    document.querySelectorAll('.speed-pills .pill-btn[data-speed]').forEach(b => {
+      const sp = Number(b.dataset.speed);
+      b.classList.toggle('active', Math.abs(sp - clamped) < 0.05);
     });
   }
 
@@ -349,8 +393,31 @@ class RailCountryApp {
     }
   }
 
+  _getSortedTrainFleet() {
+    const tierOrder = [
+      'express_emu',
+      'intercity',
+      'regional_dmu',
+      'freight',
+      'metro_subway',
+      'metro_loop',
+      'coastal_scenic',
+      'urban_tram'
+    ];
+    const rankOf = code => {
+      const idx = tierOrder.indexOf(code);
+      return idx >= 0 ? idx : 99;
+    };
+    return [...this.scene.trainSim.trains].sort((a, b) => {
+      const ra = rankOf(a.cls.code);
+      const rb = rankOf(b.cls.code);
+      if (ra !== rb) return ra - rb;
+      return a.trainNo.localeCompare(b.trainNo, undefined, { numeric: true });
+    });
+  }
+
   cycleFollowedTrain(mode = null, { forceNext = false } = {}) {
-    const fleet = this.scene.trainSim.trains;
+    const fleet = this._getSortedTrainFleet();
     if (!fleet.length) return;
     if (this.scene.isConstructing) {
       this.scene.finishConstructionImmediately();
@@ -359,8 +426,11 @@ class RailCountryApp {
       this.scene.setFollowMode(mode);
       return;
     }
-    const curIdx = fleet.findIndex(t => t.id === this.state.followedTrainId);
-    const nextTrain = fleet[(curIdx + 1) % fleet.length];
+    const filterCode = this.state.trainClassFilter || 'all';
+    const pool = filterCode === 'all' ? fleet : fleet.filter(t => t.cls.code === filterCode);
+    const activePool = pool.length ? pool : fleet;
+    const curIdx = activePool.findIndex(t => t.id === this.state.followedTrainId);
+    const nextTrain = activePool[(curIdx + 1) % activePool.length];
     this.scene.followTrain(nextTrain.id, mode || this.state.followMode);
   }
 
@@ -368,6 +438,12 @@ class RailCountryApp {
     this.state.followedTrainId = simTrain ? simTrain.id : null;
     if (mode) this.state.followMode = mode;
     if (seat) this.state.rideSeat = seat;
+
+    const followBtn = document.getElementById('btn-follow-random');
+    if (followBtn) {
+      followBtn.classList.toggle('is-tracking', Boolean(simTrain));
+      followBtn.textContent = simTrain ? '✕ 退出追踪' : '🚁 追踪列车';
+    }
 
     const hud = document.getElementById('train-follow-hud');
     if (!simTrain) {
@@ -399,6 +475,30 @@ class RailCountryApp {
     document.getElementById('hud-train-line').textContent = `${tr.routeTitle || tr.line.fullTitle} · 当前 ${tr.line.name}`;
     document.getElementById('hud-speed-val').textContent = String(Math.round(tr.speedKmh));
     document.getElementById('hud-status').textContent = tr.statusText;
+    const nextBoxEl = document.getElementById('hud-next-stop');
+    const nextLabelEl = document.getElementById('hud-next-label');
+    const nextNameEl = document.getElementById('hud-next-name');
+    const nextDistEl = document.getElementById('hud-next-dist');
+    if (nextBoxEl && nextNameEl && nextDistEl) {
+      if (tr.nextStationName) {
+        nextBoxEl.classList.remove('hidden');
+        const distM = Math.max(0, tr.nextStationDistM || 0);
+        const distStr = distM >= 10000
+          ? `${(distM / 1000).toFixed(1)} km`
+          : distM >= 1000
+            ? `${(distM / 1000).toFixed(2)} km`
+            : `${Math.round(distM)} m`;
+        if (nextLabelEl) {
+          nextLabelEl.textContent = tr.state === 'dwelling' ? '发车后下一站' : '下一站';
+        }
+        nextNameEl.textContent = tr.nextStationName;
+        nextDistEl.textContent = `距 ${distStr}`;
+      } else {
+        nextBoxEl.classList.add('hidden');
+      }
+    }
+    const sel = document.getElementById('hud-train-select');
+    if (sel && sel.value !== tr.id) sel.value = tr.id;
   }
 
   _refreshLiveTrainTelemetry() {
@@ -642,45 +742,125 @@ class RailCountryApp {
 
   _renderTrainRosterUI() {
     const listEl = document.getElementById('train-roster-list');
+    const filterEl = document.getElementById('train-class-filters');
+    const hudSelectEl = document.getElementById('hud-train-select');
     if (!listEl) return;
+
+    const TIERS = [
+      { code: 'express_emu', prefix: 'G', shortLabel: 'G 动车', title: '特快动车组 · 高速', speed: 205 },
+      { code: 'intercity', prefix: 'D', shortLabel: 'D 城际', title: '城际快速列 · 准高速', speed: 150 },
+      { code: 'regional_dmu', prefix: 'S', shortLabel: 'S 通勤', title: '地方通勤列 · 市域', speed: 110 },
+      { code: 'freight', prefix: 'H', shortLabel: 'H 货运', title: '重载货运列 · 干线', speed: 96 },
+      { code: 'metro_subway', prefix: 'M', shortLabel: 'M 地铁', title: '市内地铁 · 地下双轨', speed: 90 },
+      { code: 'metro_loop', prefix: 'Y', shortLabel: 'Y 环线', title: '环状电车 · 都市环线', speed: 85 },
+      { code: 'coastal_scenic', prefix: 'C', shortLabel: 'C 海岸', title: '海岸观光列 · 滨海', speed: 78 },
+      { code: 'urban_tram', prefix: 'T', shortLabel: 'T 电车', title: '路面电车 · 有轨电车', speed: 55 }
+    ];
+
+    const sortedFleet = this._getSortedTrainFleet();
+    const byTier = new Map();
+    for (const tier of TIERS) byTier.set(tier.code, []);
+    for (const tr of sortedFleet) {
+      if (!byTier.has(tr.cls.code)) byTier.set(tr.cls.code, []);
+      byTier.get(tr.cls.code).push(tr);
+    }
+
+    if (hudSelectEl) {
+      hudSelectEl.innerHTML = '';
+      for (const tier of TIERS) {
+        const list = byTier.get(tier.code) || [];
+        if (!list.length) continue;
+        const optgroup = document.createElement('optgroup');
+        optgroup.label = `${tier.prefix} ${tier.title} (${tier.speed} km/h · ${list.length}列)`;
+        for (const tr of list) {
+          const opt = document.createElement('option');
+          opt.value = tr.id;
+          const routeLabel = tr.routeTitle || tr.line.name;
+          opt.textContent = `${tr.trainNo} · ${routeLabel}`;
+          optgroup.appendChild(opt);
+        }
+        hudSelectEl.appendChild(optgroup);
+      }
+      if (this.state.followedTrainId) {
+        hudSelectEl.value = this.state.followedTrainId;
+      }
+    }
+
+    const activeFilter = this.state.trainClassFilter || 'all';
+    if (filterEl) {
+      filterEl.innerHTML = '';
+      const makeChip = (code, label, count) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `train-tier-chip ${code === 'all' ? 'chip-all' : `cls-${code}`} ${activeFilter === code ? 'is-active' : ''}`;
+        btn.innerHTML = `<span>${label}</span><b>${count}</b>`;
+        btn.addEventListener('click', () => {
+          this.state.trainClassFilter = code;
+          this._renderTrainRosterUI();
+        });
+        return btn;
+      };
+      filterEl.appendChild(makeChip('all', '全部', sortedFleet.length));
+      for (const tier of TIERS) {
+        const cnt = (byTier.get(tier.code) || []).length;
+        if (cnt > 0) filterEl.appendChild(makeChip(tier.code, tier.shortLabel, cnt));
+      }
+    }
+
     listEl.innerHTML = '';
+    for (const tier of TIERS) {
+      if (activeFilter !== 'all' && activeFilter !== tier.code) continue;
+      const groupList = byTier.get(tier.code) || [];
+      if (!groupList.length) continue;
 
-    for (const tr of this.scene.trainSim.trains) {
-      const card = document.createElement('div');
-      card.className = `corridor-card train-card tr-border-${tr.cls.code}`;
-      card.dataset.id = tr.id;
-      if (tr.id === this.state.followedTrainId) card.classList.add('is-selected');
-
-      card.innerHTML = `
-        <div class="corr-top">
-          <span class="corr-name"><b class="tr-inline-badge cls-${tr.cls.code}">${tr.trainNo}</b> ${tr.cls.typeName} (${tr.cls.carCount}辆)</span>
-          <span class="mono-val js-tr-spd">${Math.round(tr.speedKmh)} km/h</span>
-        </div>
-        <div class="corr-endpoints js-tr-route">${tr.routeTitle || tr.line.fullTitle} · 当前 ${tr.line.name}</div>
-        <div class="corr-meta" style="justify-content: space-between; align-items: center;">
-          <span class="js-tr-status">${tr.statusText}</span>
-          <span class="train-card-actions">
-            <button type="button" class="train-mini-btn js-btn-track" title="空中直升机追踪并绘制行迹线">🚁 追踪</button>
-            <button type="button" class="train-mini-btn ride-mini-btn js-btn-ride" title="坐进车厢内透过车窗游览风景">🪟 游览</button>
-          </span>
-        </div>
+      const header = document.createElement('div');
+      header.className = `train-tier-group-header cls-${tier.code}`;
+      header.innerHTML = `
+        <span class="tier-head-left">
+          <b class="tr-inline-badge cls-${tier.code}">${tier.prefix}</b>
+          <strong>${tier.title}</strong>
+        </span>
+        <span class="tier-head-right">${tier.speed} km/h · ${groupList.length}列</span>
       `;
+      listEl.appendChild(header);
 
-      card.querySelector('.js-btn-track')?.addEventListener('click', e => {
-        e.stopPropagation();
-        if (this.scene.isConstructing) this.scene.finishConstructionImmediately();
-        this.scene.followTrain(tr.id, 'track');
-      });
-      card.querySelector('.js-btn-ride')?.addEventListener('click', e => {
-        e.stopPropagation();
-        if (this.scene.isConstructing) this.scene.finishConstructionImmediately();
-        this.scene.followTrain(tr.id, 'ride');
-      });
-      card.addEventListener('click', () => {
-        if (this.scene.isConstructing) this.scene.finishConstructionImmediately();
-        this.scene.followTrain(this.state.followedTrainId === tr.id ? null : tr.id, 'track');
-      });
-      listEl.appendChild(card);
+      for (const tr of groupList) {
+        const card = document.createElement('div');
+        card.className = `corridor-card train-card tr-border-${tr.cls.code}`;
+        card.dataset.id = tr.id;
+        if (tr.id === this.state.followedTrainId) card.classList.add('is-selected');
+
+        card.innerHTML = `
+          <div class="corr-top">
+            <span class="corr-name"><b class="tr-inline-badge cls-${tr.cls.code}">${tr.trainNo}</b> ${tr.cls.typeName} (${tr.cls.carCount}辆)</span>
+            <span class="mono-val js-tr-spd">${Math.round(tr.speedKmh)} km/h</span>
+          </div>
+          <div class="corr-endpoints js-tr-route">${tr.routeTitle || tr.line.fullTitle} · 当前 ${tr.line.name}</div>
+          <div class="corr-meta" style="justify-content: space-between; align-items: center;">
+            <span class="js-tr-status">${tr.statusText}</span>
+            <span class="train-card-actions">
+              <button type="button" class="train-mini-btn js-btn-track" title="空中直升机追踪并绘制行迹线">🚁 追踪</button>
+              <button type="button" class="train-mini-btn ride-mini-btn js-btn-ride" title="坐进车厢内透过车窗游览风景">🪟 游览</button>
+            </span>
+          </div>
+        `;
+
+        card.querySelector('.js-btn-track')?.addEventListener('click', e => {
+          e.stopPropagation();
+          if (this.scene.isConstructing) this.scene.finishConstructionImmediately();
+          this.scene.followTrain(tr.id, 'track');
+        });
+        card.querySelector('.js-btn-ride')?.addEventListener('click', e => {
+          e.stopPropagation();
+          if (this.scene.isConstructing) this.scene.finishConstructionImmediately();
+          this.scene.followTrain(tr.id, 'ride');
+        });
+        card.addEventListener('click', () => {
+          if (this.scene.isConstructing) this.scene.finishConstructionImmediately();
+          this.scene.followTrain(this.state.followedTrainId === tr.id ? null : tr.id, 'track');
+        });
+        listEl.appendChild(card);
+      }
     }
   }
 

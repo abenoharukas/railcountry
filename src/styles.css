@@ -333,6 +333,47 @@ html, body, #app {
   background: #ede6d6;
 }
 
+/* Floating Toggle Chips for Collapsible Side Panels */
+.panel-drawer-toggle {
+  position: absolute;
+  top: 76px;
+  z-index: 16;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 11px;
+  background: var(--paper-bg);
+  backdrop-filter: blur(10px);
+  color: var(--ink-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  box-shadow: var(--shadow-panel);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 0.18s ease, transform 0.18s ease, background 0.14s ease;
+}
+
+.panel-drawer-toggle:hover {
+  background: #fffdf7;
+}
+
+.panel-drawer-toggle.toggle-left {
+  left: 14px;
+}
+
+.panel-drawer-toggle.toggle-right {
+  right: 14px;
+}
+
+#app.left-open .panel-drawer-toggle.toggle-left,
+#app.right-open .panel-drawer-toggle.toggle-right {
+  opacity: 0;
+  pointer-events: none;
+  transform: scale(0.94);
+}
+
 /* Side Floating Panels */
 .panel {
   position: absolute;
@@ -349,10 +390,17 @@ html, body, #app {
   flex-direction: column;
   overflow-y: auto;
   z-index: 15;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
 }
 
 .left-panel {
   left: 14px;
+}
+
+.left-panel.is-collapsed {
+  transform: translateX(calc(-100% - 24px));
+  opacity: 0;
+  pointer-events: none;
 }
 
 .right-panel {
@@ -360,11 +408,35 @@ html, body, #app {
   width: 326px;
 }
 
+.right-panel.is-collapsed {
+  transform: translateX(calc(100% + 24px));
+  opacity: 0;
+  pointer-events: none;
+}
+
 .panel-header {
   display: flex;
   align-items: center;
   gap: 8px;
   margin-bottom: 10px;
+}
+
+.panel-collapse-btn {
+  margin-left: auto;
+  border: 1px solid var(--border-ink);
+  background: var(--paper-card);
+  color: var(--ink-secondary);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.panel-collapse-btn:hover {
+  background: #eae2d0;
+  color: var(--ink-primary);
 }
 
 .panel-header.compact {
@@ -713,8 +785,8 @@ input[type="range"] {
 /* Bottom Longitudinal Elevation Profile Drawer */
 .profile-drawer {
   position: absolute;
-  left: 338px;
-  right: 352px;
+  left: 14px;
+  right: 84px;
   bottom: 14px;
   height: 186px;
   background: var(--paper-bg);
@@ -726,7 +798,15 @@ input[type="range"] {
   display: flex;
   flex-direction: column;
   z-index: 18;
-  transition: transform 0.2s ease, opacity 0.2s ease;
+  transition: transform 0.2s ease, opacity 0.2s ease, left 0.22s ease, right 0.22s ease;
+}
+
+#app.left-open .profile-drawer {
+  left: 338px;
+}
+
+#app.right-open .profile-drawer {
+  right: 352px;
 }
 
 .profile-drawer.hidden {
@@ -964,14 +1044,15 @@ input[type="range"] {
   background: #9e2f20;
 }
 
-.follow-hero-btn.ride-hero-btn {
-  background: #1b6b73;
-  border-color: #135057;
-  box-shadow: 0 2px 6px rgba(27, 107, 115, 0.28);
+.follow-hero-btn.is-tracking {
+  background: #24313a;
+  border-color: #161f26;
+  color: #f6f3eb;
+  box-shadow: 0 2px 6px rgba(22, 31, 38, 0.28);
 }
 
-.follow-hero-btn.ride-hero-btn:hover {
-  background: #14545b;
+.follow-hero-btn.is-tracking:hover {
+  background: #182229;
 }
 
 .train-follow-hud {
@@ -1064,6 +1145,41 @@ input[type="range"] {
   font-size: 12px;
   font-weight: 600;
   color: #8ce0b1;
+}
+
+.hud-next-stop {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: 10px;
+  border-left: 1px solid rgba(255, 255, 255, 0.16);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.hud-next-stop.hidden {
+  display: none;
+}
+
+.hud-next-label {
+  font-size: 10.5px;
+  color: #9fb0bc;
+}
+
+.hud-next-name {
+  color: #ffffff;
+  font-weight: 700;
+}
+
+.hud-next-dist {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: #7dd3fc;
+  background: rgba(125, 211, 252, 0.14);
+  border: 1px solid rgba(125, 211, 252, 0.32);
+  padding: 1px 6px;
+  border-radius: 3px;
 }
 
 .hud-mode-group,
@@ -1418,14 +1534,18 @@ input[type="range"] {
 
 .earth-gimbal {
   position: absolute;
-  right: 352px;
+  right: 16px;
   bottom: 14px;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 7px;
   z-index: 19;
-  transition: bottom 0.2s ease;
+  transition: bottom 0.2s ease, right 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+#app.right-open .earth-gimbal {
+  right: 352px;
 }
 
 .earth-gimbal.profile-open {
@@ -1517,5 +1637,88 @@ input[type="range"] {
     display: none;
   }
 }
+
+.hud-train-select {
+  background: rgba(20, 29, 38, 0.92);
+  color: #f6f2e8;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  border-radius: 4px;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  padding: 3px 6px;
+  max-width: 195px;
+  cursor: pointer;
+}
+
+.hud-train-select:focus {
+  outline: none;
+  border-color: #f0c954;
+}
+
+.train-tier-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.train-tier-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 3px;
+  border: 1px solid rgba(30, 41, 59, 0.2);
+  background: rgba(255, 255, 255, 0.78);
+  color: #1f2d38;
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.train-tier-chip b {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  opacity: 0.72;
+}
+
+.train-tier-chip.is-active {
+  background: #1f2f3d;
+  color: #f7f3e8;
+  border-color: #1f2f3d;
+}
+
+.train-tier-chip.is-active b {
+  opacity: 0.95;
+}
+
+.train-tier-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 6px;
+  margin: 7px 0 3px;
+  border-radius: 3px;
+  background: rgba(28, 42, 54, 0.08);
+  font-size: 11px;
+  color: #1e2d3b;
+}
+
+.train-tier-group-header:first-child {
+  margin-top: 0;
+}
+
+.tier-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tier-head-right {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: #546574;
+}
+
 
 

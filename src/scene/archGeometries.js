@@ -356,14 +356,14 @@ export function createArchitecturalBuildingMaterial({ vertexColors = false, useA
 }
 
 /**
- * Builds a single-draw-call merged 3D architectural BufferGeometry for ALL multi-track
- * railway station complexes (X-shaped crossing transfer stations, joined fan-sector concourses,
- * Y/T-branch junctions, curved 2-wing stations, and multi-corridor Grand Central hubs).
+ * Builds two lightweight merged 3D BufferGeometries (`{ frameGeo, glassGeo }`) for ALL
+ * railway stations in a Crystal Palace / modern European glass-and-steel train-shed style:
  *
- * Every railway arm passing through a station is covered by an over-track pitched train-shed wing
- * with open train portals, side colonnade pillars, raised skylight monitor, joined fan-sector
- * concourse decks bridging crossing wedges, and a central copper-domed transfer rotunda or
- * cross-gable bridge-station pavilion.
+ * - Repeating steel "口字形" portal frames (vertical H-columns + overhead tie-beam +
+ *   shallow vaulted roof rafters + longitudinal eave/ridge purlins & glass mullions)
+ * - Crystal-clear tinted glass roof & side curtain walls (`depthWrite: false`, low opacity)
+ *   so helicopter tracking and orbit views ALWAYS see trains cleanly inside every station!
+ * - Zero solid concrete walls and zero diagonal fan-sector wedges blocking tracks.
  */
 export function buildMultiTrackStationComplexGeometry(
   stationComplexes,
@@ -372,18 +372,19 @@ export function buildMultiTrackStationComplexGeometry(
   bldgHScale,
   elevScale = 0.0128
 ) {
-  const posArr = [];
-  const normArr = [];
-  const colArr = [];
-  const roofArr = [];
-  const maskArr = [];
-  const unitYArr = [];
+  const fPos = [];
+  const fNorm = [];
+  const fCol = [];
 
-  const wallColorTmp = new THREE.Color();
-  const roofColorTmp = new THREE.Color();
-  const crownRoofCol = new THREE.Color();
+  const gPos = [];
+  const gNorm = [];
 
-  const pushTri = (a, b, c, ox, oy, oz, mask, uA, uB, uC, wCol, rCol) => {
+  const steelDark = new THREE.Color(0x36434f);   // Primary steel portal frames
+  const steelMid = new THREE.Color(0x526475);    // Longitudinal purlins & mullions
+  const steelLight = new THREE.Color(0x7c8f9f);  // Ridge / arch highlights
+  const frameTint = new THREE.Color();
+
+  const pushTriTo = (posOut, normOut, colOut, a, b, c, ox, oy, oz, col) => {
     const abx = b[0] - a[0];
     const aby = b[1] - a[1];
     const abz = b[2] - a[2];
@@ -401,36 +402,34 @@ export function buildMultiTrackStationComplexGeometry(
 
     let p1 = b;
     let p2 = c;
-    let u1 = uB;
-    let u2 = uC;
     if (nx * ox + ny * oy + nz * oz < 0) {
       nx = -nx;
       ny = -ny;
       nz = -nz;
       p1 = c;
       p2 = b;
-      u1 = uC;
-      u2 = uB;
     }
 
-    posArr.push(a[0], a[1], a[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2]);
-    normArr.push(nx, ny, nz, nx, ny, nz, nx, ny, nz);
-    colArr.push(wCol.r, wCol.g, wCol.b, wCol.r, wCol.g, wCol.b, wCol.r, wCol.g, wCol.b);
-    roofArr.push(rCol.r, rCol.g, rCol.b, rCol.r, rCol.g, rCol.b, rCol.r, rCol.g, rCol.b);
-    maskArr.push(mask, mask, mask);
-    unitYArr.push(uA, u1, u2);
+    posOut.push(a[0], a[1], a[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2]);
+    normOut.push(nx, ny, nz, nx, ny, nz, nx, ny, nz);
+    if (colOut && col) {
+      colOut.push(col.r, col.g, col.b, col.r, col.g, col.b, col.r, col.g, col.b);
+    }
   };
 
-  const pushQuad = (a, b, c, d, ox, oy, oz, mask, uA, uB, uC, uD, wCol, rCol) => {
-    pushTri(a, b, c, ox, oy, oz, mask, uA, uB, uC, wCol, rCol);
-    pushTri(a, c, d, ox, oy, oz, mask, uA, uC, uD, wCol, rCol);
+  const pushFrameQuad = (a, b, c, d, ox, oy, oz, col) => {
+    pushTriTo(fPos, fNorm, fCol, a, b, c, ox, oy, oz, col);
+    pushTriTo(fPos, fNorm, fCol, a, c, d, ox, oy, oz, col);
   };
 
-  const pushOrientedBox = (
+  const pushGlassQuad = (a, b, c, d, ox, oy, oz) => {
+    pushTriTo(gPos, gNorm, null, a, b, c, ox, oy, oz, null);
+    pushTriTo(gPos, gNorm, null, a, c, d, ox, oy, oz, null);
+  };
+
+  const pushOrientedSteelBox = (
     cx, cz, ux, uz, rx, rz,
-    d0, d1, w0, w1, y0, y1,
-    mask, uBot, uTop, wCol, rCol,
-    includeBottom = false
+    d0, d1, w0, w1, y0, y1, col
   ) => {
     const pt = (d, w, y) => [cx + ux * d + rx * w, y, cz + uz * d + rz * w];
     const bFL = pt(d1, w0, y0);
@@ -443,42 +442,34 @@ export function buildMultiTrackStationComplexGeometry(
     const tBR = pt(d0, w1, y1);
     const tBL = pt(d0, w0, y1);
 
-    pushQuad(bFL, bFR, tFR, tFL, ux, 0, uz, mask, uBot, uBot, uTop, uTop, wCol, rCol);
-    pushQuad(bFR, bBR, tBR, tFR, rx, 0, rz, mask, uBot, uBot, uTop, uTop, wCol, rCol);
-    pushQuad(bBR, bBL, tBL, tBR, -ux, 0, -uz, mask, uBot, uBot, uTop, uTop, wCol, rCol);
-    pushQuad(bBL, bFL, tFL, tBL, -rx, 0, -rz, mask, uBot, uBot, uTop, uTop, wCol, rCol);
-    pushQuad(tBL, tFL, tFR, tBR, 0, 1, 0, mask, uTop, uTop, uTop, uTop, wCol, rCol);
-    if (includeBottom) {
-      pushQuad(bBL, bBR, bFR, bFL, 0, -1, 0, mask, uBot, uBot, uBot, uBot, wCol, rCol);
-    }
+    pushFrameQuad(bFL, bFR, tFR, tFL, ux, 0, uz, col);
+    pushFrameQuad(bFR, bBR, tBR, tFR, rx, 0, rz, col);
+    pushFrameQuad(bBR, bBL, tBL, tBR, -ux, 0, -uz, col);
+    pushFrameQuad(bBL, bFL, tFL, tBL, -rx, 0, -rz, col);
+    pushFrameQuad(tBL, tFL, tFR, tBR, 0, 1, 0, col);
+    pushFrameQuad(bBL, bBR, bFR, bFL, 0, -1, 0, col);
   };
 
-  const pushOrientedHippedRoof = (
+  // Sloped steel rafter beam between (wA, yA) and (wB, yB) over longitudinal slice [d0, d1]
+  const pushSlopedSteelBeam = (
     cx, cz, ux, uz, rx, rz,
-    bd0, bd1, bHalfW,
-    td0, td1, tHalfW,
-    y0, y1,
-    mask, u0, u1, wCol, rCol
+    d0, d1, wA, yA, wB, yB, thickY, col
   ) => {
     const pt = (d, w, y) => [cx + ux * d + rx * w, y, cz + uz * d + rz * w];
-    const bFL = pt(bd1, -bHalfW, y0);
-    const bFR = pt(bd1, +bHalfW, y0);
-    const bBR = pt(bd0, +bHalfW, y0);
-    const bBL = pt(bd0, -bHalfW, y0);
+    const bA0 = pt(d0, wA, yA);
+    const bA1 = pt(d1, wA, yA);
+    const bB0 = pt(d0, wB, yB);
+    const bB1 = pt(d1, wB, yB);
 
-    const tFL = pt(td1, -tHalfW, y1);
-    const tFR = pt(td1, +tHalfW, y1);
-    const tBR = pt(td0, +tHalfW, y1);
-    const tBL = pt(td0, -tHalfW, y1);
+    const tA0 = pt(d0, wA, yA + thickY);
+    const tA1 = pt(d1, wA, yA + thickY);
+    const tB0 = pt(d0, wB, yB + thickY);
+    const tB1 = pt(d1, wB, yB + thickY);
 
-    pushQuad(bFL, bFR, tFR, tFL, ux * 0.6, 0.8, uz * 0.6, mask, u0, u0, u1, u1, wCol, rCol);
-    pushQuad(bFR, bBR, tBR, tFR, rx * 0.6, 0.8, rz * 0.6, mask, u0, u0, u1, u1, wCol, rCol);
-    pushQuad(bBR, bBL, tBL, tBR, -ux * 0.6, 0.8, -uz * 0.6, mask, u0, u0, u1, u1, wCol, rCol);
-    pushQuad(bBL, bFL, tFL, tBL, -rx * 0.6, 0.8, -rz * 0.6, mask, u0, u0, u1, u1, wCol, rCol);
-    if (tHalfW > 0.002 && td1 - td0 > 0.002) {
-      pushQuad(tBL, tFL, tFR, tBR, 0, 1, 0, mask, u1, u1, u1, u1, wCol, rCol);
-    }
-    pushQuad(bBL, bBR, bFR, bFL, 0, -1, 0, mask, u0, u0, u0, u0, wCol, rCol);
+    pushFrameQuad(tA0, tA1, tB1, tB0, 0, 1, 0, col);
+    pushFrameQuad(bA0, bB0, bB1, bA1, 0, -1, 0, col);
+    pushFrameQuad(bA1, bB1, tB1, tA1, ux, 0, uz, col);
+    pushFrameQuad(bB0, bA0, tA0, tB0, -ux, 0, -uz, col);
   };
 
   for (let si = 0; si < stationComplexes.length; si++) {
@@ -491,10 +482,8 @@ export function buildMultiTrackStationComplexGeometry(
 
     const centerTerrY = Math.max(0.012, sampleTerrainY(cx, cz));
     let maxGroundY = centerTerrY;
-    let maxArmW = 12;
     for (let ai = 0; ai < arms.length; ai++) {
       const arm = arms[ai];
-      if (arm.widthM > maxArmW) maxArmW = arm.widthM;
       const tipX = cx + Math.sin(arm.angle) * arm.lenM * worldScale;
       const tipZ = cz + Math.cos(arm.angle) * arm.lenM * worldScale;
       const midX = (cx + tipX) * 0.5;
@@ -502,13 +491,7 @@ export function buildMultiTrackStationComplexGeometry(
       maxGroundY = Math.max(maxGroundY, sampleTerrainY(midX, midZ), sampleTerrainY(tipX, tipZ));
     }
 
-    const isMultiCorridor = Boolean(sc.isMultiCorridor || sc.isTransfer || arms.length >= 3);
     const isMain = Boolean(sc.isMain);
-    // Station style diversity: ~82% flat-roofed boxes ('flat_box' + 'flat_stepped'), ~11% 'simple_pitched', ~7% 'euro_classic'
-    const style = sc.stationStyle || 'flat_box';
-    const isFlatStyle = style === 'flat_box' || style === 'flat_stepped';
-    const crossingPlan = sc.crossingPlan || 'x_box'; // 'x_box' | 'joined_fans'
-
     let maxRelElevM = Number.isFinite(sc.maxRailRelElevM) ? sc.maxRailRelElevM : 0;
     for (let ai = 0; ai < arms.length; ai++) {
       if (Number.isFinite(arms[ai].railRelElevM)) {
@@ -518,19 +501,15 @@ export function buildMultiTrackStationComplexGeometry(
     if (maxRelElevM <= 0) {
       maxRelElevM = sc.hasElevated ? 8.0 : 1.6;
     }
-    const baseMinClear = sc.hasElevated ? 0.138 : isMain ? 0.096 : 0.082;
-    const clearH = Math.max(baseMinClear, (maxRelElevM + 5.2) * elevScale);
-    const ySoffit = maxGroundY + clearH;
-    const boxBodyH = (isMain ? 5.2 : isMultiCorridor ? 4.2 : 3.5) * bldgHScale;
-    const yBoxTop = ySoffit + boxBodyH;
 
-    wallColorTmp.setHex(sc.wallColorHex || 0xeeeff2);
-    roofColorTmp.setHex(sc.roofColorHex || 0xd6dde4);
-    crownRoofCol.setHex(sc.crownColorHex || sc.roofColorHex || 0xd6dde4);
+    const baseMinClear = sc.hasElevated ? 0.138 : isMain ? 0.098 : 0.084;
+    const clearH = Math.max(baseMinClear, (maxRelElevM + 5.4) * elevScale);
+    const yEave = maxGroundY + clearH;
+    const vaultRise = (isMain ? 3.2 : 2.1) * bldgHScale;
 
-    // Helper: check if world-unit point (px, pz) spanning vertical interval [yBot, yTop] is outside
-    // every OTHER railway arm's 3D train clearance throat so solid walls drop cleanly to ground
-    // without ever blocking a crossing track on any level!
+    // Subtle steel tint variation per station (cool architectural iron / brushed slate)
+    frameTint.copy(steelDark).lerp(steelMid, (si % 3) * 0.18);
+
     const isClearOfAllTrackThroats = (px, pz, skipArmIdx = -1, yBot = -Infinity, yTop = Infinity) => {
       const dx = px - cx;
       const dz = pz - cz;
@@ -548,12 +527,10 @@ export function buildMultiTrackStationComplexGeometry(
         const ukz = Math.cos(ak.angle);
         const akRelM = Number.isFinite(ak.railRelElevM) ? ak.railRelElevM : (sc.hasElevated ? 8.0 : 1.6);
 
-        // Skip collinear opposing arm belonging to the exact same track corridor & elevation
         if (skipArm && Math.abs(ukx * skipUx + ukz * skipUz) > 0.96 && Math.abs(akRelM - skipRelM) < 2.5) {
           continue;
         }
 
-        // Skip if vertical intervals do not overlap this arm's train envelope
         const akDeckY = maxGroundY + (akRelM - 0.8) * elevScale;
         const akTopY = maxGroundY + (akRelM + 4.4) * elevScale;
         if (yTop <= akDeckY || yBot >= akTopY) continue;
@@ -562,8 +539,7 @@ export function buildMultiTrackStationComplexGeometry(
         const rkz = -Math.sin(ak.angle);
         const alongU = dx * ukx + dz * ukz;
         const latU = Math.abs(dx * rkx + dz * rkz);
-        // Exact inner train running throat (44% of station arm width, never wider than the arm's own walls!)
-        const throatHalfU = ak.widthM * 0.44 * worldScale;
+        const throatHalfU = ak.widthM * 0.45 * worldScale;
         if (alongU > -0.02 && alongU < (ak.lenM + 2.5) * worldScale && latU < throatHalfU) {
           return false;
         }
@@ -571,7 +547,6 @@ export function buildMultiTrackStationComplexGeometry(
       return true;
     };
 
-    // === 1. STATION TRACK WINGS (CLEAN FLAT BOXES FOR ~82% OF STATIONS, VARIED PITCHED/HERITAGE FOR ~18%) ===
     for (let ai = 0; ai < arms.length; ai++) {
       const arm = arms[ai];
       const ux = Math.sin(arm.angle);
@@ -581,331 +556,168 @@ export function buildMultiTrackStationComplexGeometry(
 
       const lenU = arm.lenM * worldScale;
       const halfWU = (arm.widthM * 0.5) * worldScale;
-      // Micro-epsilon (0.35mm equivalent) completely eliminates coplanar GPU Z-fighting where flat X-wings cross!
-      const yEps = ai * 0.00038;
+      const yEps = ai * 0.00045;
+      const yArmEave = yEave + yEps;
+      const yArmMid = yArmEave + vaultRise * 0.68;
+      const yArmRidge = yArmEave + vaultRise;
 
-      // 1a. Solid clean box side-apron walls:
-      // - Upper enclosure wall always runs from deck level (or ground) up to roof soffit (ySoffit)
-      // - Grounded lower wall / concourse podium drops all the way to terrain (gY) wherever clear of lower crossing tracks!
       const armRelM = Number.isFinite(arm.railRelElevM) ? arm.railRelElevM : (sc.hasElevated ? 8.0 : 1.6);
       const isElevArm = armRelM >= 3.8;
-      const armDeckBotY = maxGroundY + Math.max(0.025, (armRelM - 1.5) * elevScale);
-      const wallThicknessU = Math.max(0.85 * worldScale, 0.0085);
-      const segSteps = Math.max(4, Math.ceil(arm.lenM / 7.0));
+      const armDeckBotY = maxGroundY + Math.max(0.024, (armRelM - 1.2) * elevScale);
 
-      for (const side of [-1, 1]) {
-        const wOuter = side * halfWU;
-        const wInner = side * (halfWU - wallThicknessU);
-        const w0 = Math.min(wInner, wOuter);
-        const w1 = Math.max(wInner, wOuter);
+      // Steel member dimensions (sleek iron-and-glass Crystal Palace proportions)
+      const colW = Math.max(0.45 * worldScale, 0.0048);
+      const colD = Math.max(0.55 * worldScale, 0.0058);
+      const beamH = Math.max(0.42 * bldgHScale, 0.0052);
+      const purlinW = colW * 0.72;
+      const purlinH = beamH * 0.78;
 
-        // Pass A: Full-height grounded wall (gY -> ySoffit) wherever clear of ALL other crossing tracks
-        let fullRunStart = -1;
-        // Pass B: Upper-only apron wall (armDeckBotY -> ySoffit) on elevated segments that fly over a lower crossing track
-        let upperRunStart = -1;
+      // Repeating "口字形" steel portal bays every ~7.5m
+      const bayCount = Math.max(2, Math.round(arm.lenM / 7.5));
+      const bayLenU = lenU / bayCount;
 
-        for (let s = 0; s <= segSteps; s++) {
-          const d0U = (s / segSteps) * lenU;
-          const d1U = ((s + 1) / segSteps) * lenU;
-          const dMidU = (d0U + d1U) * 0.5;
-          const mx = cx + ux * dMidU + rx * wOuter;
-          const mz = cz + uz * dMidU + rz * wOuter;
-          const p0x = cx + ux * d0U + rx * wInner;
-          const p0z = cz + uz * d0U + rz * wInner;
-          const p1x = cx + ux * d1U + rx * wInner;
-          const p1z = cz + uz * d1U + rz * wInner;
-          const segGroundY = Math.max(0.003, sampleTerrainY(mx, mz)) - 0.014;
+      // 1. Portal Frame Ribs (i = 0 .. bayCount)
+      for (let bi = 0; bi <= bayCount; bi++) {
+        const dCenter = bi * bayLenU;
+        const d0 = Math.max(0, dCenter - colD * 0.5);
+        const d1 = Math.min(lenU, dCenter + colD * 0.5);
 
-          const fullOk =
-            s < segSteps &&
-            isClearOfAllTrackThroats(p0x, p0z, ai, segGroundY, ySoffit) &&
-            isClearOfAllTrackThroats(mx, mz, ai, segGroundY, ySoffit) &&
-            isClearOfAllTrackThroats(p1x, p1z, ai, segGroundY, ySoffit);
+        // Left & Right vertical steel H-columns (drop to ground or deck where clear of crossing tracks)
+        for (const side of [-1, 1]) {
+          const wOuter = side * halfWU;
+          const wInner = side * (halfWU - colW);
+          const w0 = Math.min(wInner, wOuter);
+          const w1 = Math.max(wInner, wOuter);
 
-          const upperOnlyOk =
-            !fullOk &&
-            isElevArm &&
-            s < segSteps &&
-            isClearOfAllTrackThroats(p0x, p0z, ai, armDeckBotY, ySoffit) &&
-            isClearOfAllTrackThroats(mx, mz, ai, armDeckBotY, ySoffit) &&
-            isClearOfAllTrackThroats(p1x, p1z, ai, armDeckBotY, ySoffit);
+          const px = cx + ux * dCenter + rx * wOuter;
+          const pz = cz + uz * dCenter + rz * wOuter;
+          const gY = Math.max(0.003, sampleTerrainY(px, pz)) - 0.012;
 
-          if (fullOk && fullRunStart < 0) {
-            fullRunStart = s;
-          } else if (!fullOk && fullRunStart >= 0) {
-            const rsU = (fullRunStart / segSteps) * lenU;
-            const reU = (s / segSteps) * lenU;
-            if (reU - rsU > 0.018) {
-              const smX = cx + ux * ((rsU + reU) * 0.5) + rx * wOuter;
-              const smZ = cz + uz * ((rsU + reU) * 0.5) + rz * wOuter;
-              const gY = Math.max(0.003, sampleTerrainY(smX, smZ)) - 0.015;
-              if (ySoffit + 0.003 > gY + 0.01) {
-                pushOrientedBox(
-                  cx, cz, ux, uz, rx, rz,
-                  rsU, reU, w0, w1,
-                  gY, ySoffit + 0.003,
-                  0.0, 0.0, 0.45, wallColorTmp, roofColorTmp, false
-                );
-              }
-            }
-            fullRunStart = -1;
+          let colBotY = null;
+          if (isClearOfAllTrackThroats(px, pz, ai, gY, yArmEave)) {
+            colBotY = gY;
+          } else if (isElevArm && isClearOfAllTrackThroats(px, pz, ai, armDeckBotY, yArmEave)) {
+            colBotY = armDeckBotY;
           }
-
-          if (upperOnlyOk && upperRunStart < 0) {
-            upperRunStart = s;
-          } else if (!upperOnlyOk && upperRunStart >= 0) {
-            const rsU = (upperRunStart / segSteps) * lenU;
-            const reU = (s / segSteps) * lenU;
-            if (reU - rsU > 0.018 && ySoffit + 0.003 > armDeckBotY + 0.01) {
-              pushOrientedBox(
-                cx, cz, ux, uz, rx, rz,
-                rsU, reU, w0, w1,
-                armDeckBotY, ySoffit + 0.003,
-                0.0, 0.28, 0.45, wallColorTmp, roofColorTmp, true
-              );
-            }
-            upperRunStart = -1;
+          if (colBotY !== null && yArmEave > colBotY + 0.008) {
+            pushOrientedSteelBox(
+              cx, cz, ux, uz, rx, rz,
+              d0, d1, w0, w1,
+              colBotY, yArmEave + beamH,
+              frameTint
+            );
           }
         }
+
+        // Overhead horizontal steel tie-beam (completes the "口字形" portal!)
+        pushOrientedSteelBox(
+          cx, cz, ux, uz, rx, rz,
+          d0, d1, -halfWU, +halfWU,
+          yArmEave, yArmEave + beamH * 0.75,
+          frameTint
+        );
+
+        // Crystal Palace vaulted 4-segment steel arch rafters over the portal
+        const midW = halfWU * 0.52;
+        pushSlopedSteelBeam(cx, cz, ux, uz, rx, rz, d0, d1, -halfWU, yArmEave, -midW, yArmMid, beamH * 0.85, frameTint);
+        pushSlopedSteelBeam(cx, cz, ux, uz, rx, rz, d0, d1, -midW, yArmMid, 0, yArmRidge, beamH * 0.85, steelLight);
+        pushSlopedSteelBeam(cx, cz, ux, uz, rx, rz, d0, d1, 0, yArmRidge, +midW, yArmMid, beamH * 0.85, steelLight);
+        pushSlopedSteelBeam(cx, cz, ux, uz, rx, rz, d0, d1, +midW, yArmMid, +halfWU, yArmEave, beamH * 0.85, frameTint);
       }
 
-      if (isFlatStyle) {
-        // Clean Flat-Roofed Rectangular Box Wing ("平顶方盒子")
-        const yWingTop = yBoxTop + yEps;
-        const parapetH = 0.55 * bldgHScale;
-        pushOrientedBox(
+      // 2. Longitudinal Steel Purlins (left eave, left vault shoulder, center ridge, right vault shoulder, right eave)
+      const midW = halfWU * 0.52;
+      const purlinSpecs = [
+        { w: -halfWU + purlinW * 0.5, y: yArmEave, col: frameTint },
+        { w: +halfWU - purlinW * 0.5, y: yArmEave, col: frameTint },
+        { w: -midW, y: yArmMid, col: steelMid },
+        { w: +midW, y: yArmMid, col: steelMid },
+        { w: 0, y: yArmRidge, col: steelLight }
+      ];
+      for (const p of purlinSpecs) {
+        pushOrientedSteelBox(
           cx, cz, ux, uz, rx, rz,
-          0.0, lenU, -halfWU, +halfWU,
-          ySoffit, yWingTop,
-          0.0, 0.42, 0.92, wallColorTmp, roofColorTmp, true
-        );
-        // Flat top roof deck slab
-        pushOrientedBox(
-          cx, cz, ux, uz, rx, rz,
-          0.001, lenU - 0.001, -halfWU + 0.002, +halfWU - 0.002,
-          yWingTop, yWingTop + parapetH,
-          1.0, 0.94, 1.0, wallColorTmp, roofColorTmp, false
-        );
-      } else {
-        // Simple Pitched (11%) or Heritage European (7%) Wing
-        const corniceH = 0.55 * bldgHScale;
-        const roofRise = (style === 'euro_classic' ? (isMain ? 4.4 : 3.2) : 2.3) * bldgHScale;
-        const yFas1 = ySoffit + boxBodyH * 0.68;
-        const yCor1 = yFas1 + corniceH;
-        const yRidge = yCor1 + roofRise + yEps;
-
-        pushOrientedBox(
-          cx, cz, ux, uz, rx, rz,
-          0.0, lenU, -halfWU, +halfWU,
-          ySoffit, yFas1,
-          0.0, 0.40, 0.72, wallColorTmp, roofColorTmp, true
-        );
-        pushOrientedBox(
-          cx, cz, ux, uz, rx, rz,
-          -0.005, lenU + 0.006, -halfWU * 1.035, +halfWU * 1.035,
-          yFas1, yCor1,
-          0.35, 0.72, 0.78, wallColorTmp, roofColorTmp, true
-        );
-        const tipSetbackU = Math.min(lenU * 0.30, halfWU * 0.55);
-        pushOrientedHippedRoof(
-          cx, cz, ux, uz, rx, rz,
-          -0.006, lenU + 0.008, halfWU * 1.045,
-          0.0, Math.max(0.02, lenU - tipSetbackU), halfWU * (style === 'euro_classic' ? 0.36 : 0.08),
-          yCor1, yRidge,
-          1.0, 0.78, 0.98, wallColorTmp, roofColorTmp
+          0, lenU, p.w - purlinW * 0.5, p.w + purlinW * 0.5,
+          p.y, p.y + purlinH,
+          p.col
         );
       }
-    }
 
-    // === 2. JOINED FAN-SECTOR BOXES ("两个拼接的扇形站房") ON FAN-PLAN CROSSINGS & BENT STATIONS ===
-    if (arms.length >= 2) {
-      for (let ai = 0; ai < arms.length; ai++) {
-        const a0 = arms[ai];
-        const a1 = arms[(ai + 1) % arms.length];
-        let dTheta = a1.angle - a0.angle;
-        while (dTheta <= 0) dTheta += Math.PI * 2;
+      // 3. Crystal Palace Transparent Glass Vault Roof & Side Curtain Walls per bay
+      const pt = (d, w, y) => [cx + ux * d + rx * w, y, cz + uz * d + rz * w];
+      const glassRoofLift = beamH * 0.52;
+      for (let bi = 0; bi < bayCount; bi++) {
+        const d0 = bi * bayLenU;
+        const d1 = (bi + 1) * bayLenU;
+        const dMid = (d0 + d1) * 0.5;
 
-        if (arms.length === 2 && dTheta >= 3.03) continue;
-
-        let fanRadM = 0;
-        if (arms.length >= 3 && dTheta <= 2.15) {
-          // Only build wide joined fan-sectors when this crossing station uses 'joined_fans' planform
-          // (whereas 'x_box' keeps a crisp intersecting X-box silhouette + tight inner hub fillet!)
-          if (crossingPlan === 'joined_fans') {
-            const minL = Math.min(a0.lenM, a1.lenM);
-            const maxSafeChordM = minL * Math.max(0.46, Math.cos(dTheta * 0.5)) * 0.78;
-            fanRadM = Math.min(minL * 0.70, Math.max(Math.max(a0.widthM, a1.widthM) * 0.68, maxSafeChordM));
-          } else {
-            fanRadM = Math.max(a0.widthM, a1.widthM) * 0.54;
-          }
-        } else if (dTheta < 3.03) {
-          // Bent 2-arm station or obtuse X-corner fillet
-          fanRadM =
-            arms.length === 2
-              ? Math.min(Math.min(a0.lenM, a1.lenM) * 0.72, Math.max(a0.widthM, a1.widthM) * 0.85)
-              : Math.max(a0.widthM, a1.widthM) * 0.56;
+        // 4 vaulted glass roof panels (left eave -> left shoulder -> ridge -> right shoulder -> right eave)
+        const roofPts = [
+          [-halfWU, yArmEave + glassRoofLift],
+          [-midW, yArmMid + glassRoofLift],
+          [0, yArmRidge + glassRoofLift],
+          [+midW, yArmMid + glassRoofLift],
+          [+halfWU, yArmEave + glassRoofLift]
+        ];
+        for (let r = 0; r < 4; r++) {
+          const [wA, yA] = roofPts[r];
+          const [wB, yB] = roofPts[r + 1];
+          pushGlassQuad(
+            pt(d0, wA, yA),
+            pt(d1, wA, yA),
+            pt(d1, wB, yB),
+            pt(d0, wB, yB),
+            0, 1, 0
+          );
         }
 
-        if (fanRadM < 5.5) continue;
+        // Side glass curtain walls + mid-height horizontal steel mullion (only where clear of crossing tracks)
+        for (const side of [-1, 1]) {
+          const wGlass = side * (halfWU - colW * 0.5);
+          const mx = cx + ux * dMid + rx * wGlass;
+          const mz = cz + uz * dMid + rz * wGlass;
+          const gY = Math.max(0.005, sampleTerrainY(mx, mz));
+          const wallBotY = isClearOfAllTrackThroats(mx, mz, ai, gY, yArmEave)
+            ? gY + 0.006
+            : (isElevArm && isClearOfAllTrackThroats(mx, mz, ai, armDeckBotY, yArmEave) ? armDeckBotY : null);
 
-        const rU = fanRadM * worldScale;
-        // Flat-roofed box stations use crisp straight polygonal chamfer facets (1-2 straight edges, NEVER circular pie-fans!)
-        const slices = isFlatStyle
-          ? (dTheta > 1.35 ? 2 : 1)
-          : Math.max(3, Math.min(10, Math.ceil(dTheta / 0.19)));
-        const fanSoffitY = ySoffit + 0.0015;
-
-        if (isFlatStyle) {
-          // FLAT-ROOFED JOINED FAN SECTOR ("平顶拼接扇形站房")!
-          const fanTopY = yBoxTop + 0.55 * bldgHScale + 0.0022 + ai * 0.0002;
-          const fanWallTopY = fanTopY - 0.45 * bldgHScale;
-          const centerSoffit = [cx, fanSoffitY, cz];
-          const centerFlatTop = [cx, fanTopY, cz];
-
-          for (let s = 0; s < slices; s++) {
-            const t0 = a0.angle + (dTheta * s) / slices;
-            const t1 = a0.angle + (dTheta * (s + 1)) / slices;
-            const tm = (t0 + t1) * 0.5;
-            const outX = Math.sin(tm);
-            const outZ = Math.cos(tm);
-
-            const s0 = Math.sin(t0);
-            const c0 = Math.cos(t0);
-            const s1 = Math.sin(t1);
-            const c1 = Math.cos(t1);
-
-            // Drop solid outer corner concourse wall all the way to ground whenever clear of all track throats!
-            const midArcX = cx + outX * rU;
-            const midArcZ = cz + outZ * rU;
-            const arcGroundY = Math.max(0.003, sampleTerrainY(midArcX, midArcZ)) - 0.015;
-            const wallBotY = isClearOfAllTrackThroats(midArcX, midArcZ, -1, arcGroundY, fanSoffitY)
-              ? arcGroundY
-              : fanSoffitY;
-
-            const pBot0 = [cx + s0 * rU, wallBotY, cz + c0 * rU];
-            const pBot1 = [cx + s1 * rU, wallBotY, cz + c1 * rU];
-            const pWal0 = [cx + s0 * rU, fanWallTopY, cz + c0 * rU];
-            const pWal1 = [cx + s1 * rU, fanWallTopY, cz + c1 * rU];
-            const pTop0 = [cx + s0 * rU, fanTopY, cz + c0 * rU];
-            const pTop1 = [cx + s1 * rU, fanTopY, cz + c1 * rU];
-
-            pushQuad(pBot0, pBot1, pWal1, pWal0, outX, 0, outZ, 0.0, 0.08, 0.08, 0.92, 0.92, wallColorTmp, roofColorTmp);
-            pushQuad(pWal0, pWal1, pTop1, pTop0, outX, 0, outZ, 0.35, 0.92, 0.92, 0.98, 0.98, wallColorTmp, roofColorTmp);
-            pushTri(centerSoffit, [cx + s0 * rU, fanSoffitY, cz + c0 * rU], [cx + s1 * rU, fanSoffitY, cz + c1 * rU], 0, -1, 0, 0.2, 0.4, 0.4, 0.4, wallColorTmp, roofColorTmp);
-            // Perfectly flat fan-sector roof!
-            pushTri(centerFlatTop, pTop0, pTop1, 0, 1, 0, 1.0, 1.0, 1.0, 1.0, wallColorTmp, roofColorTmp);
-          }
-        } else {
-          // Pitched / Heritage Fan Sector
-          const fanWallTopY = ySoffit + boxBodyH * 0.74;
-          const fanApexY = yBoxTop + (isMain ? 3.2 : 2.2) * bldgHScale;
-          const centerSoffit = [cx, fanSoffitY, cz];
-          const centerApex = [cx, fanApexY, cz];
-
-          for (let s = 0; s < slices; s++) {
-            const t0 = a0.angle + (dTheta * s) / slices;
-            const t1 = a0.angle + (dTheta * (s + 1)) / slices;
-            const tm = (t0 + t1) * 0.5;
-            const outX = Math.sin(tm);
-            const outZ = Math.cos(tm);
-            const s0 = Math.sin(t0);
-            const c0 = Math.cos(t0);
-            const s1 = Math.sin(t1);
-            const c1 = Math.cos(t1);
-
-            const midArcX = cx + outX * rU;
-            const midArcZ = cz + outZ * rU;
-            const arcGroundY = Math.max(0.003, sampleTerrainY(midArcX, midArcZ)) - 0.015;
-            const wallBotY = isClearOfAllTrackThroats(midArcX, midArcZ, -1, arcGroundY, fanSoffitY)
-              ? arcGroundY
-              : fanSoffitY;
-
-            const pBot0 = [cx + s0 * rU, wallBotY, cz + c0 * rU];
-            const pBot1 = [cx + s1 * rU, wallBotY, cz + c1 * rU];
-            const pTop0 = [cx + s0 * rU, fanWallTopY, cz + c0 * rU];
-            const pTop1 = [cx + s1 * rU, fanWallTopY, cz + c1 * rU];
-
-            pushQuad(pBot0, pBot1, pTop1, pTop0, outX, 0, outZ, 0.0, 0.08, 0.08, 0.74, 0.74, wallColorTmp, roofColorTmp);
-            pushTri(centerSoffit, [cx + s0 * rU, fanSoffitY, cz + c0 * rU], [cx + s1 * rU, fanSoffitY, cz + c1 * rU], 0, -1, 0, 0.25, 0.36, 0.36, 0.36, wallColorTmp, roofColorTmp);
-            pushTri(centerApex, pTop0, pTop1, outX * 0.45, 0.9, outZ * 0.45, 1.0, 0.98, 0.76, 0.76, wallColorTmp, roofColorTmp);
+          if (wallBotY !== null && yArmEave > wallBotY + 0.015) {
+            // Transparent glass side curtain wall
+            pushGlassQuad(
+              pt(d0, wGlass, wallBotY),
+              pt(d1, wGlass, wallBotY),
+              pt(d1, wGlass, yArmEave),
+              pt(d0, wGlass, yArmEave),
+              side * rx, 0, side * rz
+            );
+            // Mid-height horizontal steel transom bar & base rail (crisp glass-curtain grid!)
+            const yMidBar = wallBotY + (yArmEave - wallBotY) * 0.52;
+            pushOrientedSteelBox(
+              cx, cz, ux, uz, rx, rz,
+              d0, d1, wGlass - purlinW * 0.35, wGlass + purlinW * 0.35,
+              yMidBar - purlinH * 0.32, yMidBar + purlinH * 0.32,
+              steelMid
+            );
+            pushOrientedSteelBox(
+              cx, cz, ux, uz, rx, rz,
+              d0, d1, wGlass - purlinW * 0.45, wGlass + purlinW * 0.45,
+              wallBotY, wallBotY + purlinH * 0.65,
+              frameTint
+            );
           }
         }
-      }
-    }
-
-    // === 3. OPTIONAL CENTRAL VOLUME (ONLY FOR 'flat_stepped' FLAT BOX OR RARE ~7% 'euro_classic') ===
-    if (style === 'flat_stepped') {
-      // Clean flat-roofed central concourse box (NO spires, NO pitched roof!)
-      const mainAng = arms[0].angle;
-      const ux = Math.sin(mainAng);
-      const uz = Math.cos(mainAng);
-      const rx = Math.cos(mainAng);
-      const rz = -Math.sin(mainAng);
-      const stepH = (isMain ? 3.4 : 2.3) * bldgHScale;
-      const yStep0 = yBoxTop + 0.3 * bldgHScale;
-      const yStep1 = yStep0 + stepH;
-
-      const cHalfD = Math.min(arms[0].lenM * 0.38, Math.max(6.8, maxArmW * 0.56)) * worldScale;
-      const cHalfW = (maxArmW * (isMultiCorridor ? 0.56 : 0.54)) * worldScale;
-
-      pushOrientedBox(
-        cx, cz, ux, uz, rx, rz,
-        -cHalfD, +cHalfD, -cHalfW, +cHalfW,
-        yStep0, yStep1,
-        0.0, 0.65, 0.96, wallColorTmp, crownRoofCol, false
-      );
-      pushOrientedBox(
-        cx, cz, ux, uz, rx, rz,
-        -cHalfD + 0.002, +cHalfD - 0.002, -cHalfW + 0.002, +cHalfW - 0.002,
-        yStep1, yStep1 + 0.4 * bldgHScale,
-        1.0, 0.96, 1.0, wallColorTmp, crownRoofCol, false
-      );
-    } else if (style === 'euro_classic') {
-      // Rare (~7%) European Heritage Station Central Pavilion
-      const rotRadU = Math.max(6.5, Math.min(isMain ? 16.0 : 10.5, maxArmW * 0.50)) * worldScale;
-      const rotEaveU = rotRadU * 1.06;
-      const yDrum0 = ySoffit + boxBodyH * 0.68;
-      const yDrum1 = yBoxTop + (isMain ? 4.8 : 3.2) * bldgHScale;
-      const yDomeTop = yDrum1 + (isMain ? 4.8 : 3.4) * bldgHScale;
-
-      const sides = 8;
-      const rotOff = (arms[0]?.angle || 0) + Math.PI / sides;
-      const apexDome = [cx, yDomeTop, cz];
-
-      for (let k = 0; k < sides; k++) {
-        const a0 = rotOff + (k / sides) * Math.PI * 2;
-        const a1 = rotOff + ((k + 1) / sides) * Math.PI * 2;
-        const am = (a0 + a1) * 0.5;
-        const ox = Math.sin(am);
-        const oz = Math.cos(am);
-        const s0 = Math.sin(a0);
-        const c0 = Math.cos(a0);
-        const s1 = Math.sin(a1);
-        const c1 = Math.cos(a1);
-
-        pushQuad(
-          [cx + s0 * rotRadU, yDrum0, cz + c0 * rotRadU],
-          [cx + s1 * rotRadU, yDrum0, cz + c1 * rotRadU],
-          [cx + s1 * rotRadU, yDrum1, cz + c1 * rotRadU],
-          [cx + s0 * rotRadU, yDrum1, cz + c0 * rotRadU],
-          ox, 0, oz, 0.0, 0.55, 0.55, 0.88, 0.88, wallColorTmp, crownRoofCol
-        );
-        pushTri(
-          apexDome,
-          [cx + s0 * rotEaveU, yDrum1, cz + c0 * rotEaveU],
-          [cx + s1 * rotEaveU, yDrum1, cz + c1 * rotEaveU],
-          ox * 0.65, 0.76, oz * 0.65, 1.0, 1.0, 0.90, 0.90, wallColorTmp, crownRoofCol
-        );
       }
     }
   }
 
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(posArr, 3));
-  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normArr, 3));
-  geo.setAttribute('color', new THREE.Float32BufferAttribute(colArr, 3));
-  geo.setAttribute('aRoofColor', new THREE.Float32BufferAttribute(roofArr, 3));
-  geo.setAttribute('aPartMask', new THREE.Float32BufferAttribute(maskArr, 1));
-  geo.setAttribute('aUnitY', new THREE.Float32BufferAttribute(unitYArr, 1));
-  return geo;
+  const frameGeo = new THREE.BufferGeometry();
+  frameGeo.setAttribute('position', new THREE.Float32BufferAttribute(fPos, 3));
+  frameGeo.setAttribute('normal', new THREE.Float32BufferAttribute(fNorm, 3));
+  frameGeo.setAttribute('color', new THREE.Float32BufferAttribute(fCol, 3));
+
+  const glassGeo = new THREE.BufferGeometry();
+  glassGeo.setAttribute('position', new THREE.Float32BufferAttribute(gPos, 3));
+  glassGeo.setAttribute('normal', new THREE.Float32BufferAttribute(gNorm, 3));
+
+  return { frameGeo, glassGeo };
 }

@@ -43,3 +43,7 @@ npm run build    # Production bundle in dist/
 - **3D Surface Fidelity & Non-Overlapping Roads (`src/scene/RailwayScene.js`, `src/core/urban.js`)**:
   - All open-air tracks render as solid colored 3D ribbons; mountain tunnels bore beneath the 3D terrain with concrete portal arches and subtle subsurface dashed guides.
   - Exact mesh-triangle barycentric sampling eliminates terrain pokethrough for draped streets, rivers, buildings, and surface tracks.
+
+## Credits
+
+Train models and tree style are adapted from the MIT-licensed [ownerofglory/transport-simulator](https://github.com/ownerofglory/transport-simulator) — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Open `/train-gallery.html` on the dev server to inspect every rolling-stock model up close.

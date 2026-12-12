@@ -5,8 +5,9 @@
 //    Intercity x Intercity) and enforces >= 7.8m vertical deck separation with smooth
 //    grade-limited ramps so no two lines ever collide on the same vertical level.
 
-const VERTICAL_CLEARANCE_M = 7.8; // Safe vertical clearance: lower train (~3.1m) + upper box girder (~2.3m) + air gap (~2.4m)
-const CROSSING_PROXIMITY_M = 18.0; // Treat two tracks within 18m as crossing/conflicting laterally
+const VERTICAL_CLEARANCE_M = 7.2; // Safe vertical clearance: lower train (~3.1m) + upper box girder (~2.1m) + air gap (~2.0m)
+const CROSSING_PROXIMITY_M = 11.0; // True crossing lateral proximity
+const PARALLEL_PROXIMITY_M = 7.4;  // Parallel side-by-side tracks >= 7.4m apart stay flat on the same deck
 
 function segToSegDistSq(ax, az, bx, bz, cx, cz, dx, dz) {
   const ux = bx - ax;
@@ -205,6 +206,8 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
     }
 
     // Grade-smooth transitions (intercity viaduct ramp <= 24‰) while preserving urban decks & water bridges
+    const pinStartY = line.fromStation && stationIntercityY.has(line.fromStation.id) ? stationIntercityY.get(line.fromStation.id) : null;
+    const pinEndY = line.toStation && stationIntercityY.has(line.toStation.id) ? stationIntercityY.get(line.toStation.id) : null;
     const maxSlope = Math.max(0.022, (line.trackSpec?.maxGradePermille || 18) / 1000 * 1.25);
     const y = new Float32Array(targetY);
     for (let pass = 0; pass < 6; pass++) {
@@ -213,20 +216,22 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
         const avg = y[i - 1] * 0.25 + y[i] * 0.5 + y[i + 1] * 0.25;
         y[i] = Math.max(minFloorY[i], avg);
       }
-      for (let i = 1; i < n; i++) {
+      for (let i = 1; i < n - 1; i++) {
         const ds = Math.max(1, stakes[i].distM - stakes[i - 1].distM);
         if (y[i] < y[i - 1] - maxSlope * ds) y[i] = y[i - 1] - maxSlope * ds;
         if (y[i] > y[i - 1] + maxSlope * ds && minFloorY[i] < y[i - 1] + maxSlope * ds) {
           y[i] = Math.max(minFloorY[i], y[i - 1] + maxSlope * ds);
         }
       }
-      for (let i = n - 2; i >= 0; i--) {
+      for (let i = n - 2; i >= 1; i--) {
         const ds = Math.max(1, stakes[i + 1].distM - stakes[i].distM);
         if (y[i] < y[i + 1] - maxSlope * ds) y[i] = y[i + 1] - maxSlope * ds;
         if (y[i] > y[i + 1] + maxSlope * ds && minFloorY[i] < y[i + 1] + maxSlope * ds) {
           y[i] = Math.max(minFloorY[i], y[i + 1] + maxSlope * ds);
         }
       }
+      if (pinStartY !== null) y[0] = pinStartY;
+      if (pinEndY !== null) y[n - 1] = pinEndY;
     }
 
     for (let i = 0; i < n; i++) {
@@ -279,10 +284,12 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
   let loopP = 500;
 
   for (const line of railwayLines) {
+    const tc = line.trackSpec?.trackCount || 2;
     corridors.push({
       id: line.id,
       kind: 'intercity',
       priority: icP++,
+      halfW: tc === 4 ? 12.5 : tc === 2 ? 6.5 : 3.5,
       isLoop: false,
       isBranch: false,
       parentLineId: null,
@@ -297,30 +304,72 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
     });
   }
 
-  // Process urban trunks before branches so branches can cleanly inherit parent elevation at junction
+  // Process urban trunks before branches, assigning each branch priority IMMEDIATELY after its parent
+  // (parentPrio + 0.01*k) so higher-priority trunks lift cleanly over BOTH parent AND branch in one acyclic DAG pass!
+  const urbanById = new Map(urbanLines.map(u => [u.id, u]));
+  const urbanPrioById = new Map();
+  const branchCountByParent = new Map();
   const sortedUrban = [...urbanLines].sort((a, b) => Number(Boolean(a.isBranch)) - Number(Boolean(b.isBranch)));
   for (const ul of sortedUrban) {
     const code = ul.spec?.code || 'urban_metro';
     let prio;
-    if (code === 'urban_tram') prio = tramP++;
-    else if (code === 'coastal_rail') prio = coastP++;
-    else if (code === 'urban_loop') prio = loopP++;
-    else prio = metroP++;
+    if (ul.isBranch && ul.parentLineId && urbanPrioById.has(ul.parentLineId)) {
+      const k = (branchCountByParent.get(ul.parentLineId) || 0) + 1;
+      branchCountByParent.set(ul.parentLineId, k);
+      prio = urbanPrioById.get(ul.parentLineId) + k * 0.01;
+    } else if (code === 'urban_tram') {
+      prio = tramP++;
+    } else if (code === 'coastal_rail') {
+      prio = coastP++;
+    } else if (code === 'urban_loop') {
+      prio = loopP++;
+    } else {
+      prio = metroP++;
+    }
+    urbanPrioById.set(ul.id, prio);
+
+    // Compute true branch junction endpoint (stakes[0] vs stakes[n-1] closest to parent line)
+    let jx = ul.junctionX;
+    let jz = ul.junctionZ;
+    if (ul.isBranch && ul.parentLineId && ul.stakes?.length >= 2 && (!Number.isFinite(jx) || !Number.isFinite(jz))) {
+      const parent = urbanById.get(ul.parentLineId);
+      if (parent?.stakes?.length >= 2) {
+        const minDistToParent = pt => {
+          let bd = Infinity;
+          for (let pi = 0; pi < parent.stakes.length - 1; pi++) {
+            const a = parent.stakes[pi], b = parent.stakes[pi + 1];
+            const vx = b.x - a.x, vz = b.z - a.z;
+            const l2 = vx * vx + vz * vz || 1;
+            const t = Math.max(0, Math.min(1, ((pt.x - a.x) * vx + (pt.z - a.z) * vz) / l2));
+            const d = Math.hypot(a.x + vx * t - pt.x, a.z + vz * t - pt.z);
+            if (d < bd) bd = d;
+          }
+          return bd;
+        };
+        const s0 = ul.stakes[0], s1 = ul.stakes[ul.stakes.length - 1];
+        const jStake = minDistToParent(s1) < minDistToParent(s0) ? s1 : s0;
+        jx = jStake.x;
+        jz = jStake.z;
+        ul.junctionX = jx;
+        ul.junctionZ = jz;
+      }
+    }
 
     corridors.push({
       id: ul.id,
       kind: code,
       priority: prio,
+      halfW: (ul.trackCount || 2) >= 2 ? 6.2 : 3.5,
       isLoop: Boolean(ul.isLoop),
       isBranch: Boolean(ul.isBranch),
       parentLineId: ul.parentLineId || null,
-      junctionX: ul.junctionX ?? ul.stakes[0]?.x ?? 0,
-      junctionZ: ul.junctionZ ?? ul.stakes[0]?.z ?? 0,
+      junctionX: jx ?? ul.stakes[0]?.x ?? 0,
+      junctionZ: jz ?? ul.stakes[0]?.z ?? 0,
       fromId: null,
       toId: null,
-      maxRampSlope: 0.042,
-      rampHalfM: 250,
-      plateauHalfM: 82,
+      maxRampSlope: 0.045,
+      rampHalfM: 220,
+      plateauHalfM: 100,
       stakes: ul.stakes,
       bbox: computeBBox(ul.stakes),
       ref: ul
@@ -338,21 +387,472 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
       if (cLo.toId && (cLo.toId === cHi.fromId || cLo.toId === cHi.toId)) sharedIds.push(cLo.toId);
       for (const sid of sharedIds) {
         const st = stations.find(s => s.id === sid);
-        if (st && Math.hypot(cx - st.x, cz - st.z) < 260) return true;
+        if (st && Math.hypot(cx - st.x, cz - st.z) < 155) return true;
       }
     }
-    // 2. Branch line & its parent line share tracks at the branch junction
+    // 2. Branch line & its parent line share tracks at the branch turnout/split zone
     if (cHi.isBranch && cHi.parentLineId === cLo.id) {
-      if (Math.hypot(cx - cHi.junctionX, cz - cHi.junctionZ) < 160) return true;
+      if (Math.hypot(cx - cHi.junctionX, cz - cHi.junctionZ) < 165) return true;
     }
     if (cLo.isBranch && cLo.parentLineId === cHi.id) {
-      if (Math.hypot(cx - cLo.junctionX, cz - cLo.junctionZ) < 160) return true;
+      if (Math.hypot(cx - cLo.junctionX, cz - cLo.junctionZ) < 165) return true;
     }
+    // 3. Street-level trams cross each other at-grade on city streets
+    if (cLo.kind === 'urban_tram' && cHi.kind === 'urban_tram') return true;
     return false;
   };
 
-  // Run up to 5 full sweeps in ascending priority order so multi-line hubs (3+ lines) stack cleanly
-  // (e.g., Tram +0.8m -> Intercity +8.0m -> Metro A +15.8m -> Metro B +23.6m -> Loop +31.4m)
+  // =========================================================================
+  // PHASE B0: Horizontal Side-by-Side Spreading for Parallel Urban Corridors
+  // Instead of stacking 3-4 parallel metro lines vertically like a layer cake,
+  // lay co-running parallel tracks flat side-by-side (10.5m-11.5m apart) on the same deck!
+  // =========================================================================
+  const recomputeStakeKinematics = (stakes, isLoop) => {
+    const n = stakes.length;
+    if (n < 2) return;
+    if (isLoop) {
+      stakes[n - 1].x = stakes[0].x;
+      stakes[n - 1].z = stakes[0].z;
+    }
+    let cum = 0;
+    stakes[0].distM = 0;
+    for (let i = 1; i < n; i++) {
+      cum += Math.hypot(stakes[i].x - stakes[i - 1].x, stakes[i].z - stakes[i - 1].z);
+      stakes[i].distM = cum;
+    }
+    for (let i = 0; i < n; i++) {
+      const prev = stakes[Math.max(0, i - 1)];
+      const next = stakes[Math.min(n - 1, i + 1)];
+      const dx = next.x - prev.x;
+      const dz = next.z - prev.z;
+      const len = Math.hypot(dx, dz) || 1;
+      stakes[i].tx = dx / len;
+      stakes[i].tz = dz / len;
+      stakes[i].terrainY = terrain.sampleElevationWorld(stakes[i].x, stakes[i].z);
+    }
+  };
+
+  for (let spreadPass = 0; spreadPass < 6; spreadPass++) {
+    let passMoved = false;
+    for (let hiIdx = 0; hiIdx < corridors.length; hiIdx++) {
+      const cHi = corridors[hiIdx];
+      if (cHi.kind === 'urban_tram') continue;
+      const sHi = cHi.stakes;
+      const nHi = sHi.length;
+      if (nHi < 4) continue;
+      const totalHiM = sHi[nHi - 1].distM;
+
+      const isPinned = i => {
+        if (cHi.kind === 'intercity') {
+          return i <= 5 || i >= nHi - 6 || sHi[i].distM < 395 || (totalHiM - sHi[i].distM) < 395;
+        }
+        if (cHi.isBranch) {
+          return sHi[i].distM < 115 || (totalHiM - sHi[i].distM) < 115;
+        }
+        return false;
+      };
+
+      const shiftX = new Float32Array(nHi);
+      const shiftZ = new Float32Array(nHi);
+      const reqMag = new Float32Array(nHi);
+      let anyShift = false;
+
+      for (let loIdx = 0; loIdx < hiIdx; loIdx++) {
+        const cLo = corridors[loIdx];
+        if (cLo.kind === 'urban_tram') continue;
+        const targetSep = cHi.halfW + cLo.halfW + 1.5;
+        const pad = targetSep + 10;
+        if (
+          cHi.bbox.maxX + pad < cLo.bbox.minX ||
+          cLo.bbox.maxX + pad < cHi.bbox.minX ||
+          cHi.bbox.maxZ + pad < cLo.bbox.minZ ||
+          cLo.bbox.maxZ + pad < cHi.bbox.minZ
+        ) continue;
+
+        const sLo = cLo.stakes;
+        const nLo = sLo.length;
+        const defaultSide = ((hiIdx + loIdx) % 2 === 0 ? 1 : -1);
+
+        for (let i = 0; i < nHi; i++) {
+          if (isPinned(i)) continue;
+          const st = sHi[i];
+          const px = st.x + shiftX[i];
+          const pz = st.z + shiftZ[i];
+          const tHx = st.tx || 0;
+          const tHz = st.tz || 1;
+
+          let bestD = targetSep;
+          let bestPushX = 0;
+          let bestPushZ = 0;
+          for (let j = 0; j < nLo - 1; j++) {
+            const a = sLo[j];
+            const b = sLo[j + 1];
+            if (
+              px < Math.min(a.x, b.x) - targetSep || px > Math.max(a.x, b.x) + targetSep ||
+              pz < Math.min(a.z, b.z) - targetSep || pz > Math.max(a.z, b.z) + targetSep
+            ) continue;
+            const vx = b.x - a.x;
+            const vz = b.z - a.z;
+            const len = Math.hypot(vx, vz) || 1;
+            const tLx = vx / len;
+            const tLz = vz / len;
+            // Spread horizontally whenever two tracks run parallel / shallow-angle (angle < ~48 deg)
+            if (Math.abs(tHx * tLx + tHz * tLz) < 0.66) continue;
+            const t = Math.max(0, Math.min(1, ((px - a.x) * vx + (pz - a.z) * vz) / (len * len)));
+            const qx = a.x + vx * t;
+            const qz = a.z + vz * t;
+            const rx = px - qx;
+            const rz = pz - qz;
+            const dist = Math.hypot(rx, rz);
+            if (dist >= bestD) continue;
+            if (shouldIgnoreCrossing(cLo, cHi, qx, qz)) continue;
+
+            const nx = -tLz;
+            const nz = tLx;
+            const signed = rx * nx + rz * nz;
+            const side = Math.abs(signed) > 1.2 ? Math.sign(signed) : defaultSide;
+            const pushMag = targetSep - dist;
+            bestD = dist;
+            bestPushX = nx * side * pushMag;
+            bestPushZ = nz * side * pushMag;
+          }
+
+          if (bestD < targetSep) {
+            shiftX[i] += bestPushX;
+            shiftZ[i] += bestPushZ;
+            reqMag[i] = Math.max(reqMag[i], Math.hypot(shiftX[i], shiftZ[i]));
+            anyShift = true;
+          }
+        }
+      }
+
+      if (anyShift) {
+        passMoved = true;
+        // Peak-preserving smooth lateral S-curve transitions (12 passes) so lateral spreading
+        // forms wide-radius railway S-curves without sharp elbows or shrinking separation
+        const tmpX = new Float32Array(nHi);
+        const tmpZ = new Float32Array(nHi);
+        for (let p = 0; p < 12; p++) {
+          for (let i = 0; i < nHi; i++) {
+            if (isPinned(i)) {
+              tmpX[i] = 0;
+              tmpZ[i] = 0;
+              continue;
+            }
+            const iPrev = i > 0 ? i - 1 : (cHi.isLoop ? nHi - 2 : 0);
+            const iNext = i < nHi - 1 ? i + 1 : (cHi.isLoop ? 1 : nHi - 1);
+            let sx = 0.25 * shiftX[iPrev] + 0.5 * shiftX[i] + 0.25 * shiftX[iNext];
+            let sz = 0.25 * shiftZ[iPrev] + 0.5 * shiftZ[i] + 0.25 * shiftZ[iNext];
+            if (reqMag[i] > 0.01) {
+              const curM = Math.hypot(sx, sz);
+              if (curM > 1e-4 && curM < reqMag[i]) {
+                const scale = reqMag[i] / curM;
+                sx *= scale;
+                sz *= scale;
+              }
+            }
+            tmpX[i] = sx;
+            tmpZ[i] = sz;
+          }
+          shiftX.set(tmpX);
+          shiftZ.set(tmpZ);
+        }
+        for (let i = 0; i < nHi; i++) {
+          sHi[i].x += shiftX[i];
+          sHi[i].z += shiftZ[i];
+        }
+        recomputeStakeKinematics(sHi, cHi.isLoop);
+        cHi.bbox = computeBBox(sHi);
+        if (cHi.ref) {
+          cHi.ref.totalM = sHi[nHi - 1].distM;
+          cHi.ref.lengthKm = Number((cHi.ref.totalM / 1000).toFixed(2));
+        }
+      }
+    }
+    if (!passMoved) break;
+  }
+
+  // Keep every urban branch junction endpoint snapped 100% onto its parent line after lateral spreading
+  const snapBranchToParent = cBr => {
+    if (!cBr.isBranch || !cBr.parentLineId || !corridorById.has(cBr.parentLineId)) return;
+    const parent = corridorById.get(cBr.parentLineId);
+    const sBr = cBr.stakes;
+    const nBr = sBr.length;
+    if (nBr < 2 || parent.stakes.length < 2) return;
+    const nearestOnParent = pt => {
+      let bestD = Infinity, qx = pt.x, qz = pt.z;
+      for (let pi = 0; pi < parent.stakes.length - 1; pi++) {
+        const a = parent.stakes[pi], b = parent.stakes[pi + 1];
+        const vx = b.x - a.x, vz = b.z - a.z;
+        const l2 = vx * vx + vz * vz || 1;
+        const t = Math.max(0, Math.min(1, ((pt.x - a.x) * vx + (pt.z - a.z) * vz) / l2));
+        const cx = a.x + vx * t, cz = a.z + vz * t;
+        const d = Math.hypot(cx - pt.x, cz - pt.z);
+        if (d < bestD) { bestD = d; qx = cx; qz = cz; }
+      }
+      return { bestD, qx, qz };
+    };
+    const h0 = nearestOnParent(sBr[0]);
+    const h1 = nearestOnParent(sBr[nBr - 1]);
+    const useEnd = h1.bestD < h0.bestD;
+    const hit = useEnd ? h1 : h0;
+    if (hit.bestD > 0.05 && hit.bestD < 80) {
+      const endIdx = useEnd ? nBr - 1 : 0;
+      const dx = hit.qx - sBr[endIdx].x;
+      const dz = hit.qz - sBr[endIdx].z;
+      const totalM = sBr[nBr - 1].distM;
+      for (let k = 0; k < nBr; k++) {
+        const d = useEnd ? totalM - sBr[k].distM : sBr[k].distM;
+        if (d >= 220) continue;
+        const w = 1 - smoothstep01(d / 220);
+        sBr[k].x += dx * w;
+        sBr[k].z += dz * w;
+      }
+      sBr[endIdx].x = hit.qx;
+      sBr[endIdx].z = hit.qz;
+      cBr.junctionX = hit.qx;
+      cBr.junctionZ = hit.qz;
+      if (cBr.ref) {
+        cBr.ref.junctionX = hit.qx;
+        cBr.ref.junctionZ = hit.qz;
+      }
+      recomputeStakeKinematics(sBr, false);
+      cBr.bbox = computeBBox(sBr);
+      if (cBr.ref) {
+        cBr.ref.totalM = sBr[nBr - 1].distM;
+        cBr.ref.lengthKm = Number((cBr.ref.totalM / 1000).toFixed(2));
+      }
+    }
+  };
+  for (const cBr of corridors) snapBranchToParent(cBr);
+
+  // =========================================================================
+  // PHASE B0.5: Cubic Bézier Horizontal Curve Smoothing & Adaptive Subdivision
+  // Converts coarse polygonal bends into C1-continuous Cubic Bézier railway arcs
+  // (<= ~3.5 deg per segment) while preserving straight station throat indices.
+  // =========================================================================
+  const angBetweenDeg = (ax, az, bx, bz) => {
+    const la = Math.hypot(ax, az);
+    const lb = Math.hypot(bx, bz);
+    if (la < 1e-6 || lb < 1e-6) return 0;
+    const dot = Math.max(-1, Math.min(1, (ax * bx + az * bz) / (la * lb)));
+    return Math.acos(dot) * (180 / Math.PI);
+  };
+
+  for (const c of corridors) {
+    const stakes = c.stakes;
+    const n = stakes.length;
+    if (n < 4) continue;
+    const isIC = c.kind === 'intercity';
+    const isLoop = c.isLoop;
+    const totalM = stakes[n - 1].distM;
+
+    const isFairPinned = i => {
+      if (!isLoop && (i === 0 || i === n - 1)) return true;
+      if (isIC && (i <= 5 || i >= n - 6 || stakes[i].distM < 395 || totalM - stakes[i].distM < 395)) return true;
+      if (c.isBranch && (stakes[i].distM < 90 || totalM - stakes[i].distM < 90)) return true;
+      return false;
+    };
+
+    // 1. Curvature-gated horizontal fairing (6 passes) to relax residual elbows > 5.5 deg
+    const fx = new Float32Array(n);
+    const fz = new Float32Array(n);
+    for (let pass = 0; pass < 6; pass++) {
+      let moved = false;
+      for (let i = 0; i < n; i++) {
+        fx[i] = stakes[i].x;
+        fz[i] = stakes[i].z;
+        if (isFairPinned(i)) continue;
+        const iPrev = i > 0 ? i - 1 : n - 2;
+        const iNext = i < n - 1 ? i + 1 : 1;
+        const deg = angBetweenDeg(
+          stakes[i].x - stakes[iPrev].x,
+          stakes[i].z - stakes[iPrev].z,
+          stakes[iNext].x - stakes[i].x,
+          stakes[iNext].z - stakes[i].z
+        );
+        if (deg > 5.5) {
+          fx[i] = 0.25 * stakes[iPrev].x + 0.5 * stakes[i].x + 0.25 * stakes[iNext].x;
+          fz[i] = 0.25 * stakes[iPrev].z + 0.5 * stakes[i].z + 0.25 * stakes[iNext].z;
+          moved = true;
+        }
+      }
+      if (!moved) break;
+      if (isLoop) {
+        fx[n - 1] = fx[0];
+        fz[n - 1] = fz[0];
+      }
+      for (let i = 0; i < n; i++) {
+        stakes[i].x = fx[i];
+        stakes[i].z = fz[i];
+      }
+    }
+    recomputeStakeKinematics(stakes, isLoop);
+
+    // Compute clean C1 chord-averaged unit tangents at every stake (loop-aware at seam)
+    const tangX = new Float32Array(n);
+    const tangZ = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      let pPrev, pNext;
+      if (isLoop && (i === 0 || i === n - 1)) {
+        pPrev = stakes[n - 2];
+        pNext = stakes[1];
+      } else {
+        pPrev = stakes[Math.max(0, i - 1)];
+        pNext = stakes[Math.min(n - 1, i + 1)];
+      }
+      const dx = pNext.x - pPrev.x;
+      const dz = pNext.z - pPrev.z;
+      const len = Math.hypot(dx, dz) || 1;
+      tangX[i] = dx / len;
+      tangZ[i] = dz / len;
+    }
+
+    // 2. Adaptive C1 Cubic Bézier subdivision on curved segments (clamped handle h = L/3 -> zero loops/overshoot)
+    const out = [stakes[0]];
+    const totalAfterFair = stakes[n - 1].distM;
+    for (let i = 0; i < n - 1; i++) {
+      const a = stakes[i];
+      const b = stakes[i + 1];
+      const dx = b.x - a.x;
+      const dz = b.z - a.z;
+      const segL = Math.hypot(dx, dz);
+
+      // Keep intercity straight station throats (stakes[0..5] & last 6 stakes) straight for turnout/clip checks
+      const inICThroat = isIC && (i < 5 || i >= n - 6 || a.distM < 390 || totalAfterFair - b.distM < 390);
+      if (inICThroat || segL < 4.0) {
+        if (inICThroat && segL > 75.0) {
+          out.push({
+            x: (a.x + b.x) * 0.5,
+            z: (a.z + b.z) * 0.5,
+            distM: 0,
+            designY: (a.designY + b.designY) * 0.5,
+            terrainY: (a.terrainY + b.terrainY) * 0.5,
+            struct: a.struct,
+            tx: 0,
+            tz: 1,
+            gradePermille: a.gradePermille || 0
+          });
+        }
+        out.push(b);
+        continue;
+      }
+
+      const t1x = tangX[i];
+      const t1z = tangZ[i];
+      const t2x = tangX[i + 1];
+      const t2z = tangZ[i + 1];
+      const maxDeg = Math.max(
+        angBetweenDeg(t1x, t1z, dx, dz),
+        angBetweenDeg(dx, dz, t2x, t2z),
+        angBetweenDeg(t1x, t1z, t2x, t2z)
+      );
+
+      if (maxDeg <= 1.8) {
+        out.push(b);
+        continue;
+      }
+
+      const subs = Math.max(2, Math.min(8, Math.ceil(maxDeg / 3.0)));
+      const h = segL / 3.0;
+      const b1x = a.x + t1x * h;
+      const b1z = a.z + t1z * h;
+      const b2x = b.x - t2x * h;
+      const b2z = b.z - t2z * h;
+
+      for (let s = 1; s < subs; s++) {
+        const u = s / subs;
+        const om = 1 - u;
+        const om2 = om * om;
+        const u2 = u * u;
+        const w0 = om2 * om;
+        const w1 = 3 * om2 * u;
+        const w2 = 3 * om * u2;
+        const w3 = u2 * u;
+        const px = w0 * a.x + w1 * b1x + w2 * b2x + w3 * b.x;
+        const pz = w0 * a.z + w1 * b1z + w2 * b2z + w3 * b.z;
+        out.push({
+          x: px,
+          z: pz,
+          distM: 0,
+          designY: a.designY + (b.designY - a.designY) * u,
+          terrainY: a.terrainY + (b.terrainY - a.terrainY) * u,
+          struct: u < 0.5 ? a.struct : b.struct,
+          tx: 0,
+          tz: 1,
+          gradePermille: a.gradePermille || 0
+        });
+      }
+      out.push(b);
+    }
+
+    recomputeStakeKinematics(out, isLoop);
+    c.stakes = out;
+    c.bbox = computeBBox(out);
+    if (c.ref) {
+      c.ref.stakes = out;
+      c.ref.totalM = out[out.length - 1].distM;
+      c.ref.lengthKm = Number((c.ref.totalM / 1000).toFixed(2));
+
+      // Re-project station stops, commuter stops & passing sidings onto subdivided stakes
+      if (c.ref.stops && c.ref.stops.length > 0) {
+        const lim = isLoop ? out.length - 1 : out.length;
+        for (const st of c.ref.stops) {
+          let bestIdx = 0;
+          let bestErr = Infinity;
+          for (let k = 0; k < lim; k++) {
+            const err = Math.hypot(out[k].x - st.x, out[k].z - st.z);
+            if (err < bestErr) {
+              bestErr = err;
+              bestIdx = k;
+            }
+          }
+          st.distM = out[bestIdx].distM;
+        }
+        if (!isLoop) {
+          for (let k = 1; k < c.ref.stops.length; k++) {
+            if (c.ref.stops[k].distM <= c.ref.stops[k - 1].distM + 35) {
+              c.ref.stops[k].distM = Math.min(c.ref.totalM, c.ref.stops[k - 1].distM + 100);
+            }
+          }
+        }
+      }
+      if (c.ref.commuterStops && c.ref.commuterStops.length > 0) {
+        for (const cs of c.ref.commuterStops) {
+          let bestIdx = 0;
+          let bestErr = Infinity;
+          for (let k = 0; k < out.length; k++) {
+            const err = Math.hypot(out[k].x - cs.x, out[k].z - cs.z);
+            if (err < bestErr) {
+              bestErr = err;
+              bestIdx = k;
+            }
+          }
+          cs.distM = out[bestIdx].distM;
+        }
+      }
+      if (c.ref.passingSidings && c.ref.passingSidings.length > 0) {
+        for (const sid of c.ref.passingSidings) {
+          let bestIdx = 0;
+          let bestErr = Infinity;
+          for (let k = 0; k < out.length; k++) {
+            const err = Math.hypot(out[k].x - sid.x, out[k].z - sid.z);
+            if (err < bestErr) {
+              bestErr = err;
+              bestIdx = k;
+            }
+          }
+          sid.stakeIndex = bestIdx;
+          sid.distM = out[bestIdx].distM;
+        }
+      }
+    }
+  }
+
+  // Re-snap urban branch junction endpoints onto the Bézier-subdivided parent lines
+  for (const cBr of corridors) snapBranchToParent(cBr);
+
+  // Run up to 5 full sweeps in ascending priority order for TRUE crossings only
   let totalCrossingsSeparated = 0;
 
   for (let sweep = 0; sweep < 5; sweep++) {
@@ -390,9 +890,11 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
 
       const baseY = new Float32Array(nHi);
       const reqFloor = new Float32Array(nHi);
+      const nonParentReqFloor = new Float32Array(nHi);
       for (let i = 0; i < nHi; i++) {
         baseY[i] = sHi[i].designY;
         reqFloor[i] = sHi[i].designY;
+        nonParentReqFloor[i] = sHi[i].designY;
       }
 
       let hadLift = false;
@@ -401,7 +903,8 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
         const cLo = corridors[loIdx];
         const bHi = cHi.bbox;
         const bLo = cLo.bbox;
-        const pad = CROSSING_PROXIMITY_M + 10;
+        const needSep = cHi.halfW + cLo.halfW;
+        const pad = needSep + 10;
         if (
           bHi.maxX + pad < bLo.minX ||
           bLo.maxX + pad < bHi.minX ||
@@ -413,7 +916,7 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
 
         const sLo = cLo.stakes;
         const nLo = sLo.length;
-        const proxSq = CROSSING_PROXIMITY_M * CROSSING_PROXIMITY_M;
+        const proxSq = needSep * needSep;
 
         for (let i = 0; i < nHi - 1; i++) {
           if (isDeepTunnelAt(sHi, i)) continue;
@@ -438,7 +941,7 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
             if (isDeepTunnelAt(sLo, j)) continue;
 
             const res = segToSegDistSq(a.x, a.z, b.x, b.z, c.x, c.z, d.x, d.z);
-            if (res.distSq > proxSq) continue;
+            if (res.distSq >= proxSq) continue;
 
             const cx = a.x + (b.x - a.x) * res.sc;
             const cz = a.z + (b.z - a.z) * res.sc;
@@ -450,12 +953,15 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
             // If cHi is ALREADY safely above or below by >= VERTICAL_CLEARANCE_M, no lift needed
             if (Math.abs(hiY - loY) >= VERTICAL_CLEARANCE_M - 0.15) continue;
 
+            // Zero-collision vertical safety net (strict acyclic DAG: only lift cHi over cLo!)
             const targetY = loY + VERTICAL_CLEARANCE_M;
+            if (targetY <= hiY + 0.15) continue;
             const crossDistM = a.distM + (b.distM - a.distM) * res.sc;
 
             // Apply plateau + smooth cosine approach ramps along cHi
             const platH = cHi.plateauHalfM;
             const rampH = cHi.rampHalfM;
+            const isOwnParent = cHi.isBranch && cHi.parentLineId === cLo.id;
             for (let k = 0; k < nHi; k++) {
               const dk = arcDist(sHi, cHi.isLoop, sHi[k].distM, crossDistM);
               if (dk > rampH) continue;
@@ -466,6 +972,9 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
               if (needAtK > reqFloor[k]) {
                 reqFloor[k] = needAtK;
                 hadLift = true;
+              }
+              if (!isOwnParent && needAtK > nonParentReqFloor[k]) {
+                nonParentReqFloor[k] = needAtK;
               }
             }
             if (sweep === 0) totalCrossingsSeparated++;
@@ -480,8 +989,12 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
         const maxSlope = cHi.maxRampSlope;
         const reqLift = new Float32Array(nHi);
         const lift = new Float32Array(nHi);
+        const branchPinEnd = cHi.isBranch
+          ? (Math.hypot(sHi[nHi - 1].x - cHi.junctionX, sHi[nHi - 1].z - cHi.junctionZ) < Math.hypot(sHi[0].x - cHi.junctionX, sHi[0].z - cHi.junctionZ) ? nHi - 1 : 0)
+          : -1;
         for (let i = 0; i < nHi; i++) {
-          const l = Math.max(0, reqFloor[i] - baseY[i]);
+          let l = Math.max(0, reqFloor[i] - baseY[i]);
+          if (i === branchPinEnd) l = 0;
           reqLift[i] = l;
           lift[i] = l;
         }
@@ -495,6 +1008,7 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
             const ds = Math.max(1, Math.abs(sHi[i + 1].distM - sHi[i].distM));
             if (lift[i] < lift[i + 1] - maxSlope * ds) lift[i] = lift[i + 1] - maxSlope * ds;
           }
+          if (branchPinEnd >= 0) lift[branchPinEnd] = 0;
           if (cHi.isLoop && nHi > 2) {
             const wrapL = Math.max(lift[0], lift[nHi - 1]);
             lift[0] = wrapL;
@@ -511,12 +1025,140 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
           enforceLiftRampGrades();
         }
 
+        // If a non-parent crossing sits right at a branch's junction endpoint, propagate that lift
+        // to the branch's own parent at the junction (strictly acyclic since parentPrio > cLo.priority!)
+        if (branchPinEnd >= 0 && nonParentReqFloor[branchPinEnd] > baseY[branchPinEnd] + 0.15 && cHi.parentLineId && corridorById.has(cHi.parentLineId)) {
+          const parentC = corridorById.get(cHi.parentLineId);
+          const pStakes = parentC.stakes;
+          const jPt = sHi[branchPinEnd];
+          let bestIdx = 0, bestD = Infinity;
+          for (let pi = 0; pi < pStakes.length; pi++) {
+            const d = Math.hypot(pStakes[pi].x - jPt.x, pStakes[pi].z - jPt.z);
+            if (d < bestD) { bestD = d; bestIdx = pi; }
+          }
+          const needParentY = nonParentReqFloor[branchPinEnd];
+          if (needParentY > pStakes[bestIdx].designY + 0.1) {
+            const jDistM = pStakes[bestIdx].distM;
+            for (let k = 0; k < pStakes.length; k++) {
+              const dk = arcDist(pStakes, parentC.isLoop, pStakes[k].distM, jDistM);
+              if (dk > parentC.rampHalfM) continue;
+              const needK = dk <= parentC.plateauHalfM
+                ? needParentY
+                : pStakes[k].designY + Math.max(0, needParentY - pStakes[k].designY) * (1 - smoothstep01((dk - parentC.plateauHalfM) / (parentC.rampHalfM - parentC.plateauHalfM)));
+              if (needK > pStakes[k].designY) pStakes[k].designY = needK;
+            }
+          }
+        }
+
         for (let i = 0; i < nHi; i++) {
           sHi[i].designY = baseY[i] + Math.max(reqLift[i], lift[i]);
         }
       }
     }
-    if (sweepLifts === 0) break;
+    // Station & Branch Junction Pinning INSIDE the convergence sweep so any pin-induced lift
+    // is automatically re-checked on the next sweep -> 0 steps AND 0 3D overlaps simultaneously!
+    let pinChanged = false;
+    const finalStationY = new Map();
+    for (const line of railwayLines) {
+      const stakes = line.stakes;
+      if (!stakes || stakes.length < 2) continue;
+      if (line.fromStation) {
+        const prev = finalStationY.get(line.fromStation.id) ?? -Infinity;
+        finalStationY.set(line.fromStation.id, Math.max(prev, stakes[0].designY));
+      }
+      if (line.toStation) {
+        const prev = finalStationY.get(line.toStation.id) ?? -Infinity;
+        finalStationY.set(line.toStation.id, Math.max(prev, stakes[stakes.length - 1].designY));
+      }
+    }
+    const stationBlendM = 190;
+    for (const line of railwayLines) {
+      const stakes = line.stakes;
+      const n = stakes?.length || 0;
+      if (n < 2) continue;
+      const totalM = stakes[n - 1].distM;
+      if (line.fromStation && finalStationY.has(line.fromStation.id)) {
+        const targetY = finalStationY.get(line.fromStation.id);
+        const delta = targetY - stakes[0].designY;
+        if (Math.abs(delta) > 0.05) {
+          pinChanged = true;
+          for (let k = 0; k < n; k++) {
+            const d = stakes[k].distM;
+            if (d >= stationBlendM) break;
+            stakes[k].designY += delta * (1 - smoothstep01(d / stationBlendM));
+          }
+          stakes[0].designY = targetY;
+        }
+      }
+      if (line.toStation && finalStationY.has(line.toStation.id)) {
+        const targetY = finalStationY.get(line.toStation.id);
+        const delta = targetY - stakes[n - 1].designY;
+        if (Math.abs(delta) > 0.05) {
+          pinChanged = true;
+          for (let k = n - 1; k >= 0; k--) {
+            const d = totalM - stakes[k].distM;
+            if (d >= stationBlendM) break;
+            stakes[k].designY += delta * (1 - smoothstep01(d / stationBlendM));
+          }
+          stakes[n - 1].designY = targetY;
+        }
+      }
+    }
+    const branchBlendM = 90;
+    for (const ul of urbanLines) {
+      if (!ul.isBranch || !ul.parentLineId || !ul.stakes?.length) continue;
+      const parent = urbanLines.find(p => p.id === ul.parentLineId);
+      if (!parent?.stakes?.length) continue;
+      const sHi = ul.stakes;
+      const nHi = sHi.length;
+      const findNearestParent = endStake => {
+        let bestD = Infinity;
+        let parentY = endStake.designY;
+        for (let pi = 0; pi < parent.stakes.length - 1; pi++) {
+          const a = parent.stakes[pi];
+          const b = parent.stakes[pi + 1];
+          const vx = b.x - a.x;
+          const vz = b.z - a.z;
+          const len2 = vx * vx + vz * vz || 1;
+          const t = Math.max(0, Math.min(1, ((endStake.x - a.x) * vx + (endStake.z - a.z) * vz) / len2));
+          const px = a.x + vx * t;
+          const pz = a.z + vz * t;
+          const d = Math.hypot(px - endStake.x, pz - endStake.z);
+          if (d < bestD) {
+            bestD = d;
+            parentY = a.designY + (b.designY - a.designY) * t;
+          }
+        }
+        return { bestD, parentY };
+      };
+      const startHit = findNearestParent(sHi[0]);
+      const endHit = findNearestParent(sHi[nHi - 1]);
+      const useEnd = endHit.bestD < startHit.bestD;
+      const hit = useEnd ? endHit : startHit;
+      if (hit.bestD < 150) {
+        const endIdx = useEnd ? nHi - 1 : 0;
+        const totalM = sHi[nHi - 1].distM;
+        const delta = hit.parentY - sHi[endIdx].designY;
+        if (Math.abs(delta) > 0.05) {
+          pinChanged = true;
+          if (!useEnd) {
+            for (let k = 0; k < nHi; k++) {
+              const d0 = sHi[k].distM;
+              if (d0 >= branchBlendM) break;
+              sHi[k].designY += delta * (1 - smoothstep01(d0 / branchBlendM));
+            }
+          } else {
+            for (let k = nHi - 1; k >= 0; k--) {
+              const d0 = totalM - sHi[k].distM;
+              if (d0 >= branchBlendM) break;
+              sHi[k].designY += delta * (1 - smoothstep01(d0 / branchBlendM));
+            }
+          }
+          sHi[endIdx].designY = hit.parentY;
+        }
+      }
+    }
+    if (sweepLifts === 0 && !pinChanged) break;
   }
 
   // =========================================================================

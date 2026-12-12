@@ -9,6 +9,7 @@
 //     * Outside Core: 100% low-rise houses (矮房子, 5–9m) dense near the core and tapering smoothly sparser outward.
 
 import { createRNG } from './noise.js';
+import { createForestField } from './vegetation.js';
 import { PlanarRoadGraph, segToSegDist } from './roadGraph.js';
 import { computeLinePassingZones, PASSING_TURNOUT_HALF_M } from './trains.js';
 
@@ -448,18 +449,19 @@ export class UrbanWorldGenerator {
     };
 
     // 3. Reserve ALL Intercity Railways (non-tunnel) & ALL Urban Railways (loop, metro, coastal, tram)
+    // Enforce generous >= 5-6m physical clearance beyond outer rails on every track so buildings never clip trains
     for (const line of railwayLines) {
       const tc = line.trackSpec.trackCount;
-      const coarseHalfM = tc === 4 ? 30 : tc === 2 ? 22 : 16;
-      const baseExactHalfM = tc === 4 ? 15.5 : tc === 2 ? 10.5 : 8.0;
+      const coarseHalfM = tc === 4 ? 34 : tc === 2 ? 25 : 19;
+      const baseExactHalfM = tc === 4 ? 18.0 : tc === 2 ? 13.0 : 10.5;
       const passingZones = tc === 2 ? computeLinePassingZones(line, railwayLines) : [];
       for (let i = 0; i < line.stakes.length - 1; i++) {
         const a = line.stakes[i];
         const b = line.stakes[i + 1];
         const midDist = ((a.distM || 0) + (b.distM || 0)) * 0.5;
         const inPassingZone = passingZones.some((z) => Math.abs(midDist - z.distM) <= PASSING_TURNOUT_HALF_M);
-        const exactHalfM = inPassingZone ? 15.5 : baseExactHalfM;
-        markGlobalSeg(a.x, a.z, b.x, b.z, inPassingZone ? 28 : coarseHalfM, 1);
+        const exactHalfM = inPassingZone ? 18.0 : baseExactHalfM;
+        markGlobalSeg(a.x, a.z, b.x, b.z, inPassingZone ? 32 : coarseHalfM, 1);
         if (a.struct !== 'tunnel' || b.struct !== 'tunnel') {
           registerRailSeg(a.x, a.z, b.x, b.z, exactHalfM, line.id || 'intercity');
         }
@@ -469,12 +471,13 @@ export class UrbanWorldGenerator {
     if (urbanRailData && urbanRailData.urbanLines) {
       for (const uLine of urbanRailData.urbanLines) {
         const code = uLine.spec.code;
-        // Physical rail median half-width (twin flanking roads run at ±15m outside this median with zero overlap!)
+        const isSingle = (uLine.trackCount || 2) < 2;
+        // Physical rail right-of-way half-width (~5-6m clear margin beyond outer train body on all urban lines)
         const rowHalfM =
-          code === 'urban_loop' ? 5.6 :
-          code === 'coastal_rail' ? 5.6 :
-          code === 'urban_metro' ? 5.2 :
-          4.2; // urban_tram
+          code === 'urban_loop' ? 9.5 :
+          code === 'coastal_rail' ? (isSingle ? 8.0 : 9.5) :
+          code === 'urban_metro' ? (isSingle ? 7.8 : 9.0) :
+          (isSingle ? 7.0 : 8.2); // urban_tram
         const stakes = uLine.stakes;
         for (let i = 0; i < stakes.length - 1; i++) {
           const a = stakes[i];
@@ -694,7 +697,7 @@ export class UrbanWorldGenerator {
         const hasFourTracksAtStation = tc === 4 || tc === 2;
         const baseLenM = isMain ? (isHub ? 94 : isMajor ? 78 : 64) : 44;
         const baseWidthM =
-          (isMain ? (hasFourTracksAtStation ? 34 : 20) : (hasFourTracksAtStation ? 25 : 18.5)) +
+          (isMain ? (hasFourTracksAtStation ? 34 : 20) : (hasFourTracksAtStation ? 30 : 18.5)) +
           Math.min(7.0, Math.max(0, hit.bestD - 1.0) * 1.85);
         const sHit0 = line.stakes[hit.bestI];
         const sHit1 = line.stakes[Math.min(line.stakes.length - 1, hit.bestI + 1)];
@@ -2505,8 +2508,8 @@ export class UrbanWorldGenerator {
 
       // 0. Keep every Station Plaza Loop interior completely open & unobstructed!
       if (isInsideAnyPlaza(bx, bz, -(5.8 + roadRad))) return false;
-      // 1. Strict ZERO overlap with ANY railway (intercity, metro, loop, coastal, tram)
-      if (!isPointClearOfRails(bx, bz, footRad + 2.5)) return false;
+      // 1. Strict ZERO overlap with ANY railway (intercity, metro, loop, coastal, tram) with >= 3.5m extra setback
+      if (!isPointClearOfRails(bx, bz, footRad + 3.5)) return false;
       // 2. Strict ZERO overlap with ANY station canopy or terminal
       if (!isPointClearOfStationBoxes(bx, bz, footRad + 2.0)) return false;
       // 3. Strict ZERO overlap with ANY intercity highway
@@ -2578,21 +2581,128 @@ export class UrbanWorldGenerator {
       delete buildings[i]._footRad;
     }
 
-    // 13. Woodland vegetation clusters on foothills outside built-up station catchments
+    // 13. Woodland: clustered forests on foothills + lowland copses + scattered field trees,
+    //     all outside built-up station catchments. Shares its density field with the map texture.
     const trees = [];
-    const targetTrees = Math.min(4200, Math.round(this.terrain.widthKm * this.terrain.heightKm * 0.85));
+    const forestSeed = (this.terrain.seed | 0) + 777;
+    const forestDensity = createForestField(forestSeed);
+    const targetTrees = Math.min(52000, Math.round(this.terrain.widthKm * this.terrain.heightKm * 13));
     let attempts = 0;
-    while (trees.length < targetTrees && attempts < targetTrees * 4) {
+    while (trees.length < targetTrees && attempts < targetTrees * 7) {
       attempts++;
-      const wx = (rng() - 0.5) * (this.terrain.widthM - 800);
-      const wz = (rng() - 0.5) * (this.terrain.heightM - 800);
+      const wx = (rng() - 0.5) * (this.terrain.widthM - 600);
+      const wz = (rng() - 0.5) * (this.terrain.heightM - 600);
       const h = this.terrain.sampleElevationWorld(wx, wz);
-      if (h < 45 || h > 680) continue;
+      if (h < 2.5 || h > 940) continue;
+      const dens = forestDensity(wx, wz, h);
+      // isolated hedgerow / field trees keep open farmland from looking bare
+      if (rng() > dens * 0.96 + 0.018) continue;
       if (this.terrain.sampleRiverWorld(wx, wz) > 0.2) continue;
       if (evaluateTodAtPoint(wx, wz)) continue;
-      if (!isPointClearOfRails(wx, wz, 22) || !isPointClearOfHighways(wx, wz, 22)) continue;
+      if (!isPointClearOfRails(wx, wz, 16) || !isPointClearOfHighways(wx, wz, 16)) continue;
 
-      trees.push({ x: wx, z: wz, y: h, scale: 0.7 + rng() * 0.85 });
+      // conifers dominate at altitude, broadleaf in the lowlands
+      const coniferP = Math.min(0.92, Math.max(0.08, (h - 120) / 420));
+      trees.push({
+        x: wx,
+        z: wz,
+        y: h,
+        scale: 0.75 + rng() * 0.6,
+        kind: rng() < coniferP ? 'conifer' : 'broadleaf',
+        tone: rng()
+      });
+    }
+
+    // 13b. Urban Park & Boulevard 3D Trees (conflict-free with buildings, rails, stations & roads)
+    const isClearOfBuildings = (px, pz, padM) => {
+      const checkR = padM + 28;
+      const c0 = Math.floor((px - checkR) / bldgCellM);
+      const c1 = Math.floor((px + checkR) / bldgCellM);
+      const r0 = Math.floor((pz - checkR) / bldgCellM);
+      const r1 = Math.floor((pz + checkR) / bldgCellM);
+      for (let cx = c0; cx <= c1; cx++) {
+        for (let cz = r0; cz <= r1; cz++) {
+          const bkt = bldgHash.get(`${cx},${cz}`);
+          if (!bkt) continue;
+          for (let i = 0; i < bkt.length; i++) {
+            const o = buildings[bkt[i]];
+            const sep = Math.hypot(o.w * 0.5, o.d * 0.5) + padM;
+            const dx = px - o.x;
+            const dz = pz - o.z;
+            if (dx * dx + dz * dz < sep * sep) return false;
+          }
+        }
+      }
+      return true;
+    };
+
+    let urbanTreesAdded = 0;
+    const maxUrbanTrees = 6500;
+    // Boulevard trees lining major avenues (8.6m from centerline, outside 5.6m carriageway)
+    for (let ai = 0; ai < avenues.length && urbanTreesAdded < maxUrbanTrees * 0.65; ai++) {
+      const seg = avenues[ai];
+      const dx = seg.x1 - seg.x0;
+      const dz = seg.z1 - seg.z0;
+      const len = Math.hypot(dx, dz);
+      if (len < 28) continue;
+      const nx = -dz / len;
+      const nz = dx / len;
+      const count = Math.floor(len / 28);
+      for (let k = 0; k < count && urbanTreesAdded < maxUrbanTrees * 0.65; k++) {
+        const t = (k + 0.5) / count;
+        const bx = seg.x0 + dx * t;
+        const bz = seg.z0 + dz * t;
+        for (const side of [1, -1]) {
+          const tx = bx + nx * side * 8.6;
+          const tz = bz + nz * side * 8.6;
+          const h = this.terrain.sampleElevationWorld(tx, tz);
+          if (h < 1.8 || h > 520 || this.terrain.sampleRiverWorld(tx, tz) > 0.22) continue;
+          if (isInsideAnyPlaza(tx, tz, -3)) continue;
+          if (!isPointClearOfRails(tx, tz, 9.5) || !isPointClearOfStationBoxes(tx, tz, 6.5)) continue;
+          if (!isPointClearOfHighways(tx, tz, 13.5)) continue;
+          if (!isPointClearOfStreets(tx, tz, 1.2)) continue;
+          if (!isClearOfBuildings(tx, tz, 2.4)) continue;
+          trees.push({
+            x: tx,
+            z: tz,
+            y: h,
+            scale: 0.58 + rng() * 0.28,
+            kind: 'broadleaf',
+            tone: 0.25 + rng() * 0.5
+          });
+          urbanTreesAdded++;
+        }
+      }
+    }
+
+    // Urban park groves matching mapTexture.js parkField (> 0.76) inside station districts
+    for (let ni = 0; ni < allTodNodes.length && urbanTreesAdded < maxUrbanTrees; ni++) {
+      const nd = allTodNodes[ni];
+      const tries = nd.nodeType === 'main_city' ? 140 : 65;
+      for (let t = 0; t < tries && urbanTreesAdded < maxUrbanTrees; t++) {
+        const ang = rng() * Math.PI * 2;
+        const rad = Math.sqrt(rng()) * nd.catchR;
+        const tx = nd.x + Math.cos(ang) * rad;
+        const tz = nd.z + Math.sin(ang) * rad;
+        const parkField = 0.5 + 0.5 * Math.sin(tx * 0.0048 + 0.9) * Math.cos(tz * 0.0052 - 0.6);
+        if (parkField < 0.76) continue;
+        const h = this.terrain.sampleElevationWorld(tx, tz);
+        if (h < 1.8 || h > 520 || this.terrain.sampleRiverWorld(tx, tz) > 0.22) continue;
+        if (isInsideAnyPlaza(tx, tz, -3)) continue;
+        if (!isPointClearOfRails(tx, tz, 10.5) || !isPointClearOfStationBoxes(tx, tz, 7.5)) continue;
+        if (!isPointClearOfHighways(tx, tz, 14.0)) continue;
+        if (!isPointClearOfStreets(tx, tz, 3.2)) continue;
+        if (!isClearOfBuildings(tx, tz, 3.8)) continue;
+        trees.push({
+          x: tx,
+          z: tz,
+          y: h,
+          scale: 0.65 + rng() * 0.42,
+          kind: rng() < 0.18 ? 'conifer' : 'broadleaf',
+          tone: rng()
+        });
+        urbanTreesAdded++;
+      }
     }
 
     return {
@@ -2605,6 +2715,7 @@ export class UrbanWorldGenerator {
       stationStructures,
       buildings,
       trees,
+      forestSeed,
       topologyReport
     };
   }

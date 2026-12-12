@@ -2,6 +2,8 @@
 // Uses Bicubic Catmull-Rom elevation interpolation + analytical sub-pixel SDF coastline
 // anti-aliasing so shorelines and contours remain silky smooth when zoomed in.
 
+import { createForestField } from '../core/vegetation.js';
+
 function lerp(a, b, t) {
   return a + (b - a) * t;
 }
@@ -49,16 +51,22 @@ const SEA_STOPS = [
   [0,    [194, 224, 229]]
 ];
 
+// Lush countryside palette: fresh coastal meadows -> deeper green hills ->
+// alpine scrub -> bare rock -> snow caps.
 const LAND_STOPS = [
-  [0,    [237, 232, 223]],
-  [45,   [228, 234, 219]],
-  [120,  [214, 227, 205]],
-  [260,  [203, 220, 195]],
-  [460,  [214, 221, 196]],
-  [700,  [224, 217, 197]],
-  [980,  [220, 212, 198]],
-  [1320, [238, 235, 230]]
+  [0,    [190, 212, 152]],
+  [45,   [170, 202, 134]],
+  [120,  [150, 189, 117]],
+  [260,  [130, 171, 104]],
+  [460,  [124, 153, 98]],
+  [700,  [148, 152, 118]],
+  [980,  [170, 163, 146]],
+  [1320, [238, 238, 235]]
 ];
+
+const SAND_RGB = [228, 219, 184];
+const FOREST_RGB = [92, 138, 82];
+const FOREST_HIGH_RGB = [78, 118, 82];
 
 export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
   const showContours = opts.showContours ?? true;
@@ -126,6 +134,7 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
   }
 
   const districts = urbanData?.districts || [];
+  const forestDensity = urbanData?.forestSeed != null ? createForestField(urbanData.forestSeed) : null;
   // Bucket station catchment districts into a coarse 2.5km spatial grid for O(1) per-pixel lookup
   const dCellM = 2500;
   const dCols = Math.max(1, Math.ceil(terrain.widthM / dCellM));
@@ -191,6 +200,13 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
 
       if (sdfCoastPx > -1.25) {
         landRgb = samplePalette(LAND_STOPS, Math.max(0, z));
+        // Sandy beach fringe along the shoreline
+        if (z < 4.5) {
+          const sand = 1.0 - smoothstep(1.2, 4.5, z);
+          landRgb[0] = lerp(landRgb[0], SAND_RGB[0], sand);
+          landRgb[1] = lerp(landRgb[1], SAND_RGB[1], sand);
+          landRgb[2] = lerp(landRgb[2], SAND_RGB[2], sand);
+        }
         const worldX = ((px + 0.5) / w - 0.5) * terrain.widthM;
         const dzdx = (zR - zL) / (2 * pixelSizeM);
         const dzdy = (zD - zU) / (2 * pixelSizeM);
@@ -259,17 +275,17 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
             const cropRoll = hVal - Math.floor(hVal);
             let fR, fG, fB;
             if (cropRoll < 0.32) {
-              // Soft sage rice paddy
-              fR = 211; fG = 225; fB = 197;
+              // Fresh green rice paddy
+              fR = 166; fG = 204; fB = 126;
             } else if (cropRoll < 0.56) {
-              // Warm sunlit wheat / straw field
-              fR = 231; fG = 226; fB = 203;
+              // Golden wheat / rapeseed field
+              fR = 222; fG = 208; fB = 138;
             } else if (cropRoll < 0.80) {
-              // Fresh olive-celadon pasture / vegetable plot
-              fR = 203; fG = 220; fB = 192;
+              // Lush pasture / vegetable plot
+              fR = 146; fG = 190; fB = 112;
             } else {
-              // Light warm loamy / fallow parcel
-              fR = 226; fG = 222; fB = 209;
+              // Warm loamy fallow parcel
+              fR = 196; fG = 182; fB = 142;
             }
 
             // Subtle furrow stripe direction & delicate parcel bund/hedgerow edge
@@ -293,20 +309,35 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
           }
         }
 
+        // Woodland canopy (same density field that scatters the 3D trees)
+        if (forestDensity && maxUrban < 0.6) {
+          const fd = forestDensity(worldX, worldZ, z) * (1.0 - smoothstep(0.1, 0.6, maxUrban));
+          if (fd > 0.02) {
+            const hi = smoothstep(150, 520, z);
+            const fR = lerp(FOREST_RGB[0], FOREST_HIGH_RGB[0], hi);
+            const fG = lerp(FOREST_RGB[1], FOREST_HIGH_RGB[1], hi);
+            const fB = lerp(FOREST_RGB[2], FOREST_HIGH_RGB[2], hi);
+            const amt = fd * 0.82;
+            landRgb[0] = lerp(landRgb[0], fR, amt);
+            landRgb[1] = lerp(landRgb[1], fG, amt);
+            landRgb[2] = lerp(landRgb[2], fB, amt);
+          }
+        }
+
         if (maxUrban > 0) {
-          // Subtle celadon-green neighborhood park lawns woven organically into suburban fabric
+          // Green neighborhood park lawns woven organically into suburban fabric
           const parkField =
             0.5 + 0.5 * Math.sin(worldX * 0.0048 + 0.9) * Math.cos(worldZ * 0.0052 - 0.6);
           const isParkPatch = inTodCore < 0.15 && parkField > 0.78;
           const uBlend = Math.min(0.90, maxUrban * 1.22);
           if (isParkPatch) {
-            landRgb[0] = lerp(landRgb[0], 202, uBlend * 0.85);
-            landRgb[1] = lerp(landRgb[1], 221, uBlend * 0.85);
-            landRgb[2] = lerp(landRgb[2], 198, uBlend * 0.85);
+            landRgb[0] = lerp(landRgb[0], 146, uBlend * 0.85);
+            landRgb[1] = lerp(landRgb[1], 192, uBlend * 0.85);
+            landRgb[2] = lerp(landRgb[2], 118, uBlend * 0.85);
           } else {
-            landRgb[0] = lerp(landRgb[0], 240, uBlend);
-            landRgb[1] = lerp(landRgb[1], 234, uBlend);
-            landRgb[2] = lerp(landRgb[2], 225, uBlend);
+            landRgb[0] = lerp(landRgb[0], 228, uBlend);
+            landRgb[1] = lerp(landRgb[1], 226, uBlend);
+            landRgb[2] = lerp(landRgb[2], 216, uBlend);
           }
         }
         if (inTodCore > 0) {

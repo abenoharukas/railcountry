@@ -1,0 +1,72 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>train gallery</title>
+<style>html,body{margin:0;height:100%;background:#cfe0ea}canvas{display:block}</style></head>
+<body><script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { getCarGeometry, getTrainMaterial, getConsistLayoutUnits } from '/src/scene/trainModels.js';
+import {
+  hasTransportSimulatorModel,
+  getTransportConsistLayoutUnits,
+  createTransportCarGroup
+} from '/src/scene/transportVehicleAdapter.js';
+import { TRAIN_CLASSES } from '/src/core/trains.js';
+
+const r = new THREE.WebGLRenderer({ antialias: true });
+r.setPixelRatio(2);
+r.setSize(innerWidth, innerHeight);
+r.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(r.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xcfe0ea);
+scene.add(new THREE.HemisphereLight(0xf7f5f0, 0x8a9a80, 1.12));
+const sun = new THREE.DirectionalLight(0xfff5e4, 1.42);
+sun.position.set(-290, 370, 230);
+scene.add(sun);
+const fill = new THREE.DirectionalLight(0xdce7f2, 0.46);
+fill.position.set(250, 220, -260);
+scene.add(fill);
+
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(200, 200),
+  new THREE.MeshLambertMaterial({ color: 0x8fb070 })
+);
+ground.rotation.x = -Math.PI / 2;
+scene.add(ground);
+
+const cam = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.05, 500);
+const params = new URLSearchParams(location.search);
+cam.position.set(+(params.get('cx') ?? 14), +(params.get('cy') ?? 6), +(params.get('cz') ?? 18));
+const ctl = new OrbitControls(cam, r.domElement);
+ctl.target.set(+(params.get('tx') ?? 0), 0.6, +(params.get('tz') ?? 0));
+
+const mat = getTrainMaterial();
+const codes = Object.keys(TRAIN_CLASSES);
+codes.forEach((code, row) => {
+  const cls = TRAIN_CLASSES[code];
+  const count = cls.isFreight ? 5 : Math.min(cls.carCount, 3);
+  const usePorted = hasTransportSimulatorModel(cls);
+  const layout = usePorted
+    ? getTransportConsistLayoutUnits(cls, count)
+    : getConsistLayoutUnits(cls, count);
+  for (let ci = 0; ci < count; ci++) {
+    let obj;
+    if (usePorted) {
+      obj = createTransportCarGroup(cls, ci, count);
+    } else {
+      const { geometry, flip } = getCarGeometry(cls, ci, cls.carCount, 0);
+      obj = new THREE.Mesh(geometry, mat);
+      if (flip) obj.rotation.y = Math.PI;
+    }
+    obj.position.set((row - codes.length / 2) * 2.2, 0, layout.offsets[ci] - layout.offsets[0]);
+    scene.add(obj);
+  }
+});
+
+(function loop() {
+  ctl.update();
+  r.render(scene, cam);
+  requestAnimationFrame(loop);
+})();
+</script></body></html>

@@ -1,0 +1,46 @@
+{
+  "id": "db-br430-sbahn",
+  "kind": "s-bahn",
+  "displayName": "DB BR 430 S-Bahn (Stuttgart)",
+  "exteriorDetailStyle": "br430",
+  "materials": {
+    "shell": { "color": "#dfe2e0", "roughness": 0.34, "metalness": 0.08, "clearcoat": 0.46, "clearcoatRoughness": 0.19, "envMapIntensity": 1.05 },
+    "accent": { "color": "#178ebd", "roughness": 0.34, "clearcoat": 0.4 },
+    "dark": { "color": "#252b2e", "roughness": 0.31, "clearcoat": 0.16 },
+    "glass": { "color": "#83969c", "transparent": true, "opacity": 0.46, "roughness": 0.07, "metalness": 0.04, "clearcoat": 0.55, "envMapIntensity": 1.45, "doubleSided": true },
+    "interior": { "color": "#e4e1d8", "roughness": 0.88 },
+    "floor": { "color": "#8f9398", "roughness": 0.9 },
+    "seat": { "color": "#2454a6", "roughness": 0.88 },
+    "metal": { "color": "#989d9e", "roughness": 0.35, "metalness": 0.7 },
+    "headlight": { "color": "#ffffff", "emissive": "#fff4c7", "emissiveIntensity": 0.55 },
+    "tailLamp": { "color": "#8c1f1c", "emissive": "#7a1512", "emissiveIntensity": 0.35 },
+    "lowerBand": { "color": "#2e3437", "roughness": 0.38, "clearcoat": 0.12 },
+    "belt": { "color": "#dfe2e0", "roughness": 0.34, "metalness": 0.08, "clearcoat": 0.46, "clearcoatRoughness": 0.19 },
+    "door": { "color": "#454b50", "roughness": 0.4, "clearcoat": 0.24 },
+    "nose": { "color": "#e2e5e2", "roughness": 0.3, "metalness": 0.08, "clearcoat": 0.48, "clearcoatRoughness": 0.18 }
+  },
+  "logo": {
+    "text": "S",
+    "background": "#438b43",
+    "foreground": "#ffffff"
+  },
+  "destinationDisplay": {
+    "background": "#111",
+    "foreground": "#f0d36b"
+  },
+  "formation": {
+    "carCenters": [-25.2, -8.4, 8.4, 25.2],
+    "halfLengthM": 34.2,
+    "sectionNamePrefix": "Articulated car DB 430 section"
+  },
+  "layout": {
+    "doorZs": [-3.15, 3.15],
+    "windowZs": [-6.25, -4.85, -1.35, 0, 1.35, 4.85, 6.25],
+    "seatRowZs": [-6.2, -5.1, -1.35, 0, 1.35, 5.1, 6.2],
+    "seatXs": [-1.04, -0.58, 0.58, 1.04],
+    "poleZs": [-3.15, 0, 3.15],
+    "bogieZs": [-5.2, 5.2]
+  },
+  "pantograph": { "x": 0, "y": 3.86, "z": 8.5 },
+  "headlightBeamHeightM": 1.45
+}

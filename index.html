@@ -28,18 +28,17 @@
       <div class="survey-ticker" id="survey-ticker">
         <span class="ticker-dot" id="ticker-dot"></span>
         <span class="ticker-text" id="ticker-text">正在初始化广域山海地形、城镇街区与铁道干线...</span>
-        <div class="speed-pills" title="自动选线推演速度">
-          <button class="pill-btn active" data-speed="1">1×</button>
-          <button class="pill-btn" data-speed="3.5">3.5×</button>
-          <button class="pill-btn" data-speed="999">瞬时</button>
+        <div class="speed-pills" title="列车运行与自动建设仿真倍速">
+          <button class="pill-btn active" data-speed="1" title="1倍速实时运行">1×</button>
+          <button class="pill-btn" data-speed="3.5" title="3.5倍速加速运行">3.5×</button>
+          <button class="pill-btn" data-speed="10" title="10倍速极速运行（建设中将加速完工）">10×</button>
           <button class="pill-btn replay-btn" id="btn-replay" title="重新播放自动规划建设过程">重播建设</button>
         </div>
       </div>
 
-      <!-- 3D Google Earth Layer, Tilt, Zoom & Train Track/Ride Controls -->
+      <!-- 3D Google Earth Layer, Tilt, Zoom & Train Tracking Mode Toggle -->
       <div class="view-controls">
-        <button class="follow-hero-btn" id="btn-follow-random" title="像直升机一样在空中追踪列车，并实时绘制行迹轨迹线">🚁 追踪列车</button>
-        <button class="follow-hero-btn ride-hero-btn" id="btn-ride-random" title="坐进运行中的列车车厢内，透过前窗/侧窗游览沿途风景">🪟 车内游览</button>
+        <button class="follow-hero-btn" id="btn-follow-random" title="进入或退出列车追踪模式（进入后可在顶部子菜单切换车次与空中/车内视角）">🚁 追踪列车</button>
         <div class="segmented-toggle" id="contour-mode-toggle">
           <button class="seg-btn active" data-contours="on">地形等高线</button>
           <button class="seg-btn" data-contours="off">纯净底图</button>
@@ -68,6 +67,11 @@
         <span class="hud-sim-rate" id="hud-sim-rate" title="当前时间仿真倍率">1.0×</span>
       </div>
       <div class="hud-status" id="hud-status">区间巡航</div>
+      <div class="hud-next-stop" id="hud-next-stop" title="列车下一停靠站及剩余里程">
+        <span class="hud-next-label" id="hud-next-label">下一站</span>
+        <strong class="hud-next-name" id="hud-next-name">—</strong>
+        <span class="hud-next-dist" id="hud-next-dist">—</span>
+      </div>
       <div class="hud-mode-group" title="切换空中直升机追踪 / 车厢内游览视角">
         <button class="pill-btn hud-mode-btn active" id="btn-hud-mode-track">🚁 空中追踪</button>
         <button class="pill-btn hud-mode-btn" id="btn-hud-mode-ride">🪟 车内游览</button>
@@ -79,16 +83,22 @@
         <button class="pill-btn" id="btn-hud-reset-look" title="将车内视线回正">回正</button>
       </div>
       <div class="hud-actions">
+        <select class="hud-train-select" id="hud-train-select" title="按速度等级和车种选择要追踪的列车"></select>
         <button class="pill-btn" id="btn-next-train">换乘下一列</button>
         <button class="pill-btn hud-exit-btn" id="btn-exit-follow">退出 (ESC)</button>
       </div>
     </div>
 
+    <!-- Floating Panel Drawer Toggle Chips (panels collapsed by default for unobstructed 3D view) -->
+    <button class="panel-drawer-toggle toggle-left" id="btn-toggle-left-panel" title="展开世界地形与选线参数面板">⚙ 世界参数</button>
+    <button class="panel-drawer-toggle toggle-right" id="btn-toggle-right-panel" title="展开铁道路网与实时列车面板">路网与列车 ☰</button>
+
     <!-- Left Panel: Large-Scale World, Cities & Auto-Planning Controls -->
-    <aside class="panel left-panel">
+    <aside class="panel left-panel is-collapsed" id="left-panel">
       <div class="panel-header">
         <span class="panel-index">01</span>
         <h2>广域山海与城镇世界</h2>
+        <button class="panel-collapse-btn" id="btn-close-left-panel" title="收起左侧参数面板">◂ 收起</button>
       </div>
 
       <div class="control-section">
@@ -231,10 +241,11 @@
     </aside>
 
     <!-- Right Panel: Network KPIs, Corridors & Live Moving Trains Roster -->
-    <aside class="panel right-panel">
+    <aside class="panel right-panel is-collapsed" id="right-panel">
       <div class="panel-header">
         <span class="panel-index">03</span>
         <h2>铁道路网与实时列车</h2>
+        <button class="panel-collapse-btn" id="btn-close-right-panel" title="收起右侧面板">收起 ▸</button>
       </div>
 
       <div class="kpi-grid">
@@ -280,7 +291,8 @@
       </div>
 
       <div id="tab-pane-trains" class="tab-pane hidden">
-        <div class="corridor-list-hint">包含进出站加减速、爬坡降速、复复线超车与单线会让：</div>
+        <div class="corridor-list-hint">按速度等级与车种分类（G 动车 / D 城际 / S 通勤 / H 货运 / M 地铁 / Y 环线 / C 海岸 / T 电车）：</div>
+        <div class="train-tier-filters" id="train-class-filters"></div>
         <div class="corridor-list" id="train-roster-list"></div>
       </div>
     </aside>

@@ -151,17 +151,26 @@ export function computeLinePassingZones(line, allLines = []) {
 
   const zones = [];
 
-  const hasOppositeThroat = (stationId, ownThroatSign) => {
+  const hasOppositeMultiTrackThroat = (stationId, ownThroatSign) => {
     for (let i = 0; i < allLines.length; i++) {
       const other = allLines[i];
       if (!other || other === line || !other.stakes || other.stakes.length < 5) continue;
-      if (other.fromStation?.id === stationId && other.throatSignA !== ownThroatSign) return true;
-      if (other.toStation?.id === stationId && other.throatSignB !== ownThroatSign) return true;
+      // Opposite throat MUST be double-track (tc===2) or quad-track (tc===4) to form a 4-track station;
+      // single-track (tc===1) only flares to 2 tracks (+-0.5), so never flare a tc===2 line to +-1.5 against tc===1!
+      if ((other.trackSpec?.trackCount || 1) < 2) continue;
+      if (other.fromStation?.id === stationId && other.throatSignA !== ownThroatSign) {
+        const oMid = other.stakes[Math.min(other.stakes.length - 1, 2)];
+        if (other.trackSpec.trackCount === 4 || !oMid || oMid.struct !== 'tunnel') return true;
+      }
+      if (other.toStation?.id === stationId && other.throatSignB !== ownThroatSign) {
+        const oMid = other.stakes[Math.max(0, other.stakes.length - 3)];
+        if (other.trackSpec.trackCount === 4 || !oMid || oMid.struct !== 'tunnel') return true;
+      }
     }
     return false;
   };
 
-  if (line.fromStation && hasOppositeThroat(line.fromStation.id, line.throatSignA)) {
+  if (line.fromStation && hasOppositeMultiTrackThroat(line.fromStation.id, line.throatSignA)) {
     const midS = line.stakes[Math.min(line.stakes.length - 1, 2)];
     if (!midS || midS.struct !== 'tunnel') {
       zones.push({
@@ -173,7 +182,7 @@ export function computeLinePassingZones(line, allLines = []) {
     }
   }
 
-  if (line.toStation && hasOppositeThroat(line.toStation.id, line.throatSignB)) {
+  if (line.toStation && hasOppositeMultiTrackThroat(line.toStation.id, line.throatSignB)) {
     const midE = line.stakes[Math.max(0, line.stakes.length - 3)];
     if (!midE || midE.struct !== 'tunnel') {
       zones.push({
@@ -463,6 +472,8 @@ export class TrainSimulator {
           dwellTimer: 0,
           dwellIsTerminal: false,
           dwellStationName: '',
+          nextStationName: route.stations[nextStopIdx]?.name || '',
+          nextStationDistM: Math.max(0, (route.stationS[nextStopIdx] - centerS) * routeDir),
           inTunnel: false,
           onBridge: false,
           statusText: '区间巡航',
@@ -624,6 +635,14 @@ export class TrainSimulator {
           dwellTimer: 0,
           dwellIsTerminal: false,
           dwellStationName: '',
+          nextStationName: stops[nextStopIdx]?.name || '',
+          nextStationDistM: stops[nextStopIdx]
+            ? (isLoop
+                ? (sp.dir === 1
+                    ? ((stops[nextStopIdx].distM - centerS) % uLine.totalM + uLine.totalM) % uLine.totalM
+                    : ((centerS - stops[nextStopIdx].distM) % uLine.totalM + uLine.totalM) % uLine.totalM)
+                : Math.max(0, (stops[nextStopIdx].distM - centerS) * sp.dir))
+            : 0,
           inTunnel: false,
           onBridge: false,
           statusText: `${uLine.name} 市内运行`,
@@ -773,22 +792,45 @@ export class TrainSimulator {
     } else if (tc === 2) {
       // At 4-track passing stations (2台4线越行站): stopping trains diverge onto outer platform tracks (+-1.5),
       // while non-stop express/freight trains stay straight on inner express through-tracks (+-0.5)!
+      // At leg-boundary stations, enforce exact 1-to-1 lane agreement with the adjacent leg so cars NEVER jump.
       let absLane = 0.5;
       const zones = leg.line._passingZones;
       if (zones && zones.length > 0 && tr.stopStationIds) {
         for (let zi = 0; zi < zones.length; zi++) {
           const z = zones[zi];
-          if (!tr.stopStationIds.has(z.stationId)) continue;
           const dZone = Math.abs(lineDistM - z.distM);
-          if (dZone < PASSING_TURNOUT_HALF_M) {
-            if (dZone <= PASSING_PLAT_HALF_M) {
-              absLane = 1.5;
-              break;
+          if (dZone >= PASSING_TURNOUT_HALF_M) continue;
+
+          let shouldUseOuter = false;
+          if (z.kind === 'mid') {
+            shouldUseOuter = tr.stopStationIds.has(z.stationId);
+          } else {
+            const isAtLegStart = z.stationId === leg.startStation.id;
+            const adjLeg = isAtLegStart
+              ? (legIdx > 0 ? route.legs[legIdx - 1] : null)
+              : (legIdx < route.legs.length - 1 ? route.legs[legIdx + 1] : null);
+            if (!adjLeg) {
+              shouldUseOuter = tr.stopStationIds.has(z.stationId);
+            } else if (adjLeg.trackCount === 1) {
+              shouldUseOuter = false;
+            } else if (adjLeg.trackCount === 4) {
+              // Match the quad leg's exact lane at this station: inner 0.5 for express/freight, outer 1.5 for slow/D
+              shouldUseOuter = tr.preferredAbsLane > 0.5;
+            } else {
+              // Double-track <-> Double-track boundary: flare only if BOTH sides have a passing zone here
+              const adjHasZone = Boolean(adjLeg.line._passingZones?.some(az => az.stationId === z.stationId));
+              shouldUseOuter = adjHasZone && tr.stopStationIds.has(z.stationId);
             }
-            const u = (dZone - PASSING_PLAT_HALF_M) / (PASSING_TURNOUT_HALF_M - PASSING_PLAT_HALF_M);
-            const flareLane = 1.5 - 1.0 * smooth01(u);
-            if (flareLane > absLane) absLane = flareLane;
           }
+
+          if (!shouldUseOuter) continue;
+          if (dZone <= PASSING_PLAT_HALF_M) {
+            absLane = 1.5;
+            break;
+          }
+          const u = (dZone - PASSING_PLAT_HALF_M) / (PASSING_TURNOUT_HALF_M - PASSING_PLAT_HALF_M);
+          const flareLane = 1.5 - 1.0 * smooth01(u);
+          if (flareLane > absLane) absLane = flareLane;
         }
       }
       return baseSign * absLane;
@@ -799,9 +841,18 @@ export class TrainSimulator {
       let absLane = 1.5;
       const dStart = Math.max(0, sInLeg);
       const dEnd = Math.max(0, leg.lengthM - sInLeg);
-      // Only taper 4-track outer rails when meeting a single-track branch (tc===1); tc===2 stations now flare to 4 tracks!
-      const taperAtStart = legIdx > 0 && route.legs[legIdx - 1].trackCount < 2;
-      const taperAtEnd = legIdx < route.legs.length - 1 && route.legs[legIdx + 1].trackCount < 2;
+      const prevLeg = legIdx > 0 ? route.legs[legIdx - 1] : null;
+      const nextLeg = legIdx < route.legs.length - 1 ? route.legs[legIdx + 1] : null;
+      const adjSupportsFour = (adj, stationId) => {
+        if (!adj) return true;
+        if (adj.trackCount === 4) return true;
+        if (adj.trackCount === 2) {
+          return Boolean(adj.line._passingZones?.some(z => z.stationId === stationId));
+        }
+        return false;
+      };
+      const taperAtStart = prevLeg && !adjSupportsFour(prevLeg, leg.startStation.id);
+      const taperAtEnd = nextLeg && !adjSupportsFour(nextLeg, leg.endStation.id);
 
       if (taperAtStart && dStart < THROAT_XOVER_END_M) {
         const u = (dStart - THROAT_XOVER_START_M) / (THROAT_XOVER_END_M - THROAT_XOVER_START_M);
@@ -870,6 +921,7 @@ export class TrainSimulator {
         wx: st.x * worldScale + rnx * latUnits,
         wz: st.z * worldScale + rnz * latUnits,
         designY: st.designY ?? 3.0,
+        renderY: st.renderY,
         rtx,
         rtz,
         routeLane,
@@ -882,7 +934,7 @@ export class TrainSimulator {
     const stakes = leg.line.stakes;
     const lineLen = stakes[stakes.length - 1].distM;
 
-    let x, z, tx, tz, struct, designY;
+    let x, z, tx, tz, struct, designY, renderY;
     if (lineDistM < 0) {
       const s0 = stakes[0];
       const tLen = Math.hypot(s0.tx, s0.tz) || 1;
@@ -891,6 +943,7 @@ export class TrainSimulator {
       x = s0.x + tx * lineDistM;
       z = s0.z + tz * lineDistM;
       designY = s0.designY ?? 4.0;
+      renderY = s0.renderY;
       struct = 'ground';
     } else if (lineDistM > lineLen) {
       const sEnd = stakes[stakes.length - 1];
@@ -901,6 +954,7 @@ export class TrainSimulator {
       x = sEnd.x + tx * over;
       z = sEnd.z + tz * over;
       designY = sEnd.designY ?? 4.0;
+      renderY = sEnd.renderY;
       struct = 'ground';
     } else {
       const st = this.sampleStake(stakes, lineDistM);
@@ -910,6 +964,7 @@ export class TrainSimulator {
       x = st.x;
       z = st.z;
       designY = st.designY ?? 4.0;
+      renderY = st.renderY;
       struct = st.struct;
     }
 
@@ -926,6 +981,7 @@ export class TrainSimulator {
       wx: x * worldScale + rnx * latUnits,
       wz: z * worldScale + rnz * latUnits,
       designY,
+      renderY,
       rtx,
       rtz,
       routeLane,
@@ -997,6 +1053,10 @@ export class TrainSimulator {
         tr.statusText = tr.dwellIsTerminal
           ? `${tr.dwellStationName} 终到换端`
           : `${tr.dwellStationName} 停站办客`;
+        const upcomingDir = tr.dwellIsTerminal ? -tr.routeDir : tr.routeDir;
+        const upcomingIdx = this._findNextStopIndex(route, tr.stopIndices, tr.centerS, upcomingDir);
+        tr.nextStationName = route.stations[upcomingIdx]?.name || '';
+        tr.nextStationDistM = Math.max(0, (route.stationS[upcomingIdx] - tr.centerS) * upcomingDir);
 
         if (tr.dwellTimer <= 0) {
           if (tr.dwellIsTerminal) {
@@ -1008,13 +1068,15 @@ export class TrainSimulator {
             tr.turnback = {
               end: atStart ? 'start' : 'end',
               fromLane: arrivingLane,
-              // Guarantees zero lateral twitch even when zoomed out to 80km macro schematic scale!
-              minStartD: Math.max(0, tr.visualHalfSpanM + 12)
+              // Guarantees zero lateral twitch while capping crossover distance at macro zoom
+              minStartD: Math.max(0, Math.min(260, tr.visualHalfSpanM + 12))
             };
             tr.routeDir = -tr.routeDir;
           }
           // Advance target stop along routeDir (continuing straight through if intermediate station!)
           tr.nextStopIdx = this._findNextStopIndex(route, tr.stopIndices, tr.centerS, tr.routeDir);
+          tr.nextStationName = route.stations[tr.nextStopIdx]?.name || '';
+          tr.nextStationDistM = Math.max(0, (route.stationS[tr.nextStopIdx] - tr.centerS) * tr.routeDir);
           tr.state = 'cruising';
           this._syncCorridorState(tr);
         }
@@ -1061,8 +1123,10 @@ export class TrainSimulator {
         for (const other of peers) {
           if (other === tr || other.dir !== tr.dir || other.trackSlot !== tr.trackSlot) continue;
           const aheadM = (other.posM - tr.posM) * tr.dir;
-          if (aheadM > 0 && aheadM < 2600) {
-            const safeSpeed = aheadM < 900 ? 0 : other.speedKmh * ((aheadM - 900) / 1700);
+          const minClearM = Math.max(900, (tr.visualHalfSpanM || 60) + (other.visualHalfSpanM || 60) + 420);
+          const cautionM = minClearM + 1700;
+          if (aheadM > 0 && aheadM < cautionM) {
+            const safeSpeed = aheadM < minClearM ? 0 : other.speedKmh * ((aheadM - minClearM) / 1700);
             if (safeSpeed < signalTargetKmh) {
               signalTargetKmh = safeSpeed;
               statusOverride = '闭塞信号减速';
@@ -1118,6 +1182,8 @@ export class TrainSimulator {
 
       const stepM = (tr.speedKmh / 3.6) * simDt;
       tr.centerS += tr.routeDir * stepM;
+      tr.nextStationName = stopSt.name;
+      tr.nextStationDistM = Math.max(0, (stopS - tr.centerS) * tr.routeDir);
 
       // Check exact arrival at scheduled stop platform center
       if ((stopS - tr.centerS) * tr.routeDir <= Math.max(4, stepM * 1.05)) {
@@ -1129,6 +1195,10 @@ export class TrainSimulator {
         tr.dwellTimer = isTerminalStop
           ? (tr.cls.isFreight ? 55 : 42)
           : (tr.cls.isFreight ? 30 : 22);
+        const upcomingDir = isTerminalStop ? -tr.routeDir : tr.routeDir;
+        const upcomingIdx = this._findNextStopIndex(route, tr.stopIndices, tr.centerS, upcomingDir);
+        tr.nextStationName = route.stations[upcomingIdx]?.name || '';
+        tr.nextStationDistM = Math.max(0, (route.stationS[upcomingIdx] - tr.centerS) * upcomingDir);
         this._syncCorridorState(tr);
         continue;
       }
@@ -1232,10 +1302,27 @@ export class TrainSimulator {
     const stops = tr.stops;
     if (!stops || stops.length < 2) return;
 
+    const calcUrbanStopDist = (fromS, stopObj, dirSign) => {
+      if (!stopObj) return 0;
+      if (tr.isLoop) {
+        return dirSign === 1
+          ? ((stopObj.distM - fromS) % totalM + totalM) % totalM
+          : ((fromS - stopObj.distM) % totalM + totalM) % totalM;
+      }
+      return Math.max(0, (stopObj.distM - fromS) * dirSign);
+    };
+
     if (tr.state === 'dwelling') {
       tr.speedKmh = 0;
       tr.dwellTimer -= simDt;
       tr.statusText = `${tr.dwellStationName} 停站上下客`;
+      const upcomingDir = (!tr.isLoop && tr.dwellIsTerminal) ? -tr.routeDir : tr.routeDir;
+      const upcomingIdx = tr.isLoop
+        ? (tr.nextStopIdx + upcomingDir + stops.length) % stops.length
+        : Math.max(0, Math.min(stops.length - 1, tr.nextStopIdx + upcomingDir));
+      const upcomingStop = stops[upcomingIdx];
+      tr.nextStationName = upcomingStop?.name || '';
+      tr.nextStationDistM = calcUrbanStopDist(tr.centerS, upcomingStop, upcomingDir);
       if (tr.dwellTimer <= 0) {
         if (!tr.isLoop && tr.dwellIsTerminal) {
           tr.routeDir = -tr.routeDir;
@@ -1246,6 +1333,8 @@ export class TrainSimulator {
         } else {
           tr.nextStopIdx = Math.max(0, Math.min(stops.length - 1, tr.nextStopIdx + tr.routeDir));
         }
+        tr.nextStationName = stops[tr.nextStopIdx]?.name || '';
+        tr.nextStationDistM = calcUrbanStopDist(tr.centerS, stops[tr.nextStopIdx], tr.routeDir);
         tr.state = 'cruising';
       }
       return;
@@ -1266,11 +1355,33 @@ export class TrainSimulator {
     const neededBrakeDistM = (curMps * curMps) / (2 * brakeMps2) + 18;
 
     let targetKmh = tr.cls.maxSpeedKmh;
+    let headwayWait = false;
+    for (let i = 0; i < this.trains.length; i++) {
+      const other = this.trains[i];
+      if (other === tr || !other.isUrban || other.urbanLine !== uLine || other.routeDir !== tr.routeDir) continue;
+      const aheadM = tr.isLoop
+        ? (tr.routeDir === 1
+            ? ((other.centerS - tr.centerS) % totalM + totalM) % totalM
+            : ((tr.centerS - other.centerS) % totalM + totalM) % totalM)
+        : (other.centerS - tr.centerS) * tr.routeDir;
+      const minGapM = (tr.visualHalfSpanM || 30) + (other.visualHalfSpanM || 30) + 60;
+      const slowGapM = minGapM + 260;
+      if (aheadM > 0 && aheadM < slowGapM) {
+        const safeKmh = aheadM < minGapM ? 0 : other.speedKmh * ((aheadM - minGapM) / 260);
+        if (safeKmh < targetKmh) {
+          targetKmh = safeKmh;
+          headwayWait = safeKmh < 5;
+        }
+      }
+    }
     if (remDistM <= neededBrakeDistM) {
       tr.state = 'braking';
       const allowedMps = Math.sqrt(Math.max(0, 2 * brakeMps2 * Math.max(0, remDistM)));
       targetKmh = Math.min(targetKmh, Math.max(5, allowedMps * 3.6));
       tr.statusText = `进站 ${targetStop.name}`;
+    } else if (headwayWait) {
+      tr.state = 'siding_wait';
+      tr.statusText = '前方列车占线待避';
     } else {
       tr.state = 'cruising';
       tr.statusText = `开往 ${targetStop.name}`;
@@ -1291,6 +1402,12 @@ export class TrainSimulator {
       tr.dwellStationName = targetStop.name;
       tr.dwellIsTerminal = !tr.isLoop && (tr.nextStopIdx === 0 || tr.nextStopIdx === stops.length - 1);
       tr.dwellTimer = tr.dwellIsTerminal ? 32 : 18;
+      const upcomingDir = (!tr.isLoop && tr.dwellIsTerminal) ? -tr.routeDir : tr.routeDir;
+      const upcomingIdx = tr.isLoop
+        ? (tr.nextStopIdx + upcomingDir + stops.length) % stops.length
+        : Math.max(0, Math.min(stops.length - 1, tr.nextStopIdx + upcomingDir));
+      tr.nextStationName = stops[upcomingIdx]?.name || '';
+      tr.nextStationDistM = calcUrbanStopDist(tr.centerS, stops[upcomingIdx], upcomingDir);
       return;
     }
 
@@ -1301,6 +1418,8 @@ export class TrainSimulator {
       tr.centerS = Math.max(0, Math.min(totalM, tr.centerS));
     }
     tr.posM = tr.centerS;
+    tr.nextStationName = targetStop.name;
+    tr.nextStationDistM = calcUrbanStopDist(tr.centerS, targetStop, tr.routeDir);
   }
 
   sampleStake(stakes, distM) {
@@ -1326,6 +1445,7 @@ export class TrainSimulator {
       x: a.x + (b.x - a.x) * t,
       z: a.z + (b.z - a.z) * t,
       designY: a.designY + (b.designY - a.designY) * t,
+      renderY: Number.isFinite(a.renderY) && Number.isFinite(b.renderY) ? a.renderY + (b.renderY - a.renderY) * t : undefined,
       tx: a.tx + (b.tx - a.tx) * t,
       tz: a.tz + (b.tz - a.tz) * t,
       struct: t < 0.5 ? a.struct : b.struct,

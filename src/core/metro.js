@@ -161,13 +161,55 @@ function segIntersect2D(ax, az, bx, bz, cx, cz, dx, dz) {
   return null;
 }
 
+function evalCentripetalCR(p0, p1, p2, p3, u) {
+  const distPow = (a, b) => {
+    const d = Math.hypot(b.x - a.x, b.z - a.z);
+    return Math.pow(Math.max(1e-3, d), 0.5); // alpha = 0.5 (centripetal: zero cusps/loops)
+  };
+  const t0 = 0;
+  const t1 = t0 + distPow(p0, p1);
+  const t2 = t1 + distPow(p1, p2);
+  const t3 = t2 + distPow(p2, p3);
+  const t = t1 + (t2 - t1) * u;
+
+  const lerp2 = (a, b, ta, tb) => {
+    const denom = tb - ta;
+    const w = Math.abs(denom) > 1e-6 ? (t - ta) / denom : 0;
+    return { x: a.x + (b.x - a.x) * w, z: a.z + (b.z - a.z) * w };
+  };
+
+  const A1 = lerp2(p0, p1, t0, t1);
+  const A2 = lerp2(p1, p2, t1, t2);
+  const A3 = lerp2(p2, p3, t2, t3);
+  const B1 = lerp2(A1, A2, t0, t2);
+  const B2 = lerp2(A2, A3, t1, t3);
+  return lerp2(B1, B2, t1, t2);
+}
+
 function catmullRomSample(pts, isClosed, stepM = 45) {
-  const n = pts.length;
+  if (!pts || pts.length < 2) return [];
+
+  // Deduplicate near-coincident control points (< 8m) so spliced transfer hubs never create kinks
+  const clean = [pts[0]];
+  for (let i = 1; i < pts.length; i++) {
+    const prev = clean[clean.length - 1];
+    if (Math.hypot(pts[i].x - prev.x, pts[i].z - prev.z) >= 8) {
+      clean.push(pts[i]);
+    }
+  }
+  if (isClosed && clean.length > 2) {
+    const first = clean[0];
+    const last = clean[clean.length - 1];
+    if (Math.hypot(last.x - first.x, last.z - first.z) < 8) clean.pop();
+  }
+  const n = clean.length;
   if (n < 2) return [];
 
   const getP = i => {
-    if (isClosed) return pts[((i % n) + n) % n];
-    return pts[Math.max(0, Math.min(n - 1, i))];
+    if (isClosed) return clean[((i % n) + n) % n];
+    if (i < 0) return { x: 2 * clean[0].x - clean[1].x, z: 2 * clean[0].z - clean[1].z };
+    if (i >= n) return { x: 2 * clean[n - 1].x - clean[n - 2].x, z: 2 * clean[n - 1].z - clean[n - 2].z };
+    return clean[i];
   };
 
   const dense = [];
@@ -178,27 +220,12 @@ function catmullRomSample(pts, isClosed, stepM = 45) {
     const p2 = getP(i + 1);
     const p3 = getP(i + 2);
     const span = Math.hypot(p2.x - p1.x, p2.z - p1.z);
-    const subs = Math.max(5, Math.ceil(span / 24));
+    const subs = Math.max(6, Math.ceil(span / 18));
     for (let s = 0; s < subs; s++) {
-      const t = s / subs;
-      const t2 = t * t;
-      const t3 = t2 * t;
-      const x =
-        0.5 *
-        (2 * p1.x +
-          (-p0.x + p2.x) * t +
-          (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * t2 +
-          (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * t3);
-      const z =
-        0.5 *
-        (2 * p1.z +
-          (-p0.z + p2.z) * t +
-          (2 * p0.z - 5 * p1.z + 4 * p2.z - p3.z) * t2 +
-          (-p0.z + 3 * p1.z - 3 * p2.z + p3.z) * t3);
-      dense.push({ x, z });
+      dense.push(evalCentripetalCR(p0, p1, p2, p3, s / subs));
     }
   }
-  dense.push(isClosed ? { x: pts[0].x, z: pts[0].z } : { x: pts[n - 1].x, z: pts[n - 1].z });
+  dense.push(isClosed ? { x: clean[0].x, z: clean[0].z } : { x: clean[n - 1].x, z: clean[n - 1].z });
 
   const stakes = [];
   let accDist = 0;
@@ -235,6 +262,42 @@ function catmullRomSample(pts, isClosed, stepM = 45) {
   } else {
     tail.x = last.x;
     tail.z = last.z;
+  }
+
+  // Horizontal curvature fairing (8 passes) so railway curves transition smoothly without tight bends
+  const m = stakes.length;
+  if (m >= 4) {
+    const tmpX = new Float32Array(m);
+    const tmpZ = new Float32Array(m);
+    for (let pass = 0; pass < 8; pass++) {
+      for (let i = 0; i < m; i++) {
+        if (!isClosed && (i === 0 || i === m - 1)) {
+          tmpX[i] = stakes[i].x;
+          tmpZ[i] = stakes[i].z;
+          continue;
+        }
+        const iPrev = i > 0 ? i - 1 : m - 2;
+        const iNext = i < m - 1 ? i + 1 : 1;
+        tmpX[i] = 0.25 * stakes[iPrev].x + 0.5 * stakes[i].x + 0.25 * stakes[iNext].x;
+        tmpZ[i] = 0.25 * stakes[iPrev].z + 0.5 * stakes[i].z + 0.25 * stakes[iNext].z;
+      }
+      if (isClosed) {
+        tmpX[m - 1] = tmpX[0];
+        tmpZ[m - 1] = tmpZ[0];
+      }
+      for (let i = 0; i < m; i++) {
+        stakes[i].x = tmpX[i];
+        stakes[i].z = tmpZ[i];
+      }
+    }
+  }
+
+  // Recompute cumulative distM & unit tangents after fairing
+  let cum = 0;
+  stakes[0].distM = 0;
+  for (let i = 1; i < stakes.length; i++) {
+    cum += Math.hypot(stakes[i].x - stakes[i - 1].x, stakes[i].z - stakes[i - 1].z);
+    stakes[i].distM = cum;
   }
 
   for (let i = 0; i < stakes.length; i++) {
