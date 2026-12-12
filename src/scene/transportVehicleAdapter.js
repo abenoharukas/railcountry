@@ -98,6 +98,9 @@ function makeInteriorDisplayMaterial() {
 
 let _sharedBakedOpaqueMat = null;
 let _sharedBakedGlassMat = null;
+const _lod0GlassMats = new Set();
+let _currentNightGlow = 0;
+
 function getBakedMaterials() {
   if (!_sharedBakedOpaqueMat) {
     _sharedBakedOpaqueMat = new THREE.MeshStandardMaterial({
@@ -110,13 +113,38 @@ function getBakedMaterials() {
     _sharedBakedGlassMat = new THREE.MeshStandardMaterial({
       vertexColors: true,
       transparent: true,
-      opacity: 0.46,
+      opacity: 0.46 + _currentNightGlow * 0.28,
+      emissive: new THREE.Color(0xffdf9a),
+      emissiveIntensity: _currentNightGlow * 0.78,
       roughness: 0.08,
       metalness: 0.15,
       side: THREE.DoubleSide
     });
   }
   return { opaqueMat: _sharedBakedOpaqueMat, glassMat: _sharedBakedGlassMat };
+}
+
+export function setTransportNightGlow(nightFactor) {
+  _currentNightGlow = Math.max(0, Math.min(1, nightFactor));
+  if (_sharedBakedGlassMat) {
+    _sharedBakedGlassMat.emissiveIntensity = _currentNightGlow * 0.78;
+    _sharedBakedGlassMat.opacity = 0.46 + _currentNightGlow * 0.28;
+  }
+  for (const gMat of _lod0GlassMats) {
+    if (gMat.emissive) {
+      if (gMat.userData._origEmissiveHex === undefined) {
+        gMat.userData._origEmissiveHex = gMat.emissive.getHex();
+        gMat.userData._origEmissiveInt = gMat.emissiveIntensity ?? 0;
+      }
+      if (_currentNightGlow > 0.02) {
+        gMat.emissive.setHex(0xffe09c);
+        gMat.emissiveIntensity = Math.max(gMat.userData._origEmissiveInt, _currentNightGlow * 0.58);
+      } else {
+        gMat.emissive.setHex(gMat.userData._origEmissiveHex);
+        gMat.emissiveIntensity = gMat.userData._origEmissiveInt;
+      }
+    }
+  }
 }
 
 function flipTriangleWinding(geo) {
@@ -186,11 +214,15 @@ function buildMergedPbrCarGroup(pivot) {
     for (const g of geos) g.dispose();
     if (!merged) continue;
     merged.computeBoundingSphere();
+    if (mat.transparent && (mat.opacity ?? 1) < 0.85 && mat.emissive) {
+      _lod0GlassMats.add(mat);
+    }
     const mesh = new THREE.Mesh(merged, mat);
     mesh.renderOrder = renderOrder;
     mesh.userData.sharedResources = true;
     mergedGroup.add(mesh);
   }
+  if (_currentNightGlow > 0.02) setTransportNightGlow(_currentNightGlow);
   return mergedGroup;
 }
 
@@ -364,30 +396,28 @@ export function createFarTrainCarGeometry() {
 
   // Left (+X) & Right (-X) multi-band side walls + chamfered roof shoulders
   const bands = [
-    [y0, y1, hw, hw, 2.0], // underframe skirt
+    [y0, y1, hw, hw, 2.0], // underframe skirt (dark)
     [y1, y2, hw, hw, 1.0], // livery stripe
-    [y2, y3, hw, hw, 2.0], // dark continuous window band
+    [y2, y3, hw, hw, 2.2], // passenger window band (dark by day, warm glowing cabin strip at night!)
     [y3, y4, hw, hw, 0.0], // upper body frieze
     [y4, y5, hw, rw, 3.0]  // rounded roof shoulder
   ];
   for (const [ya, yb, xa, xb, mv] of bands) {
     const ny = xa !== xb ? 0.65 : 0;
     const nx = xa !== xb ? 0.76 : 1;
-    // +X side
     pushQuad([xa, ya, -hz], [xa, ya, hz], [xb, yb, hz], [xb, yb, -hz], nx, ny, 0, mv);
-    // -X side
     pushQuad([-xa, ya, hz], [-xa, ya, -hz], [-xb, yb, -hz], [-xb, yb, hz], -nx, ny, 0, mv);
   }
 
   // Top roof crown (+Y)
   pushQuad([-rw, y5, hz], [rw, y5, hz], [rw, y5, -hz], [-rw, y5, -hz], 0, 1, 0, 3.0);
 
-  // Front (+Z) & Rear (-Z) end caps (2 bands: lower body/stripe + upper windscreen)
+  // Front (+Z) & Rear (-Z) end caps (lower body + glowing windscreen/headlight band 2.4)
   pushQuad([-hw, y0, hz], [hw, y0, hz], [hw, y2, hz], [-hw, y2, hz], 0, 0, 1, 0.0);
-  pushQuad([-hw, y2, hz], [hw, y2, hz], [rw, y5, hz], [-rw, y5, hz], 0, 0.15, 0.99, 2.0);
+  pushQuad([-hw, y2, hz], [hw, y2, hz], [rw, y5, hz], [-rw, y5, hz], 0, 0.15, 0.99, 2.4);
 
   pushQuad([hw, y0, -hz], [-hw, y0, -hz], [-hw, y2, -hz], [hw, y2, -hz], 0, 0, -1, 0.0);
-  pushQuad([hw, y2, -hz], [-hw, y2, -hz], [-rw, y5, -hz], [rw, y5, -hz], 0, 0.15, -0.99, 2.0);
+  pushQuad([hw, y2, -hz], [-hw, y2, -hz], [-rw, y5, -hz], [rw, y5, -hz], 0, 0.15, -0.99, 2.4);
 
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
@@ -396,9 +426,11 @@ export function createFarTrainCarGeometry() {
   return geo;
 }
 
-export function createFarTrainCarMaterial() {
+export function createFarTrainCarMaterial(nightUniform = null) {
+  const uNight = nightUniform || { value: 0.0 };
   const mat = new THREE.MeshLambertMaterial({ color: 0xffffff });
   mat.onBeforeCompile = shader => {
+    shader.uniforms.uNightFactor = uNight;
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
@@ -418,22 +450,35 @@ export function createFarTrainCarMaterial() {
       .replace(
         '#include <common>',
         `#include <common>
+        uniform float uNightFactor;
         varying float vPartMask;
         varying vec3 vStripeCol;`
       )
       .replace(
         '#include <color_fragment>',
         `#include <color_fragment>
+        vec3 trainEmissive = vec3(0.0);
         if (vPartMask > 2.5) {
           diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.76, 0.79, 0.82), 0.45);
-        } else if (vPartMask > 1.5) {
+        } else if (vPartMask > 2.1) {
           diffuseColor.rgb = vec3(0.16, 0.23, 0.29);
+          if (uNightFactor > 0.02) {
+            vec3 glow = (vPartMask > 2.3) ? vec3(1.00, 0.95, 0.82) : vec3(1.00, 0.86, 0.56);
+            trainEmissive = glow * (uNightFactor * 0.92);
+          }
+        } else if (vPartMask > 1.5) {
+          diffuseColor.rgb = vec3(0.15, 0.20, 0.25);
         } else if (vPartMask > 0.5) {
           diffuseColor.rgb = vStripeCol;
         }`
+      )
+      .replace(
+        '#include <opaque_fragment>',
+        `outgoingLight += trainEmissive;
+        #include <opaque_fragment>`
       );
   };
-  mat.customProgramCacheKey = () => 'far-train-inst-lambert-v1';
+  mat.customProgramCacheKey = () => 'far-train-inst-lambert-v2';
   return mat;
 }
 

@@ -23,7 +23,10 @@ class RailCountryApp {
       followMode: 'track',
       rideSeat: 'front',
       activeRightTab: 'lines',
-      addingStation: false
+      addingStation: false,
+      timeHours: 14.5,
+      weatherMode: 'clear',
+      timeCycling: false
     };
 
     this.terrain = null;
@@ -45,7 +48,8 @@ class RailCountryApp {
       onHoverCoords: info => this.updateCoordReadout(info),
       onAddStationClick: (wx, wz) => this.handleAddCustomStation(wx, wz),
       onConstructionProgress: prog => this.updateConstructionTicker(prog),
-      onCameraChange: cam => this.updateCameraHud(cam)
+      onCameraChange: cam => this.updateCameraHud(cam),
+      onAtmosphereChange: (hours, mode) => this._syncAtmosphereUI(hours, mode, true)
     });
 
     // Default 1x real-time simulation & construction playback speed
@@ -303,11 +307,79 @@ class RailCountryApp {
       });
     });
 
+    // 24h Time-of-Day & Weather Controls
+    const elTimeSlider = document.getElementById('input-time-hours');
+    if (elTimeSlider) {
+      elTimeSlider.addEventListener('input', () => {
+        const h = Number(elTimeSlider.value);
+        this.setAtmosphereState(h, this.state.weatherMode);
+      });
+    }
+    document.querySelectorAll('#atm-time-presets .atm-chip[data-hour]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        this.setAtmosphereState(Number(btn.dataset.hour), this.state.weatherMode);
+      });
+    });
+    const btnCycle = document.getElementById('btn-time-cycle');
+    if (btnCycle) {
+      btnCycle.addEventListener('click', () => {
+        this.state.timeCycling = !this.state.timeCycling;
+        btnCycle.classList.toggle('is-active', this.state.timeCycling);
+        this.scene.setTimeCycleSpeed(this.state.timeCycling ? 0.55 : 0);
+      });
+    }
+    document.querySelectorAll('#atm-weather-group .atm-chip[data-weather]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        this.setAtmosphereState(this.state.timeHours, btn.dataset.weather);
+      });
+    });
+    this._syncAtmosphereUI(this.state.timeHours, this.state.weatherMode, false);
+
     window.addEventListener('resize', () => {
       if (this.state.selectedLineId) {
         const line = this.lines.find(l => l.id === this.state.selectedLineId);
         if (line) this.elevationChart.render(line);
       }
+    });
+  }
+
+  setAtmosphereState(hours, weatherMode) {
+    this.state.timeHours = ((Number(hours) % 24) + 24) % 24;
+    this.state.weatherMode = weatherMode || this.state.weatherMode;
+    this.scene.setAtmosphere(this.state.timeHours, this.state.weatherMode);
+    this._syncAtmosphereUI(this.state.timeHours, this.state.weatherMode, false);
+  }
+
+  _syncAtmosphereUI(hours, weatherMode, fromAutoCycle = false) {
+    const h = ((Number(hours) % 24) + 24) % 24;
+    this.state.timeHours = h;
+    this.state.weatherMode = weatherMode;
+
+    const totalMins = Math.round(h * 60) % 1440;
+    const hh = String(Math.floor(totalMins / 60)).padStart(2, '0');
+    const mm = String(totalMins % 60).padStart(2, '0');
+    const period =
+      h >= 5.2 && h < 8.5 ? '朝' :
+      h >= 8.5 && h < 16.5 ? '昼' :
+      h >= 16.5 && h < 19.2 ? '夕' : '夜';
+
+    const labelEl = document.getElementById('atm-time-label');
+    if (labelEl) {
+      const nextText = `${period} ${hh}:${mm}`;
+      if (labelEl.textContent !== nextText) labelEl.textContent = nextText;
+    }
+    const sliderEl = document.getElementById('input-time-hours');
+    if (sliderEl && (fromAutoCycle || Math.abs(Number(sliderEl.value) - h) > 0.02)) {
+      sliderEl.value = h.toFixed(2);
+    }
+
+    document.querySelectorAll('#atm-time-presets .atm-chip[data-hour]').forEach(btn => {
+      const targetH = Number(btn.dataset.hour);
+      const dist = Math.min(Math.abs(h - targetH), 24 - Math.abs(h - targetH));
+      btn.classList.toggle('is-active', dist < 0.45);
+    });
+    document.querySelectorAll('#atm-weather-group .atm-chip[data-weather]').forEach(btn => {
+      btn.classList.toggle('is-active', btn.dataset.weather === weatherMode);
     });
   }
 
@@ -603,15 +675,18 @@ class RailCountryApp {
 
     const drawer = document.getElementById('profile-drawer');
     const gimbal = document.getElementById('earth-gimbal');
+    const atmBar = document.getElementById('atmosphere-bar');
     const line = this.lines.find(l => l.id === lineId);
     if (!line) {
       drawer.classList.add('hidden');
       gimbal?.classList.remove('profile-open');
+      atmBar?.classList.remove('profile-open');
       return;
     }
 
     drawer.classList.remove('hidden');
     gimbal?.classList.add('profile-open');
+    atmBar?.classList.add('profile-open');
     const badge = document.getElementById('prof-spec-badge');
     badge.textContent = line.trackSpec.shortLabel;
     badge.style.background = line.trackSpec.colorHex;
@@ -928,5 +1003,5 @@ class RailCountryApp {
 }
 
 window.addEventListener('DOMContentLoaded', () => {
-  new RailCountryApp();
+  window.__RAILCOUNTRY_APP__ = new RailCountryApp();
 });

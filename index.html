@@ -345,6 +345,39 @@
       </div>
     </div>
 
+    <!-- Floating 24h Time-of-Day & Weather Control Bar -->
+    <div class="atmosphere-bar" id="atmosphere-bar">
+      <div class="atm-time-block">
+        <span class="atm-clock-badge mono-text" id="atm-time-label" title="当前国土时刻">昼 14:30</span>
+        <input
+          type="range"
+          id="input-time-hours"
+          class="atm-time-slider"
+          min="0"
+          max="24"
+          step="0.05"
+          value="14.5"
+          title="拖动调节 24 小时昼夜光照、夕阳与城市夜景亮光"
+        />
+        <div class="atm-time-presets" id="atm-time-presets">
+          <button class="atm-chip" data-hour="6.25" title="朝霞破晓 06:15">朝</button>
+          <button class="atm-chip is-active" data-hour="14.5" title="晴昼午后 14:30">昼</button>
+          <button class="atm-chip" data-hour="17.75" title="黄昏夕照 17:45">夕</button>
+          <button class="atm-chip" data-hour="21.5" title="万家灯火夜景 21:30">夜</button>
+          <button class="atm-chip atm-cycle-btn" id="btn-time-cycle" title="开启或暂停 24 小时昼夜自动流逝">⟳</button>
+        </div>
+      </div>
+      <span class="atm-divider"></span>
+      <div class="atm-weather-group" id="atm-weather-group" title="切换云层、雨雪与海雾天气">
+        <button class="atm-chip is-active" data-weather="clear">晴</button>
+        <button class="atm-chip" data-weather="cloudy">多云</button>
+        <button class="atm-chip" data-weather="overcast">阴</button>
+        <button class="atm-chip" data-weather="rain">雨</button>
+        <button class="atm-chip" data-weather="snow">雪</button>
+        <button class="atm-chip" data-weather="fog">雾</button>
+      </div>
+    </div>
+
     <!-- Bottom-Left Live Survey Coordinates, Camera Attitude & Google Earth Controls Hint -->
     <footer class="telemetry-footer">
       <div class="scale-bar-box">

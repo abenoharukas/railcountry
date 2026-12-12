@@ -15,10 +15,12 @@ import {
   createBakedTransportCarGroup,
   createFullTransportCarGroup,
   createFarTrainCarGeometry,
-  createFarTrainCarMaterial
+  createFarTrainCarMaterial,
+  setTransportNightGlow
 } from './transportVehicleAdapter.js';
 import {
   createArchitecturalGeometries,
+  createBuildingEnvUniforms,
   createArchitecturalBuildingMaterial,
   createLodBuildingBoxGeometry,
   createLodBuildingMaterial,
@@ -29,7 +31,7 @@ import {
   buildTunnelPortalGroup,
   buildTunnelBoreFromPoints
 } from './tunnelModels.js';
-import { WeatherSky } from './weatherSky.js';
+import { WeatherSky, WEATHER_PRESETS } from './weatherSky.js';
 import { createCanopyMaterials, buildPlatformCanopyGroup } from './stationCanopies.js';
 import {
   TrainSimulator,
@@ -287,6 +289,16 @@ export class RailwayScene {
     this.sharedViewportH = { value: 900 };
     this.sharedFogColor = { value: new THREE.Color(0xeae3d9) };
 
+    // 24h Time-of-Day & Multi-Mode Weather Atmosphere State
+    this.timeHours = 14.5;
+    this.weatherMode = 'clear';
+    this.timeCycleSpeed = 0;
+    this._currentNightFactor = 0;
+    this._currentBgColor = new THREE.Color(0xd5e5ee);
+    this._currentFogColor = new THREE.Color(0xdae7ee);
+    this._atmColorA = new THREE.Color();
+    this._atmColorB = new THREE.Color();
+
     // Progressive automated construction animation state
     this.constructionSpeed = 1.0;
     this.buildProgress = 1.0;
@@ -400,28 +412,32 @@ export class RailwayScene {
     this.renderer.domElement.style.cursor = 'grab';
     this._refreshViewportMetrics();
 
-    // Warm Sunlit Architectural Miniature Illumination (Golden Daylight + Soft Sky Bounce — Zero Bloom!)
+    // Warm Sunlit Architectural Miniature Illumination (Golden Daylight -> Sunset -> Midnight City Lights — Zero Bloom!)
     const hemiLight = new THREE.HemisphereLight(0xf4f7fa, 0xa9b49a, 1.12);
     hemiLight.position.set(0, 300, 0);
     this.scene.add(hemiLight);
+    this._hemiLight = hemiLight;
 
     const sunLight = new THREE.DirectionalLight(0xfff5e4, 1.42);
     sunLight.position.set(-290, 370, 230);
     this.scene.add(sunLight);
+    this._sunLight = sunLight;
 
     const fillLight = new THREE.DirectionalLight(0xdce7f2, 0.46);
     fillLight.position.set(250, 220, -260);
     this.scene.add(fillLight);
+    this._fillLight = fillLight;
 
     this.weatherSky = new WeatherSky(this.scene, sunLight.position);
     this._tunnelMaterials = createTunnelMaterials();
     this._canopyMaterials = createCanopyMaterials();
 
     // Shared building & tree materials reused across all spatial chunks (compiles shader once!)
+    this._bldgEnvUniforms = createBuildingEnvUniforms();
     this._archGeos = createArchitecturalGeometries();
-    this._archMat = createArchitecturalBuildingMaterial();
+    this._archMat = createArchitecturalBuildingMaterial({ envUniforms: this._bldgEnvUniforms });
     this._lodBoxGeo = createLodBuildingBoxGeometry();
-    this._lodArchMat = createLodBuildingMaterial();
+    this._lodArchMat = createLodBuildingMaterial(this._bldgEnvUniforms);
     this._treeMat = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
     this._broadTreeGeo = buildBroadleafGeometry();
     this._conifTreeGeo = buildConiferGeometry();
@@ -453,6 +469,43 @@ export class RailwayScene {
       polygonOffsetFactor: -2,
       polygonOffsetUnits: -2
     });
+    this._avenueCaseMat = new THREE.MeshBasicMaterial({
+      color: 0x9aa2a9,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2
+    });
+    this._avenueFillMat = new THREE.MeshBasicMaterial({
+      color: 0x5c646c,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -3
+    });
+    this._coastLineMat = new THREE.LineBasicMaterial({
+      color: 0x4f88b0,
+      transparent: true,
+      opacity: 0.76
+    });
+    this._riverBankMat = new THREE.MeshBasicMaterial({
+      color: 0x5c96bd,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1
+    });
+    this._riverWaterMat = new THREE.MeshPhongMaterial({
+      color: 0x8cc2e6,
+      specular: 0xd8f0ff,
+      shininess: 50,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2
+    });
+    this._hwyCaseMat = null;
+    this._hwyFillMat = null;
 
     this.scene.add(this.frameGroup);
     this.scene.add(this.hydroGroup);
@@ -481,6 +534,7 @@ export class RailwayScene {
     this.surveyCursorMesh.renderOrder = 50;
     this.scene.add(this.surveyCursorMesh);
 
+    this.setAtmosphere(this.timeHours, this.weatherMode);
     this._syncCameraTransform();
   }
 
@@ -785,18 +839,21 @@ export class RailwayScene {
       const inTunnelNow = Boolean(tr && tr.inTunnel);
       if (inTunnelNow !== this._wasInTunnelRide) {
         this._wasInTunnelRide = inTunnelNow;
-        if (this.weatherSky?.mesh) this.weatherSky.mesh.visible = !inTunnelNow;
-        if (this.weatherSky?.cloudRoot) this.weatherSky.cloudRoot.visible = !inTunnelNow;
-        this.scene.background.setHex(inTunnelNow ? 0x12171d : 0xd5e5ee);
-        if (this.scene.fog) this.scene.fog.color.setHex(inTunnelNow ? 0x12171d : 0xdae7ee);
+        this.weatherSky?.setTunnelSuppressed(inTunnelNow);
+        if (inTunnelNow) {
+          this.scene.background.setHex(0x12171d);
+          if (this.scene.fog) this.scene.fog.color.setHex(0x12171d);
+        } else {
+          this.scene.background.copy(this._currentBgColor);
+          if (this.scene.fog) this.scene.fog.color.copy(this._currentFogColor);
+        }
       }
     } else {
       if (this._wasInTunnelRide) {
         this._wasInTunnelRide = false;
-        if (this.weatherSky?.mesh) this.weatherSky.mesh.visible = true;
-        if (this.weatherSky?.cloudRoot) this.weatherSky.cloudRoot.visible = true;
-        this.scene.background.setHex(0xd5e5ee);
-        if (this.scene.fog) this.scene.fog.color.setHex(0xdae7ee);
+        this.weatherSky?.setTunnelSuppressed(false);
+        this.scene.background.copy(this._currentBgColor);
+        if (this.scene.fog) this.scene.fog.color.copy(this._currentFogColor);
       }
       this.rideCabinGroup.visible = false;
       if (Math.abs(this.camera.fov - this.fovDeg) > 1e-3) {
@@ -1297,6 +1354,138 @@ export class RailwayScene {
     }
   }
 
+  /**
+   * Updates 24h solar/lunar lighting, volumetric cloud cover, precipitation, fog,
+   * building & LOD night lights, train cabin illumination, station glass sheds, and streetlit roads.
+   */
+  setAtmosphere(timeHours = this.timeHours, weatherMode = this.weatherMode) {
+    const h = ((Number(timeHours) % 24) + 24) % 24;
+    const mode = WEATHER_PRESETS[weatherMode] ? weatherMode : 'clear';
+    this.timeHours = h;
+    this.weatherMode = mode;
+    if (!this.weatherSky) return;
+
+    const atm = this.weatherSky.applyAtmosphere(h, mode);
+    const nf = atm.nightFactor;
+    const tf = atm.twilightFactor;
+    this._currentNightFactor = nf;
+
+    // 1. Directional Sun/Moon key light + hemisphere sky/ground bounce
+    if (this._sunLight) {
+      this._sunLight.position.copy(atm.mainLightDir).multiplyScalar(520);
+      this._sunLight.color.copy(atm.mainLightColor);
+      this._sunLight.intensity = atm.mainLightIntensity;
+    }
+    if (this._hemiLight) {
+      this._hemiLight.color.copy(atm.hemiSky);
+      this._hemiLight.groundColor.copy(atm.hemiGround);
+      this._hemiLight.intensity = atm.hemiIntensity;
+    }
+    if (this._fillLight) {
+      this._fillLight.color.setHex(0xdce7f2).lerp(this._atmColorA.setHex(0x4a6994), nf);
+      this._fillLight.intensity = atm.fillIntensity;
+    }
+
+    // 2. Scene background & exponential distance fog
+    this._currentBgColor.copy(atm.fogColor);
+    this._currentFogColor.copy(atm.fogColor);
+    this.sharedFogColor.value.copy(atm.fogColor);
+    if (!this._wasInTunnelRide) {
+      this.scene.background.copy(this._currentBgColor);
+      if (this.scene.fog) {
+        this.scene.fog.color.copy(this._currentFogColor);
+        this.scene.fog.density = atm.fogDensity;
+      }
+    } else if (this.scene.fog) {
+      this.scene.fog.density = atm.fogDensity;
+    }
+
+    // 3. Building & distant LOD night window lights + curtain-wall sky tint
+    if (this._bldgEnvUniforms) {
+      this._bldgEnvUniforms.uNightFactor.value = nf;
+      this._bldgEnvUniforms.uSkyReflectColor.value.copy(atm.skyReflectColor);
+    }
+
+    // 4. Rolling stock LOD0/1/2 passenger windows & headlights
+    setTransportNightGlow(nf);
+
+    // 5. Station glass sheds & platform canopies warm interior glow
+    if (this._wardShedGlassMat) {
+      this._wardShedGlassMat.color.setHex(0xcbe8f7).lerp(this._atmColorA.setHex(0xffe1ad), nf * 0.78);
+      this._wardShedGlassMat.emissive.setHex(0xffc978);
+      this._wardShedGlassMat.emissiveIntensity = nf * 0.74;
+      this._wardShedGlassMat.opacity = 0.22 + nf * 0.26;
+    }
+    if (this._canopyMaterials?.glassRoof) {
+      this._canopyMaterials.glassRoof.emissive.setHex(0xffcf86);
+      this._canopyMaterials.glassRoof.emissiveIntensity = nf * 0.45;
+    }
+
+    // 6. Local streets, streetlit arterial avenues & national highways
+    if (this._streetCaseMat) {
+      this._streetCaseMat.color
+        .setHex(0xa8aeb3)
+        .lerp(this._atmColorA.setHex(0x2d3644), nf * 0.88)
+        .lerp(this._atmColorB.setHex(0xc88f4a), nf * 0.20);
+    }
+    if (this._streetFillMat) {
+      this._streetFillMat.color.setHex(0x7b8288).lerp(this._atmColorA.setHex(0x1b222e), nf * 0.90);
+    }
+    if (this._avenueCaseMat) {
+      this._avenueCaseMat.color.setHex(0x9aa2a9).lerp(this._atmColorA.setHex(0xd99b4e), nf * 0.78);
+    }
+    if (this._avenueFillMat) {
+      this._avenueFillMat.color
+        .setHex(0x5c646c)
+        .lerp(this._atmColorA.setHex(0x363130), nf * 0.65)
+        .lerp(this._atmColorB.setHex(0xf2bc68), nf * 0.36);
+    }
+    if (this._hwyCaseMat?.uniforms?.uColor) {
+      this._hwyCaseMat.uniforms.uColor.value.setHex(0xc4882d).lerp(this._atmColorA.setHex(0x8e5618), nf * 0.36);
+    }
+    if (this._hwyFillMat?.uniforms?.uColor) {
+      this._hwyFillMat.uniforms.uColor.value.setHex(0xfce19c).lerp(this._atmColorA.setHex(0xffc966), nf * 0.55);
+    }
+
+    // 7. Ocean, rivers & coastline dusk/moonlight response
+    if (this._coastLineMat) {
+      this._coastLineMat.color.setHex(0x4f88b0).lerp(this._atmColorA.setHex(0x1e3852), nf * 0.82);
+    }
+    if (this._riverBankMat) {
+      this._riverBankMat.color.setHex(0x5c96bd).lerp(this._atmColorA.setHex(0x182a3e), nf * 0.86);
+    }
+    if (this._riverWaterMat) {
+      this._riverWaterMat.color
+        .setHex(0x8cc2e6)
+        .lerp(this._atmColorA.setHex(0xd98a5f), tf * 0.42)
+        .lerp(this._atmColorB.setHex(0x1a2f49), nf * 0.84);
+    }
+    if (this.seaMesh?.material) {
+      const sm = this.seaMesh.material;
+      sm.color
+        .setHex(0x91bec7)
+        .lerp(this._atmColorA.setHex(0xc9886b), tf * 0.38)
+        .lerp(this._atmColorB.setHex(0x12253a), nf * 0.86);
+      sm.emissive.setHex(0x1e464f).lerp(this._atmColorA.setHex(0x091524), nf * 0.80);
+      sm.specular
+        .setHex(0xe6f2f5)
+        .lerp(this._atmColorA.setHex(0xffb580), tf * 0.65)
+        .lerp(this._atmColorB.setHex(0x587aa6), nf * 0.72);
+    }
+  }
+
+  setTimeOfDay(hours) {
+    this.setAtmosphere(hours, this.weatherMode);
+  }
+
+  setWeatherMode(mode) {
+    this.setAtmosphere(this.timeHours, mode);
+  }
+
+  setTimeCycleSpeed(hoursPerSec) {
+    this.timeCycleSpeed = Math.max(0, Number(hoursPerSec) || 0);
+  }
+
   _createZoomRibbonMaterial({
     colorHex,
     opacity = 1.0,
@@ -1508,6 +1697,7 @@ export class RailwayScene {
     this._build3DRiversAndCoastline(terrain);
     this._build3DUrbanBuildingsAndRoads(urbanData);
     this.setNetwork(stations, lines, opts);
+    this.setAtmosphere(this.timeHours, this.weatherMode);
   }
 
   _build3DTerrainAndOcean(terrain, urbanData) {
@@ -1691,10 +1881,8 @@ export class RailwayScene {
     if (coastVerts.length > 0) {
       const coastGeo = new THREE.BufferGeometry();
       coastGeo.setAttribute('position', new THREE.Float32BufferAttribute(coastVerts, 3));
-      const coastLines = new THREE.LineSegments(
-        coastGeo,
-        new THREE.LineBasicMaterial({ color: 0x4f88b0, transparent: true, opacity: 0.76 })
-      );
+      const coastLines = new THREE.LineSegments(coastGeo, this._coastLineMat);
+      coastLines.userData.sharedMaterials = true;
       coastLines.renderOrder = 2;
       this.hydroGroup.add(coastLines);
     }
@@ -1724,31 +1912,13 @@ export class RailwayScene {
       });
 
       const bankGeo = this._createDraped3DRiverRibbon(stakes, 0.024, 0.012);
-      const bankMesh = new THREE.Mesh(
-        bankGeo,
-        new THREE.MeshBasicMaterial({
-          color: 0x5c96bd,
-          side: THREE.DoubleSide,
-          polygonOffset: true,
-          polygonOffsetFactor: -1,
-          polygonOffsetUnits: -1
-        })
-      );
+      const bankMesh = new THREE.Mesh(bankGeo, this._riverBankMat);
+      bankMesh.userData.sharedMaterials = true;
       bankMesh.renderOrder = 2;
 
       const waterGeo = this._createDraped3DRiverRibbon(stakes, 0.0, 0.017);
-      const waterMesh = new THREE.Mesh(
-        waterGeo,
-        new THREE.MeshPhongMaterial({
-          color: 0x8cc2e6,
-          specular: 0xd8f0ff,
-          shininess: 50,
-          side: THREE.DoubleSide,
-          polygonOffset: true,
-          polygonOffsetFactor: -2,
-          polygonOffsetUnits: -2
-        })
-      );
+      const waterMesh = new THREE.Mesh(waterGeo, this._riverWaterMat);
+      waterMesh.userData.sharedMaterials = true;
       waterMesh.renderOrder = 3;
 
       this.hydroGroup.add(bankMesh, waterMesh);
@@ -1870,12 +2040,14 @@ export class RailwayScene {
 
     // 3. Global Arterial Avenues (only 2 meshes map-wide — keeps road skeleton visible at all zoom levels)
     if (urbanData.avenues && urbanData.avenues.length > 0) {
-      const casingMesh = this._buildDraped3DSegmentQuads(urbanData.avenues, 0.056, 0.020, 0x9aa2a9, 6, -2);
-      const fillMesh = this._buildDraped3DSegmentQuads(urbanData.avenues, 0.044, 0.024, 0x5c646c, 7, -3);
+      const casingMesh = this._buildDraped3DSegmentQuads(urbanData.avenues, 0.056, 0.020, 0x9aa2a9, 6, -2, this._avenueCaseMat);
+      const fillMesh = this._buildDraped3DSegmentQuads(urbanData.avenues, 0.044, 0.024, 0x5c646c, 7, -3, this._avenueFillMat);
       this.urbanGroup.add(casingMesh, fillMesh);
     }
 
     // 4. Global 3D Intercity National Highways
+    if (this._hwyCaseMat) this._hwyCaseMat.dispose();
+    if (this._hwyFillMat) this._hwyFillMat.dispose();
     const hwyCaseMat = this._createZoomRibbonMaterial({
       colorHex: 0xc4882d,
       opacity: 0.96,
@@ -1896,6 +2068,8 @@ export class RailwayScene {
       depthWrite: true,
       polygonOffsetFactor: -3
     });
+    this._hwyCaseMat = hwyCaseMat;
+    this._hwyFillMat = hwyFillMat;
 
     const hwyPiers = [];
     for (const hwy of urbanData.highways || []) {
@@ -1912,10 +2086,12 @@ export class RailwayScene {
 
       const caseGeo = this._createZoomRibbonGeometry3D(roadStakes, 0, roadStakes.length - 1, 0, 0, 0.020);
       const caseMesh = new THREE.Mesh(caseGeo, hwyCaseMat);
+      caseMesh.userData.sharedMaterials = true;
       caseMesh.renderOrder = 8;
 
       const fillGeo = this._createZoomRibbonGeometry3D(roadStakes, 0, roadStakes.length - 1, 0, 0, 0.024);
       const fillMesh = new THREE.Mesh(fillGeo, hwyFillMat);
+      fillMesh.userData.sharedMaterials = true;
       fillMesh.renderOrder = 9;
       this.urbanGroup.add(caseMesh, fillMesh);
 
@@ -4067,7 +4243,7 @@ export class RailwayScene {
 
     if (totalCars > 0) {
       const farGeo = createFarTrainCarGeometry();
-      const farMat = createFarTrainCarMaterial();
+      const farMat = createFarTrainCarMaterial(this._bldgEnvUniforms.uNightFactor);
       const farInst = new THREE.InstancedMesh(farGeo, farMat, totalCars);
       farInst.frustumCulled = false;
       farInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
@@ -4738,7 +4914,14 @@ export class RailwayScene {
       }
     }
 
-    this.weatherSky?.advance(dt, this.camera.position);
+    if (this._bldgEnvUniforms) {
+      this._bldgEnvUniforms.uTimeSec.value += dt;
+    }
+    if (this.timeCycleSpeed > 0) {
+      this.setTimeOfDay((this.timeHours + dt * this.timeCycleSpeed) % 24);
+      this.callbacks.onAtmosphereChange?.(this.timeHours, this.weatherMode);
+    }
+    this.weatherSky?.advance(dt, this.camera.position, this.camDistance);
     this._updateLabels();
     this.renderer.render(this.scene, this.camera);
 
@@ -4755,7 +4938,7 @@ export class RailwayScene {
   }
 
   /**
-   * Live rendering diagnostics (active draw calls, triangles, frustum-culled chunks & LOD distribution)
+   * Live rendering diagnostics (active draw calls, triangles, frustum-culled chunks, LOD & atmosphere state)
    */
   getPerfDiagnostics() {
     const info = this.renderer?.info?.render || {};
@@ -4779,7 +4962,11 @@ export class RailwayScene {
       lod0Chunks: lodCounts[0],
       lod1Chunks: lodCounts[1],
       lod2Chunks: lodCounts[2],
-      farInstancedTrainCars: this._farTrainInstMesh?.count ?? 0
+      farInstancedTrainCars: this._farTrainInstMesh?.count ?? 0,
+      timeHours: Number(this.timeHours.toFixed(2)),
+      weatherMode: this.weatherMode,
+      nightFactor: Number(this._currentNightFactor.toFixed(3)),
+      cloudInstances: this.weatherSky?.cloudInstMesh?.count ?? 0
     };
   }
 

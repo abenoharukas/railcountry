@@ -1720,5 +1720,107 @@ input[type="range"] {
   color: #546574;
 }
 
+/* Floating 24h Time-of-Day & Multi-Mode Weather Survey Bar */
+.atmosphere-bar {
+  position: absolute;
+  right: 76px;
+  bottom: 12px;
+  z-index: 17;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  background: var(--paper-bg);
+  backdrop-filter: blur(10px);
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  box-shadow: var(--shadow-panel);
+  transition: bottom 0.2s ease, right 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
 
+.atmosphere-bar.profile-open {
+  bottom: 208px;
+}
+
+#app.right-open .atmosphere-bar {
+  right: 404px;
+}
+
+.atm-time-block {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.atm-clock-badge {
+  min-width: 62px;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: #1f2b33;
+  color: #f6f1e6;
+  font-size: 11px;
+  font-weight: 600;
+  text-align: center;
+  letter-spacing: 0.02em;
+}
+
+.atm-time-slider {
+  width: 88px;
+  height: 4px;
+  accent-color: var(--accent-vermilion);
+  cursor: pointer;
+}
+
+.atm-time-presets,
+.atm-weather-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.atm-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--border-ink);
+}
+
+.atm-chip {
+  border: 1px solid var(--border-ink);
+  background: var(--paper-card);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 4px 6.5px;
+  border-radius: 3px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.atm-chip:hover {
+  background: #fffdf7;
+  border-color: var(--border-strong);
+}
+
+.atm-chip.is-active {
+  background: var(--border-strong);
+  color: #fdfaf3;
+  border-color: var(--border-strong);
+}
+
+.atm-cycle-btn.is-active {
+  background: var(--accent-vermilion);
+  border-color: var(--accent-vermilion);
+  color: #fff;
+}
+
+@media (max-width: 1360px) {
+  .atmosphere-bar {
+    bottom: 46px;
+  }
+  .atmosphere-bar.profile-open {
+    bottom: 208px;
+  }
+}
 

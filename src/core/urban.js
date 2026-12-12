@@ -2817,23 +2817,26 @@ export class UrbanWorldGenerator {
   }
 
   _populateStrictTwoTierBuildings(allSegments, evaluateTodAtPoint, canPlaceBuilding, registerBuilding, rng) {
-    // Warm cream limestone, chalk off-white & light pearl-gray wall palettes (NO dark muddy blocks!)
+    // Warm cream limestone, chalk off-white, Japanese curtain-wall silver-slate & mansion pearl palettes
     const PAL_WALL_HISTORIC = [
       0xf3ede2, 0xeee6d8, 0xf5f0e7, 0xebe2d3, 0xf0e9dd, 0xe8e0d2
     ];
-    const PAL_WALL_MODERN = [
-      0xf5f6f7, 0xf0f2f4, 0xecedf0, 0xf3f1ec, 0xe7ebef, 0xebe9e3
+    const PAL_WALL_JP_GLASS = [
+      0xe7eef5, 0xdce6f0, 0xedf1f5, 0xd6e1ec, 0xe4e9ef, 0xf0eee9
+    ];
+    const PAL_WALL_JP_MANSION = [
+      0xf4f2ec, 0xedeae2, 0xf0f2f4, 0xe8e4db, 0xf6f4ef, 0xe6eaee
     ];
     const PAL_WALL_HOUSE = [
       0xf6f4ee, 0xf1ede5, 0xefeff1, 0xf4efe6,
       0xebe7de, 0xe7eaed, 0xf7f5f0, 0xedeae2
     ];
 
-    // Roof & spire palettes: warm terracotta tile, oxidized copper patina spires, slate gray, & light stone crowns
+    // Roof & parapet palettes
     const PAL_ROOF_TERRACOTTA = [0xd38f73, 0xca8468, 0xd99b80, 0xc47e63, 0xd5967c];
     const PAL_ROOF_COPPER = [0x33776e, 0x3c8379, 0x2e6d65, 0x438b81];
     const PAL_ROOF_SLATE = [0x6f7882, 0x7b848e, 0x656e77, 0x828a93];
-    const PAL_CROWN_MODERN = [0xdde2e7, 0xe5e2da, 0xd4dce3, 0xeae7e0];
+    const PAL_CROWN_MODERN = [0xcfd8e0, 0xdbe1e7, 0xdedbd2, 0xc6d0da];
 
     const pickEuroRoof = (preferCopper = false) => {
       const r = rng();
@@ -2883,7 +2886,10 @@ export class UrbanWorldGenerator {
             if (rng() > farmProb) continue;
 
             const sr = rng();
-            const fShape = sr < 0.55 ? 'ikkodate_gable' : sr < 0.88 ? 'ikkodate_hip' : 'euro_row_gables';
+            const fShape =
+              sr < 0.44 ? 'ikkodate_gable' :
+              sr < 0.74 ? 'ikkodate_hip' :
+              sr < 0.90 ? 'ikkodate_shed' : 'euro_row_gables';
             const fw = fShape === 'euro_row_gables' ? 10.8 + rng() * 2.5 : 7.0 + rng() * 2.4;
             const fd = 6.6 + rng() * 2.2;
             const fh = 5.5 + rng() * 2.4;
@@ -2905,9 +2911,9 @@ export class UrbanWorldGenerator {
                 angle: fShape === 'euro_row_gables' ? segAngle : segAngle + (rng() < 0.5 ? 0 : Math.PI * 0.5),
                 colorHex: PAL_WALL_HOUSE[Math.floor(rng() * PAL_WALL_HOUSE.length)],
                 roofColorHex:
-                  rr < 0.62
-                    ? PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)]
-                    : PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)],
+                  fShape === 'ikkodate_shed' || rr >= 0.62
+                    ? PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)]
+                    : PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)],
                 category: 'house',
                 isHighRise: false
               });
@@ -2916,19 +2922,17 @@ export class UrbanWorldGenerator {
           }
 
           if (tod.zone === 2) {
-            // === RAIL-RIDERSHIP DRIVEN HISTORIC + MODERN MIXED URBAN CORE ===
+            // === RAIL-RIDERSHIP DRIVEN JAPANESE MODERN TOD HIGH-RISES + HERITAGE QUARTERS (ZERO PODIUM SETBACKS!) ===
             const nd = tod.node;
             const maxStationH = nd.maxTowerH || 45;
             const ridership = nd.ridershipWan || 10;
 
-            // Spatial district wave: blends preserved European classical quarters with modern TOD redevelopment pockets!
             const redevWave =
               0.5 +
               0.5 * Math.sin(probeX * 0.026 + probeZ * 0.017) * Math.cos(probeX * 0.018 - probeZ * 0.025);
-            const newEraProb = Math.min(0.56, (0.10 + 0.30 * tod.prox + 0.24 * redevWave) * Math.min(1.15, ridership / 22));
-            const historicProb = Math.max(0.28, 0.54 - 0.16 * tod.prox - 0.14 * redevWave);
+            const newEraProb = Math.min(0.64, (0.14 + 0.34 * tod.prox + 0.24 * redevWave) * Math.min(1.18, ridership / 20));
+            const historicProb = Math.max(0.20, 0.44 - 0.16 * tod.prox - 0.14 * redevWave);
             const eraRoll = rng();
-            // era 0 = Historic European / classical 3-6 story blocks; era 1 = Mid-era classical & modern mix; era 2 = Modern TOD skyscraper!
             const era = eraRoll < historicProb ? 0 : eraRoll < 1.0 - newEraProb ? 1 : 2;
 
             const shapeRoll = rng();
@@ -2936,9 +2940,8 @@ export class UrbanWorldGenerator {
             let w, d, h, colorHex, roofColorHex;
 
             if (era === 0) {
-              // Preserved European Classical Townhouses, Mansard Blocks, Courtyard Blocks & Corner Turret Buildings!
               if (shapeRoll < 0.34) {
-                shape = 'euro_row_gables'; // 3-gable townhouse row
+                shape = 'euro_row_gables';
                 w = 15.5 + rng() * 6.5;
                 d = 10.0 + rng() * 3.5;
               } else if (shapeRoll < 0.64) {
@@ -2958,67 +2961,76 @@ export class UrbanWorldGenerator {
               colorHex = PAL_WALL_HISTORIC[Math.floor(rng() * PAL_WALL_HISTORIC.length)];
               roofColorHex = pickEuroRoof(shape === 'euro_turret_corner');
             } else if (era === 1) {
-              // Mid-generation: Grand European Turret/Chateau Apartments mixed with Mid-Rise Modern Slabs & Flatirons
+              // Mid-Rise Japanese Mansions (`マンション`), L-Corner Office Buildings, & Heritage Apartments
               const distMod = 0.48 + 0.52 * Math.pow(tod.prox, 0.85);
-              if (shapeRoll < 0.24) {
-                shape = 'euro_turret_corner';
+              if (shapeRoll < 0.28) {
+                shape = 'jp_mansion_slab';
+                w = 19.5 + rng() * 10.5;
+                d = 11.0 + rng() * 4.0;
+                colorHex = PAL_WALL_JP_MANSION[Math.floor(rng() * PAL_WALL_JP_MANSION.length)];
+                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
+              } else if (shapeRoll < 0.48) {
+                shape = 'jp_l_tower';
                 w = 16.5 + rng() * 7.5;
-                d = 15.0 + rng() * 6.5;
-                colorHex = PAL_WALL_HISTORIC[Math.floor(rng() * PAL_WALL_HISTORIC.length)];
-                roofColorHex = pickEuroRoof(true);
-              } else if (shapeRoll < 0.44) {
+                d = 15.5 + rng() * 6.5;
+                colorHex = PAL_WALL_JP_GLASS[Math.floor(rng() * PAL_WALL_JP_GLASS.length)];
+                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
+              } else if (shapeRoll < 0.66) {
+                shape = 'jp_curtain_tower';
+                w = 15.5 + rng() * 6.5;
+                d = 14.5 + rng() * 6.0;
+                colorHex = PAL_WALL_JP_GLASS[Math.floor(rng() * PAL_WALL_JP_GLASS.length)];
+                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
+              } else if (shapeRoll < 0.84) {
                 shape = 'euro_mansard';
-                w = 17.0 + rng() * 8.5;
-                d = 13.5 + rng() * 5.5;
+                w = 16.5 + rng() * 8.0;
+                d = 13.0 + rng() * 5.0;
                 colorHex = PAL_WALL_HISTORIC[Math.floor(rng() * PAL_WALL_HISTORIC.length)];
                 roofColorHex = pickEuroRoof(false);
-              } else if (shapeRoll < 0.56) {
-                shape = 'euro_chateau';
-                w = 20.0 + rng() * 8.0;
-                d = 17.0 + rng() * 6.5;
+              } else {
+                shape = 'euro_turret_corner';
+                w = 16.0 + rng() * 7.0;
+                d = 14.5 + rng() * 6.0;
                 colorHex = PAL_WALL_HISTORIC[Math.floor(rng() * PAL_WALL_HISTORIC.length)];
                 roofColorHex = pickEuroRoof(true);
-              } else if (shapeRoll < 0.78) {
-                shape = 'modern_slab';
-                w = 20.0 + rng() * 11.0;
-                d = 10.5 + rng() * 4.0;
-                colorHex = PAL_WALL_MODERN[Math.floor(rng() * PAL_WALL_MODERN.length)];
-                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
-              } else {
-                shape = 'modern_triangle';
-                w = 15.5 + rng() * 7.5;
-                d = 14.5 + rng() * 7.0;
-                colorHex = PAL_WALL_MODERN[Math.floor(rng() * PAL_WALL_MODERN.length)];
-                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
               }
               h = 19.0 + maxStationH * (0.24 + 0.32 * rng()) * distMod;
             } else {
-              // Modern Redevelopment Boom: Setback Skyscrapers, Cylindrical Towers, Flatiron Wedges & Modern Slabs
+              // Modern Japanese TOD Skyline: 6 Diverse Straight-Profile Japanese High-Rises (Zero Podium Setbacks!)
               const distMod = 0.64 + 0.36 * Math.pow(tod.prox, 0.75);
-              if (shapeRoll < 0.36) {
-                shape = 'modern_setback';
-                w = 17.5 + rng() * 9.5;
-                d = 16.5 + rng() * 8.5;
-              } else if (shapeRoll < 0.58) {
-                shape = 'modern_slab';
-                w = 23.0 + rng() * 12.0;
-                d = 11.5 + rng() * 4.5;
-              } else if (shapeRoll < 0.79) {
-                shape = 'modern_cylinder';
-                w = 16.5 + rng() * 8.5;
-                d = w * (0.84 + rng() * 0.28);
-              } else {
-                shape = 'modern_triangle';
+              let isMansion = false;
+              if (shapeRoll < 0.22) {
+                shape = 'jp_curtain_tower';
                 w = 17.0 + rng() * 8.5;
                 d = 16.0 + rng() * 8.0;
+              } else if (shapeRoll < 0.41) {
+                shape = 'jp_twin_fins';
+                w = 18.5 + rng() * 9.0;
+                d = 16.0 + rng() * 7.5;
+              } else if (shapeRoll < 0.58) {
+                shape = 'jp_chamfer_oct';
+                w = 17.0 + rng() * 8.5;
+                d = w * (0.86 + rng() * 0.24);
+              } else if (shapeRoll < 0.72) {
+                shape = 'jp_l_tower';
+                w = 18.0 + rng() * 8.5;
+                d = 17.0 + rng() * 8.0;
+              } else if (shapeRoll < 0.87) {
+                shape = 'jp_tower_mansion';
+                w = 17.5 + rng() * 8.0;
+                d = 17.5 + rng() * 8.0;
+                isMansion = true;
+              } else {
+                shape = 'jp_mansion_slab';
+                w = 22.0 + rng() * 11.0;
+                d = 11.5 + rng() * 4.2;
+                isMansion = true;
               }
               h = Math.max(25, maxStationH * (0.56 + 0.44 * rng()) * distMod);
-              colorHex = PAL_WALL_MODERN[Math.floor(rng() * PAL_WALL_MODERN.length)];
-              // Art-Deco setback skyscrapers occasionally sport an oxidized copper crown!
-              roofColorHex =
-                shape === 'modern_setback' && rng() < 0.28
-                  ? PAL_ROOF_COPPER[Math.floor(rng() * PAL_ROOF_COPPER.length)]
-                  : PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
+              colorHex = isMansion
+                ? PAL_WALL_JP_MANSION[Math.floor(rng() * PAL_WALL_JP_MANSION.length)]
+                : PAL_WALL_JP_GLASS[Math.floor(rng() * PAL_WALL_JP_GLASS.length)];
+              roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
             }
 
             const off = streetHalf + d * 0.5 + 2.3;
@@ -3044,7 +3056,7 @@ export class UrbanWorldGenerator {
               isHighRise: h >= 28
             });
           } else {
-            // === DENSE SHEET-LIKE RESIDENTIAL NEIGHBORHOODS & STATION VILLAGES (一户建 + 连排山墙小屋) ===
+            // === DENSE SHEET-LIKE RESIDENTIAL NEIGHBORHOODS & STATION VILLAGES (一户建 + 小窗户) ===
             const nd = tod.node;
             const distToSt = Math.hypot(probeX - nd.x, probeZ - nd.z);
 
@@ -3064,7 +3076,6 @@ export class UrbanWorldGenerator {
             let shape = 'ikkodate_gable';
             let w, d, h, roofHex;
             if (isVillageFront) {
-              // Charming 2-4 story European/traditional station-front townhouses & corner turrets in small towns!
               const sr = rng();
               if (sr < 0.45) {
                 shape = 'euro_row_gables';
@@ -3085,27 +3096,33 @@ export class UrbanWorldGenerator {
               h = 10.0 + rng() * 6.8;
             } else {
               const sr = rng();
-              if (sr < 0.52) {
+              if (sr < 0.42) {
                 shape = 'ikkodate_gable';
                 w = 6.8 + rng() * 2.2;
                 d = 6.5 + rng() * 2.0;
-              } else if (sr < 0.84) {
+              } else if (sr < 0.72) {
                 shape = 'ikkodate_hip';
                 w = 6.8 + rng() * 2.2;
                 d = 6.6 + rng() * 2.0;
+              } else if (sr < 0.88) {
+                shape = 'ikkodate_shed';
+                w = 6.6 + rng() * 2.1;
+                d = 6.4 + rng() * 1.9;
               } else {
-                shape = 'euro_row_gables'; // Compact multi-gable residential terrace row
+                shape = 'euro_row_gables';
                 w = 10.2 + rng() * 2.6;
                 d = 6.6 + rng() * 1.8;
               }
               h = 5.6 + (1.0 - tod.houseProgress) * 1.8 + rng() * 2.0;
               const rr = rng();
               roofHex =
-                rr < 0.56
-                  ? PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)]
-                  : rr < 0.90
-                    ? PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)]
-                    : PAL_ROOF_COPPER[Math.floor(rng() * PAL_ROOF_COPPER.length)];
+                shape === 'ikkodate_shed'
+                  ? PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)]
+                  : rr < 0.54
+                    ? PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)]
+                    : rr < 0.90
+                      ? PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)]
+                      : PAL_ROOF_COPPER[Math.floor(rng() * PAL_ROOF_COPPER.length)];
             }
 
             const off = streetHalf + d * 0.5 + 2.15;
@@ -3132,7 +3149,7 @@ export class UrbanWorldGenerator {
               });
             }
 
-            // Second inner-courtyard row so residential blocks fill into lush continuous neighborhoods!
+            // Second inner-courtyard row
             if (!isVillageFront && tod.houseProgress < 0.82 && rng() < keepProb * 0.90) {
               const w2 = 6.5 + rng() * 2.0;
               const d2 = 6.3 + rng() * 1.9;
@@ -3144,6 +3161,8 @@ export class UrbanWorldGenerator {
                 const elev2 = this.terrain.sampleElevationWorld(fx2, fz2);
                 if (elev2 >= 1.8 && this.terrain.sampleRiverWorld(fx2, fz2) <= 0.28 && canPlaceBuilding(fx2, fz2, w2, d2, 0.9)) {
                   const rr2 = rng();
+                  const sr2 = rng();
+                  const shape2 = sr2 < 0.46 ? 'ikkodate_gable' : sr2 < 0.80 ? 'ikkodate_hip' : 'ikkodate_shed';
                   registerBuilding({
                     x: fx2,
                     z: fz2,
@@ -3151,13 +3170,13 @@ export class UrbanWorldGenerator {
                     w: w2,
                     d: d2,
                     h: 5.4 + rng() * 3.0,
-                    shape: rng() < 0.58 ? 'ikkodate_gable' : 'ikkodate_hip',
+                    shape: shape2,
                     angle: segAngle + (rng() < 0.5 ? 0 : Math.PI * 0.5) + (rng() - 0.5) * 0.06,
                     colorHex: PAL_WALL_HOUSE[Math.floor(rng() * PAL_WALL_HOUSE.length)],
                     roofColorHex:
-                      rr2 < 0.58
-                        ? PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)]
-                        : PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)],
+                      shape2 === 'ikkodate_shed' || rr2 >= 0.56
+                        ? PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)]
+                        : PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)],
                     category: 'house',
                     isHighRise: false
                   });
@@ -3247,26 +3266,26 @@ export class UrbanWorldGenerator {
 
     placeFacility(innerSlots, {
       funcType: 'commercial',
-      label: '站前大饭店百货',
+      label: '站前商业百货大厦',
       shortTag: '商业',
-      shape: 'euro_chateau',
-      w: pop >= 55 ? 36 : 28,
+      shape: 'jp_chamfer_oct',
+      w: pop >= 55 ? 32 : 26,
       d: pop >= 55 ? 28 : 22,
-      h: Math.round(62 * scaleH),
-      colorHex: 0xf4ede0,
-      roofColorHex: 0x33776e
+      h: Math.round(74 * scaleH),
+      colorHex: 0xe8eff5,
+      roofColorHex: 0xcdd6df
     });
 
     placeFacility(innerSlots, {
       funcType: 'office',
-      label: '核心办公大厦',
+      label: '核心办公双子大厦',
       shortTag: '办公',
-      shape: 'modern_setback',
+      shape: rng() < 0.5 ? 'jp_twin_fins' : 'jp_curtain_tower',
       w: pop >= 55 ? 32 : 25,
       d: pop >= 55 ? 28 : 22,
       h: Math.round(138 * scaleH),
-      colorHex: 0xf2f3f5,
-      roofColorHex: 0x3c8379
+      colorHex: 0xdde7f0,
+      roofColorHex: 0xc9d3dd
     });
 
     placeFacility(midTodSlots.length ? midTodSlots : innerSlots, {

@@ -48,9 +48,71 @@ function mergeNonIndexedParts(parts) {
   return out;
 }
 
+/**
+ * 5-face bottomless box helper (10 triangles instead of 12 — skips unseen underground bottom face).
+ */
 function makeBoxPart(w, h, d, cx, y0, cz, mask = 0.0) {
-  const geo = new THREE.BoxGeometry(w, h, d);
-  geo.translate(cx, y0 + h * 0.5, cz);
+  const hw = w * 0.5;
+  const hd = d * 0.5;
+  const x0 = cx - hw;
+  const x1 = cx + hw;
+  const z0 = cz - hd;
+  const z1 = cz + hd;
+  const y1 = y0 + h;
+
+  const pos = new Float32Array([
+    // +Z front
+    x0, y0, z1,  x1, y0, z1,  x1, y1, z1,
+    x0, y0, z1,  x1, y1, z1,  x0, y1, z1,
+    // -Z back
+    x1, y0, z0,  x0, y0, z0,  x0, y1, z0,
+    x1, y0, z0,  x0, y1, z0,  x1, y1, z0,
+    // +X right
+    x1, y0, z1,  x1, y0, z0,  x1, y1, z0,
+    x1, y0, z1,  x1, y1, z0,  x1, y1, z1,
+    // -X left
+    x0, y0, z0,  x0, y0, z1,  x0, y1, z1,
+    x0, y0, z0,  x0, y1, z1,  x0, y1, z0,
+    // +Y top
+    x0, y1, z1,  x1, y1, z1,  x1, y1, z0,
+    x0, y1, z1,  x1, y1, z0,  x0, y1, z0
+  ]);
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.computeVertexNormals();
+  return { geo, mask };
+}
+
+/**
+ * Straight bottomless extruded polygon prism from y0..y1 (zero stepped podium!).
+ */
+function makeStraightPrismPart(pts2D, y0, y1, mask = 0.22) {
+  const n = pts2D.length;
+  const tris = [];
+  const pushQuad = (a, b, c, d) => {
+    tris.push(...a, ...b, ...c, ...a, ...c, ...d);
+  };
+  for (let i = 0; i < n; i++) {
+    const [ax, az] = pts2D[i];
+    const [bx, bz] = pts2D[(i + 1) % n];
+    pushQuad([ax, y0, az], [bx, y0, bz], [bx, y1, bz], [ax, y1, az]);
+  }
+  // Top cap (convex fan around centroid)
+  let cx = 0, cz = 0;
+  for (let i = 0; i < n; i++) {
+    cx += pts2D[i][0];
+    cz += pts2D[i][1];
+  }
+  cx /= n;
+  cz /= n;
+  for (let i = 0; i < n; i++) {
+    const [ax, az] = pts2D[i];
+    const [bx, bz] = pts2D[(i + 1) % n];
+    tris.push(cx, y1, cz, ax, y1, az, bx, y1, bz);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(tris), 3));
+  geo.computeVertexNormals();
   return { geo, mask };
 }
 
@@ -78,16 +140,13 @@ function makeHippedRoofPart(bx, bz, tx, tz, y0, y1, cx = 0, cz = 0, mask = 1.0) 
   const pushQuad = (a, b, c, d) => {
     tris.push(...a, ...b, ...c, ...a, ...c, ...d);
   };
-  // 4 sloped roof faces (CCW outward)
   pushQuad(b0, t0, t1, b1); // -Z
   pushQuad(b1, t1, t2, b2); // +X
   pushQuad(b2, t2, t3, b3); // +Z
   pushQuad(b3, t3, t0, b0); // -X
-  // Top flat deck (if mansard)
   if (tx > 0.005 && tz > 0.005) {
     pushQuad(t0, t3, t2, t1);
   }
-  // Under-eave soffit
   pushQuad(b0, b1, b2, b3);
 
   const geo = new THREE.BufferGeometry();
@@ -99,9 +158,8 @@ function makeHippedRoofPart(bx, bz, tx, tz, y0, y1, cx = 0, cz = 0, mask = 1.0) 
 /**
  * Overhanging 2-slope pitched gable roof with triangular gable end walls!
  */
-function makeGableRoofWithWalls(wallW, wallD, eaveW, eaveD, yEave, yPeak, cx = 0, cz = 0) {
+function makeGableRoofWithWalls(wallW, wallD, eaveW, eaveD, yEave, yPeak, cx = 0, cz = 0, wallMask = 0.0) {
   const parts = [];
-  // Triangular gable end-walls (mask 0.0 = wall color)
   const gShape = new THREE.Shape();
   gShape.moveTo(-wallW * 0.5, yEave);
   gShape.lineTo(wallW * 0.5, yEave);
@@ -109,9 +167,8 @@ function makeGableRoofWithWalls(wallW, wallD, eaveW, eaveD, yEave, yPeak, cx = 0
   gShape.closePath();
   const gWall = new THREE.ExtrudeGeometry(gShape, { depth: wallD, bevelEnabled: false });
   gWall.translate(cx, 0, cz - wallD * 0.5);
-  parts.push({ geo: gWall, mask: 0.0 });
+  parts.push({ geo: gWall, mask: wallMask });
 
-  // Thin overhanging roof slab slopes (mask 1.0 = roof color)
   const thick = 0.032;
   const hw = eaveW * 0.5;
   const hd = eaveD * 0.5;
@@ -130,28 +187,72 @@ function makeGableRoofWithWalls(wallW, wallD, eaveW, eaveD, yEave, yPeak, cx = 0
   return parts;
 }
 
+/**
+ * Modern Japanese single-pitch shed roof house (片流れ屋根の一戸建て)
+ */
+function makeShedRoofHouse(wallW, wallD, eaveW, eaveD, yLow, yHigh) {
+  const parts = [];
+  const hw = wallW * 0.5;
+  const hd = wallD * 0.5;
+  // Trapezoidal side walls + front/back walls (mask 0.12 = small house window shader)
+  const sideShape = new THREE.Shape();
+  sideShape.moveTo(-hw, 0);
+  sideShape.lineTo(hw, 0);
+  sideShape.lineTo(hw, yHigh - 0.01);
+  sideShape.lineTo(-hw, yLow - 0.01);
+  sideShape.closePath();
+  const wallGeo = new THREE.ExtrudeGeometry(sideShape, { depth: wallD, bevelEnabled: false });
+  wallGeo.translate(0, 0, -hd);
+  parts.push({ geo: wallGeo, mask: 0.12 });
+
+  // Overhanging single-slope thin roof slab
+  const ehw = eaveW * 0.5;
+  const ehd = eaveD * 0.5;
+  const thick = 0.034;
+  const rShape = new THREE.Shape();
+  rShape.moveTo(-ehw, yLow - 0.02);
+  rShape.lineTo(ehw, yHigh);
+  rShape.lineTo(ehw, yHigh + thick);
+  rShape.lineTo(-ehw, yLow - 0.02 + thick);
+  rShape.closePath();
+  const rGeo = new THREE.ExtrudeGeometry(rShape, { depth: ehd * 2, bevelEnabled: false });
+  rGeo.translate(0, 0, -ehd);
+  parts.push({ geo: rGeo, mask: 1.0 });
+  return parts;
+}
+
+/**
+ * Architectural Geometries (`aPartMask` encoding):
+ * - 0.00 = Classical mid-rise / commercial stone facade
+ * - 0.12 = Detached Japanese small house wall (renders 2-story small casement windows + front door!)
+ * - 0.14 = 3-bay townhouse row wall (renders compact residential bay windows!)
+ * - 0.22 = Modern Japanese glass curtain-wall office tower (straight vertical profile, zero podium setback!)
+ * - 0.28 = Modern Japanese high-rise Mansion / Tower Mansion (`マンション / タワマン` balcony grid, zero podium setback!)
+ * - 0.38 = Vertical architectural mullion fin / shear-wall pilaster / stone cornice trim
+ * - 1.00 = Roof / copper spire / flush flat parapet cap
+ */
 export function createArchitecturalGeometries() {
-  // 1. euro_mansard: European limestone block + overhanging cornice + steep mansard/hipped roof + dormers
+  // 1. euro_mansard: Classical mid-rise block + cornice + mansard roof
   const euroMansard = mergeNonIndexedParts([
     makeBoxPart(0.92, 0.74, 0.88, 0, 0.0, 0, 0.0),
-    makeBoxPart(0.97, 0.035, 0.93, 0, 0.735, 0, 0.4),
+    makeBoxPart(0.97, 0.035, 0.93, 0, 0.735, 0, 0.38),
     makeHippedRoofPart(0.98, 0.94, 0.46, 0.40, 0.77, 0.98, 0, 0, 1.0),
-    makeBoxPart(0.10, 0.09, 0.10, -0.18, 0.91, 0, 0.4)
+    makeBoxPart(0.10, 0.09, 0.10, -0.18, 0.91, 0, 0.38)
   ]);
 
-  // 2. euro_row_gables: 3-bay serrated multi-gable European townhouse row (like video 00:03 / 00:05)
+  // 2. euro_row_gables: 3-bay serrated multi-gable townhouse row (with residential small windows!)
   const rowParts = [];
   const bayCenters = [-0.32, 0.0, 0.32];
   const bayEaves = [0.68, 0.72, 0.66];
   const bayPeaks = [0.97, 1.00, 0.94];
   for (let b = 0; b < 3; b++) {
     const bx = bayCenters[b];
-    rowParts.push(makeBoxPart(0.305, bayEaves[b], 0.86, bx, 0.0, 0, 0.0));
-    rowParts.push(...makeGableRoofWithWalls(0.305, 0.86, 0.33, 0.92, bayEaves[b], bayPeaks[b], bx, 0));
+    rowParts.push(makeBoxPart(0.305, bayEaves[b], 0.86, bx, 0.0, 0, 0.14));
+    rowParts.push(...makeGableRoofWithWalls(0.305, 0.86, 0.33, 0.92, bayEaves[b], bayPeaks[b], bx, 0, 0.38));
   }
   const euroRowGables = mergeNonIndexedParts(rowParts);
 
-  // 3. euro_turret_corner: European corner apartment block + octagonal turret + steep copper spire!
+  // 3. euro_turret_corner: Corner apartment block + octagonal turret + copper spire
   const turretShaft = new THREE.CylinderGeometry(0.165, 0.165, 0.74, 8);
   turretShaft.translate(0.31, 0.37, 0.30);
   const turretCornice = new THREE.CylinderGeometry(0.185, 0.18, 0.035, 8);
@@ -160,14 +261,14 @@ export function createArchitecturalGeometries() {
   turretSpire.translate(0.31, 0.875, 0.30);
   const euroTurretCorner = mergeNonIndexedParts([
     makeBoxPart(0.84, 0.64, 0.82, -0.04, 0.0, -0.04, 0.0),
-    makeBoxPart(0.88, 0.03, 0.86, -0.04, 0.64, -0.04, 0.4),
+    makeBoxPart(0.88, 0.03, 0.86, -0.04, 0.64, -0.04, 0.38),
     makeHippedRoofPart(0.89, 0.87, 0.34, 0.16, 0.67, 0.85, -0.04, -0.04, 1.0),
     { geo: turretShaft, mask: 0.0 },
-    { geo: turretCornice, mask: 0.4 },
+    { geo: turretCornice, mask: 0.38 },
     { geo: turretSpire, mask: 1.0 }
   ]);
 
-  // 4. euro_chateau: Grand Twin-Turret + Central Copper Spire Landmark (station hotel / civic hall)
+  // 4. euro_chateau: Station Hotel / Civic Landmark
   const mkTower = (tx, tz, r, hBody, hSpire) => {
     const s = new THREE.CylinderGeometry(r, r * 1.03, hBody, 8);
     s.translate(tx, hBody * 0.5, tz);
@@ -177,88 +278,100 @@ export function createArchitecturalGeometries() {
   };
   const euroChateau = mergeNonIndexedParts([
     makeBoxPart(0.90, 0.56, 0.74, 0, 0.0, -0.04, 0.0),
-    makeBoxPart(0.94, 0.03, 0.78, 0, 0.56, -0.04, 0.4),
+    makeBoxPart(0.94, 0.03, 0.78, 0, 0.56, -0.04, 0.38),
     makeHippedRoofPart(0.95, 0.79, 0.42, 0.12, 0.59, 0.78, 0, -0.04, 1.0),
     ...mkTower(-0.34, 0.28, 0.135, 0.66, 0.24),
     ...mkTower(0.34, 0.28, 0.135, 0.66, 0.24),
     ...mkTower(0.0, 0.02, 0.155, 0.72, 0.28)
   ]);
 
-  // 5. euro_courtyard: 4-wing hollow perimeter European block with pitched hipped roofs
+  // 5. euro_courtyard: 4-wing hollow perimeter block
   const euroCourtyard = mergeNonIndexedParts([
-    // Front & back wings
     makeBoxPart(0.94, 0.74, 0.26, 0, 0, 0.34, 0.0),
     makeHippedRoofPart(0.96, 0.29, 0.66, 0.04, 0.74, 0.96, 0, 0.34, 1.0),
     makeBoxPart(0.94, 0.74, 0.26, 0, 0, -0.34, 0.0),
     makeHippedRoofPart(0.96, 0.29, 0.66, 0.04, 0.74, 0.96, 0, -0.34, 1.0),
-    // Left & right wings
     makeBoxPart(0.26, 0.74, 0.46, -0.34, 0, 0, 0.0),
     makeHippedRoofPart(0.29, 0.52, 0.04, 0.42, 0.74, 0.95, -0.34, 0, 1.0),
     makeBoxPart(0.26, 0.74, 0.46, 0.34, 0, 0, 0.0),
     makeHippedRoofPart(0.29, 0.52, 0.04, 0.42, 0.74, 0.95, 0.34, 0, 1.0)
   ]);
 
-  // 6. modern_setback: 3-Tier Setback Skyscraper (Art-Deco / Manhattan / Tokyo Midtown TOD Tower)
-  const modernSetback = mergeNonIndexedParts([
-    makeBoxPart(0.96, 0.22, 0.94, 0, 0.0, 0, 0.0),
-    makeBoxPart(0.98, 0.02, 0.96, 0, 0.22, 0, 0.4),
-    makeBoxPart(0.78, 0.44, 0.76, 0, 0.24, 0, 0.0),
-    makeBoxPart(0.80, 0.02, 0.78, 0, 0.68, 0, 0.4),
-    makeBoxPart(0.58, 0.24, 0.56, 0, 0.70, 0, 0.0),
-    makeBoxPart(0.36, 0.06, 0.36, 0, 0.94, 0, 1.0)
+  // === 6 DIVERSE STRAIGHT-PROFILE MODERN JAPANESE HIGH-RISES (ZERO PODIUM-SETBACKS!) ===
+
+  // 6. jp_curtain_tower: Marunouchi / Otemachi Straight Monolithic Glass Curtain-Wall Office Tower
+  const jpCurtainTower = mergeNonIndexedParts([
+    makeBoxPart(0.88, 0.965, 0.84, 0, 0.0, 0, 0.22),
+    makeBoxPart(0.91, 0.965, 0.14, 0, 0.0, 0, 0.38),
+    makeBoxPart(0.14, 0.965, 0.87, 0, 0.0, 0, 0.38),
+    makeBoxPart(0.89, 0.020, 0.85, 0, 0.965, 0, 1.0),
+    makeBoxPart(0.42, 0.015, 0.38, 0, 0.985, 0, 1.0)
   ]);
 
-  // 7. modern_slab: Sleek wide apartment / office slab with rooftop parapet & twin penthouses
-  const modernSlab = mergeNonIndexedParts([
-    makeBoxPart(0.96, 0.91, 0.88, 0, 0.0, 0, 0.0),
-    makeBoxPart(0.99, 0.03, 0.92, 0, 0.91, 0, 1.0),
-    makeBoxPart(0.18, 0.06, 0.34, -0.22, 0.94, 0, 1.0),
-    makeBoxPart(0.16, 0.05, 0.30, 0.24, 0.94, 0, 1.0)
+  // 7. jp_twin_fins: Shinjuku / Shibuya Interlocking Twin-Volume Vertical Office High-Rise (straight from street to sky!)
+  const jpTwinFins = mergeNonIndexedParts([
+    makeBoxPart(0.44, 0.98, 0.86, -0.21, 0.0, +0.03, 0.22),
+    makeBoxPart(0.44, 0.90, 0.86, +0.21, 0.0, -0.03, 0.22),
+    makeBoxPart(0.14, 0.94, 0.68,  0.00, 0.0,  0.00, 0.38),
+    makeBoxPart(0.45, 0.02, 0.87, -0.21, 0.98, +0.03, 1.0),
+    makeBoxPart(0.45, 0.02, 0.87, +0.21, 0.90, -0.03, 1.0)
   ]);
 
-  // 8. modern_cylinder: Sculpted Cylindrical / Elliptical Tower with Podium & Crown Drum
-  const cylBase = new THREE.CylinderGeometry(0.47, 0.48, 0.20, 22);
-  cylBase.translate(0, 0.10, 0);
-  const cylShaft = new THREE.CylinderGeometry(0.39, 0.40, 0.72, 22);
-  cylShaft.translate(0, 0.56, 0);
-  const cylCrown = new THREE.CylinderGeometry(0.27, 0.30, 0.08, 22);
-  cylCrown.translate(0, 0.96, 0);
-  const modernCylinder = mergeNonIndexedParts([
-    { geo: cylBase, mask: 0.4 },
-    { geo: cylShaft, mask: 0.0 },
-    { geo: cylCrown, mask: 1.0 }
+  // 8. jp_mansion_slab: Modern Japanese Straight Slab Mansion (`マンション`) with Balcony Bands & Shear-Wall End Frames
+  const jpMansionSlab = mergeNonIndexedParts([
+    makeBoxPart(0.90, 0.955, 0.76,  0.00, 0.0, 0, 0.28),
+    makeBoxPart(0.05, 0.965, 0.80, -0.45, 0.0, 0, 0.38),
+    makeBoxPart(0.05, 0.965, 0.80, +0.45, 0.0, 0, 0.38),
+    makeBoxPart(0.94, 0.022, 0.78,  0.00, 0.955, 0, 1.0),
+    makeBoxPart(0.20, 0.023, 0.24, +0.14, 0.977, -0.05, 1.0)
   ]);
 
-  // 9. modern_triangle: Chamfered Flatiron Triangular Tower with Stepped Crown
-  const mkTriExtrude = (scale, y0, h, mask) => {
-    const s = new THREE.Shape();
-    s.moveTo(-0.46 * scale, -0.40 * scale);
-    s.lineTo(0.46 * scale, -0.40 * scale);
-    s.lineTo(0.04 * scale, 0.46 * scale);
-    s.lineTo(-0.04 * scale, 0.46 * scale);
-    s.closePath();
-    const g = new THREE.ExtrudeGeometry(s, { depth: h, bevelEnabled: false });
-    g.rotateX(-Math.PI * 0.5);
-    g.translate(0, y0, 0);
-    return { geo: g, mask };
-  };
-  const modernTriangle = mergeNonIndexedParts([
-    mkTriExtrude(1.0, 0.0, 0.22, 0.4),
-    mkTriExtrude(0.84, 0.22, 0.70, 0.0),
-    mkTriExtrude(0.60, 0.92, 0.08, 1.0)
+  // 9. jp_tower_mansion: Tokyo Bay / Musashi-Kosugi Straight Cruciform Corner-Balcony Tower Mansion (`タワマン`)
+  const jpTowerMansion = mergeNonIndexedParts([
+    makeBoxPart(0.76, 0.965, 0.76, 0, 0.0, 0, 0.38),
+    makeBoxPart(0.90, 0.955, 0.50, 0, 0.0, 0, 0.28),
+    makeBoxPart(0.50, 0.955, 0.90, 0, 0.0, 0, 0.28),
+    makeBoxPart(0.78, 0.025, 0.78, 0, 0.965, 0, 1.0)
   ]);
 
-  // 10. ikkodate_gable: Overhanging Pitched Gable-Roof Residential House (一户建 / 村镇民居)
+  // 10. jp_chamfer_oct: Toranomon / Roppongi Beveled-Corner Straight Octagonal Glass High-Rise (single continuous shaft!)
+  const octPts = [
+    [-0.31,  0.44], [ 0.31,  0.44],
+    [ 0.45,  0.30], [ 0.45, -0.30],
+    [ 0.31, -0.44], [-0.31, -0.44],
+    [-0.45, -0.30], [-0.45,  0.30]
+  ];
+  const jpChamferOct = mergeNonIndexedParts([
+    makeStraightPrismPart(octPts, 0.0, 0.965, 0.22),
+    makeStraightPrismPart(octPts, 0.965, 0.992, 1.0)
+  ]);
+
+  // 11. jp_l_tower: Ginza / Shinagawa Straight L-Plan Modern Corner High-Rise
+  const jpLTower = mergeNonIndexedParts([
+    makeBoxPart(0.90, 0.955, 0.44,  0.00, 0.0,  0.21, 0.22),
+    makeBoxPart(0.44, 0.955, 0.46, -0.23, 0.0, -0.22, 0.22),
+    makeBoxPart(0.91, 0.025, 0.45,  0.00, 0.955,  0.21, 1.0),
+    makeBoxPart(0.45, 0.025, 0.47, -0.23, 0.955, -0.22, 1.0)
+  ]);
+
+  // === 3 CHARMING JAPANESE DETACHED SMALL HOUSES (`一戸建て` — WITH SMALL WINDOWS!) ===
+
+  // 12. ikkodate_gable: Overhanging Pitched Gable-Roof Japanese House (`切妻屋根の一戸建て`)
   const ikkodateGable = mergeNonIndexedParts([
-    makeBoxPart(0.86, 0.65, 0.84, 0, 0.0, 0, 0.0),
-    ...makeGableRoofWithWalls(0.86, 0.84, 0.96, 0.94, 0.65, 1.0, 0, 0)
+    makeBoxPart(0.86, 0.65, 0.84, 0, 0.0, 0, 0.12),
+    ...makeGableRoofWithWalls(0.86, 0.84, 0.96, 0.94, 0.65, 1.0, 0, 0, 0.38)
   ]);
 
-  // 11. ikkodate_hip: Overhanging 4-Sloped Hipped-Roof Residential House (寄栋造一户建 / 欧式小洋房)
+  // 13. ikkodate_hip: Overhanging 4-Sloped Hipped-Roof Japanese House (`寄棟屋根の一戸建て`)
   const ikkodateHip = mergeNonIndexedParts([
-    makeBoxPart(0.86, 0.66, 0.86, 0, 0.0, 0, 0.0),
+    makeBoxPart(0.86, 0.66, 0.86, 0, 0.0, 0, 0.12),
     makeHippedRoofPart(0.97, 0.97, 0.26, 0.10, 0.65, 1.0, 0, 0, 1.0)
   ]);
+
+  // 14. ikkodate_shed: Modern Japanese Single-Pitch Shed-Roof House (`片流れ屋根の一戸建て`)
+  const ikkodateShed = mergeNonIndexedParts(
+    makeShedRoofHouse(0.84, 0.84, 0.94, 0.94, 0.62, 0.96)
+  );
 
   return {
     euro_mansard: euroMansard,
@@ -266,25 +379,48 @@ export function createArchitecturalGeometries() {
     euro_turret_corner: euroTurretCorner,
     euro_chateau: euroChateau,
     euro_courtyard: euroCourtyard,
-    modern_setback: modernSetback,
-    modern_slab: modernSlab,
-    modern_cylinder: modernCylinder,
-    modern_triangle: modernTriangle,
+    jp_curtain_tower: jpCurtainTower,
+    jp_twin_fins: jpTwinFins,
+    jp_mansion_slab: jpMansionSlab,
+    jp_tower_mansion: jpTowerMansion,
+    jp_chamfer_oct: jpChamferOct,
+    jp_l_tower: jpLTower,
     ikkodate_gable: ikkodateGable,
-    ikkodate_hip: ikkodateHip
+    ikkodate_hip: ikkodateHip,
+    ikkodate_shed: ikkodateShed
   };
 }
 
 /**
- * Miniature Architectural Daylight Material:
- * - Blends per-instance wall color (`instanceColor`) and roof/spire color (`aRoofColor`) via `aPartMask`
- * - Adds ground-contact ambient occlusion at building bases so streets & blocks read with crisp depth
- * - Adds distance-faded story/floor micro-banding on vertical walls when zoomed in for inspection
- * - Adds subtle screen-space normal crease shading so gables, turrets, and setbacks pop like a real model
+ * Shared default building environment uniforms (mutated in-place by RailwayScene time/weather loop)
  */
-export function createArchitecturalBuildingMaterial({ vertexColors = false, useAttrUnitY = false } = {}) {
+export function createBuildingEnvUniforms() {
+  return {
+    uNightFactor: { value: 0.0 },
+    uTimeSec: { value: 0.0 },
+    uSkyReflectColor: { value: new THREE.Color(0x567b9c) }
+  };
+}
+
+/**
+ * Architectural Miniature & Night-Light Material (LOD 0):
+ * - Renders cute 2-story small casement windows (`小窗户`) + front door (`玄関`) on small houses (`aPartMask ≈ 0.12/0.14`)
+ * - Renders reflective glass curtain-wall grids + mullions on modern Japanese office high-rises (`aPartMask ≈ 0.22`)
+ * - Renders horizontal balcony spandrel bands + sliding glass doors on Japanese Mansions (`aPartMask ≈ 0.28`)
+ * - Renders staggered warm/cool night city lights across houses, apartments, offices & red rooftop aviation beacons (`航空障害灯`)!
+ */
+export function createArchitecturalBuildingMaterial({
+  vertexColors = false,
+  useAttrUnitY = false,
+  envUniforms = null
+} = {}) {
+  const env = envUniforms || createBuildingEnvUniforms();
   const mat = new THREE.MeshLambertMaterial({ color: 0xffffff, vertexColors });
   mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uNightFactor = env.uNightFactor;
+    shader.uniforms.uTimeSec = env.uTimeSec;
+    shader.uniforms.uSkyReflectColor = env.uSkyReflectColor;
+
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
@@ -295,8 +431,11 @@ export function createArchitecturalBuildingMaterial({ vertexColors = false, useA
         varying float vPartMask;
         varying vec3 vRoofCol;
         varying float vUnitY;
+        varying vec3 vObjPosArch;
         varying vec3 vWorldPosArch;
-        varying vec3 vObjNormArch;`
+        varying vec3 vObjNormArch;
+        varying float vInstSeed;
+        varying float vBldgHWorld;`
       )
       .replace(
         '#include <begin_vertex>',
@@ -304,10 +443,17 @@ export function createArchitecturalBuildingMaterial({ vertexColors = false, useA
         vPartMask = aPartMask;
         vRoofCol = aRoofColor;
         vUnitY = ${useAttrUnitY ? 'aUnitY' : 'position.y'};
+        vObjPosArch = position;
         vObjNormArch = normal;
         vec4 wpArch = vec4(transformed, 1.0);
         #ifdef USE_INSTANCING
           wpArch = instanceMatrix * wpArch;
+          vec3 instOrig = (modelMatrix * vec4(instanceMatrix[3].xyz, 1.0)).xyz;
+          vInstSeed = fract(sin(dot(instOrig.xz, vec2(12.9898, 78.233))) * 43758.5453);
+          vBldgHWorld = length(instanceMatrix[1].xyz);
+        #else
+          vInstSeed = 0.37;
+          vBldgHWorld = 0.35;
         #endif
         vWorldPosArch = (modelMatrix * wpArch).xyz;`
       );
@@ -316,42 +462,206 @@ export function createArchitecturalBuildingMaterial({ vertexColors = false, useA
       .replace(
         '#include <common>',
         `#include <common>
+        uniform float uNightFactor;
+        uniform float uTimeSec;
+        uniform vec3 uSkyReflectColor;
         varying float vPartMask;
         varying vec3 vRoofCol;
         varying float vUnitY;
+        varying vec3 vObjPosArch;
         varying vec3 vWorldPosArch;
-        varying vec3 vObjNormArch;`
+        varying vec3 vObjNormArch;
+        varying float vInstSeed;
+        varying float vBldgHWorld;
+
+        float archHash2(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        }`
       )
       .replace(
         '#include <color_fragment>',
         `#include <color_fragment>
-        diffuseColor.rgb = mix(diffuseColor.rgb, vRoofCol, clamp(vPartMask, 0.0, 1.0));
+        vec3 archEmissive = vec3(0.0);
+        float roofMix = smoothstep(0.32, 0.92, vPartMask);
+        if (vPartMask > 0.32 && vPartMask < 0.45) {
+          // Mullion fin / cornice / shear-wall trim
+          diffuseColor.rgb = mix(diffuseColor.rgb * 0.94, vRoofCol, 0.35);
+        } else {
+          diffuseColor.rgb = mix(diffuseColor.rgb, vRoofCol, roofMix);
+        }
 
         // 1. Soft ground-contact Ambient Occlusion along bottom of walls
-        float baseAO = mix(0.83, 1.0, smoothstep(0.0, 0.24, vUnitY));
+        float baseAO = mix(0.84, 1.0, smoothstep(0.0, 0.22, vUnitY));
         diffuseColor.rgb *= baseAO;
 
-        // 2. Anti-aliased horizontal floor-slab & window rhythm on vertical facades when zoomed in!
-        float isWall = (1.0 - smoothstep(0.15, 0.45, abs(vObjNormArch.y))) * (1.0 - step(0.5, vPartMask));
-        if (isWall > 0.01) {
-          // 1 Three unit = ~87m building height -> ~0.040 units per 3.5m story
-          float storyCoord = vWorldPosArch.y / 0.041;
-          float fw = fwidth(storyCoord);
-          float bandFade = 1.0 - smoothstep(0.22, 0.75, fw);
-          if (bandFade > 0.01) {
-            float slab = smoothstep(0.76, 0.92, fract(storyCoord));
-            float winBay = 0.5 + 0.5 * sin((vWorldPosArch.x + vWorldPosArch.z) * 145.0);
-            float micro = mix(0.955, 1.02, slab) * mix(0.975, 1.015, winBay);
-            diffuseColor.rgb *= mix(1.0, micro, bandFade * isWall * 0.85);
+        float isVerticalWall = (1.0 - smoothstep(0.16, 0.42, abs(vObjNormArch.y))) * (1.0 - step(0.35, vPartMask));
+
+        if (isVerticalWall > 0.01) {
+          bool isSmallHouse = (vPartMask > 0.08 && vPartMask < 0.16);
+          bool isCurtainOffice = (vPartMask > 0.18 && vPartMask < 0.25);
+          bool isJpMansion = (vPartMask > 0.25 && vPartMask < 0.32);
+
+          if (isSmallHouse) {
+            // === SMALL DETACHED HOUSES & TOWNHOUSE ROWS: CUTE 2-STORY SMALL WINDOWS + GENKAN DOOR ===
+            float fwY = fwidth(vUnitY);
+            float winDetailVis = 1.0 - smoothstep(0.075, 0.22, fwY);
+            if (winDetailVis > 0.01 || uNightFactor > 0.02) {
+              bool xFacing = abs(vObjNormArch.x) > 0.5;
+              float uRaw = xFacing ? vObjPosArch.z : vObjPosArch.x;
+              float sideId = xFacing ? (vObjNormArch.x > 0.0 ? 1.0 : 2.0) : (vObjNormArch.z > 0.0 ? 0.0 : 3.0);
+
+              // For 3-bay townhouse rows (0.14), fold uRaw into local bay [-0.15..0.15] -> scaled to [-0.42..0.42]
+              float uLocal = (vPartMask > 0.13)
+                ? (fract((uRaw + 0.48) / 0.32) - 0.5) * 0.84
+                : uRaw;
+              float bayGroup = (vPartMask > 0.13) ? floor((uRaw + 0.48) / 0.32) : 0.0;
+
+              // Two stories of small windows: ground floor [0.13..0.29], upper floor [0.38..0.55]
+              float f1 = step(0.13, vUnitY) * (1.0 - step(0.29, vUnitY));
+              float f2 = step(0.38, vUnitY) * (1.0 - step(0.55, vUnitY));
+              float inStory = max(f1, f2);
+              float floorId = f2 > 0.5 ? 2.0 : 1.0;
+
+              // Left & right small casement windows on each facade: |uLocal| in [0.115..0.285]
+              float absU = abs(uLocal);
+              float inWinX = step(0.115, absU) * (1.0 - step(0.285, absU));
+              float winSide = uLocal >= 0.0 ? 1.0 : 0.0;
+              float inWin = inStory * inWinX;
+
+              // Front wooden Genkan entrance door on +Z ground floor center
+              float inDoor = (sideId < 0.5 && vPartMask < 0.13)
+                ? step(0.01, vUnitY) * (1.0 - step(0.26, vUnitY)) * (1.0 - step(0.062, absU))
+                : 0.0;
+
+              if (inDoor > 0.5 && winDetailVis > 0.01) {
+                vec3 woodDoor = vec3(0.36, 0.24, 0.16);
+                diffuseColor.rgb = mix(diffuseColor.rgb, woodDoor, winDetailVis * 0.88);
+              } else if (inWin > 0.5) {
+                // Thin window frame & center vertical mullion bar
+                float vLocal = f2 > 0.5 ? (vUnitY - 0.38) / 0.17 : (vUnitY - 0.13) / 0.16;
+                float uPane = (absU - 0.115) / 0.17;
+                bool isFrame = (uPane < 0.10 || uPane > 0.90 || vLocal < 0.11 || vLocal > 0.89 || abs(uPane - 0.5) < 0.055);
+                vec3 frameCol = min(vec3(0.97), diffuseColor.rgb * 1.08 + vec3(0.05));
+                vec3 dayGlass = mix(diffuseColor.rgb * 0.34, uSkyReflectColor * 0.62, 0.62);
+                vec3 winDayCol = isFrame ? frameCol : dayGlass;
+                diffuseColor.rgb = mix(diffuseColor.rgb, winDayCol, winDetailVis * 0.92);
+
+                if (!isFrame && uNightFactor > 0.02) {
+                  float wHash = archHash2(vec2(vInstSeed * 53.1 + bayGroup * 7.7 + winSide * 3.1, floorId * 11.3 + sideId * 5.9));
+                  float turnOn = smoothstep(0.12 + wHash * 0.45, 0.28 + wHash * 0.45, uNightFactor);
+                  float isLit = step(0.36, wHash) * turnOn;
+                  vec3 warmHome = mix(vec3(1.00, 0.80, 0.44), vec3(1.00, 0.91, 0.70), fract(wHash * 7.9));
+                  archEmissive += warmHome * isLit * (0.78 * max(0.35, winDetailVis));
+                }
+              }
+            }
+          } else {
+            // === HIGH-RISES & URBAN BLOCKS: CURTAIN WALLS, MANSION BALCONIES & NIGHT SKYLINE ===
+            float storyH = isCurtainOffice ? 0.043 : (isJpMansion ? 0.0355 : 0.040);
+            float bayW   = isCurtainOffice ? 0.026 : (isJpMansion ? 0.033  : 0.031);
+            float faceCoord = abs(vObjNormArch.x) > 0.5 ? vWorldPosArch.z : vWorldPosArch.x;
+
+            float storyCoord = vWorldPosArch.y / storyH;
+            float bayCoord = faceCoord / bayW;
+            float fw = max(fwidth(storyCoord), fwidth(bayCoord) * 0.65);
+            float detailVis = 1.0 - smoothstep(0.24, 0.82, fw);
+
+            float fStory = fract(storyCoord);
+            float fBay = fract(bayCoord);
+            float floorId = floor(storyCoord);
+            float bayId = floor(bayCoord);
+
+            if (isCurtainOffice) {
+              // Modern Japanese Glass Curtain-Wall Tower: sleek reflective blue-silver glass + crisp mullion grid
+              vec3 glassTint = mix(diffuseColor.rgb * 0.64, uSkyReflectColor * 0.96, 0.52);
+              if (detailVis > 0.01) {
+                float spandrel = smoothstep(0.76, 0.84, fStory);
+                float mullion = smoothstep(0.80, 0.88, fBay);
+                float gridMask = max(spandrel, mullion * 0.85);
+                vec3 frameMetal = diffuseColor.rgb * 1.02 + vec3(0.02);
+                vec3 curtainDay = mix(glassTint, frameMetal, gridMask);
+                diffuseColor.rgb = mix(mix(diffuseColor.rgb, glassTint, 0.55), curtainDay, detailVis);
+              } else {
+                diffuseColor.rgb = mix(diffuseColor.rgb, glassTint, 0.52);
+              }
+
+              if (uNightFactor > 0.02) {
+                float paneMask = detailVis > 0.02
+                  ? (1.0 - smoothstep(0.74, 0.84, fStory)) * (1.0 - smoothstep(0.78, 0.88, fBay))
+                  : 0.68;
+                float floorRand = archHash2(vec2(floorId, vInstSeed * 91.7));
+                float zoneRand  = archHash2(vec2(floor(bayId * 0.25), floorId + vInstSeed * 37.3));
+                float cellRand  = archHash2(vec2(bayId, floorId * 1.7 + vInstSeed * 61.9));
+                // Japanese offices: full overtime floor strips + half-floor suites + scattered single offices
+                float litProb = (floorRand < 0.24) ? 0.92 : (floorRand < 0.58 && zoneRand < 0.52) ? 0.80 : (cellRand < 0.16 ? 0.72 : 0.0);
+                float turnOn = smoothstep(0.10 + floorRand * 0.42, 0.26 + floorRand * 0.42, uNightFactor);
+                vec3 officeCol = mix(vec3(0.84, 0.93, 1.00), vec3(1.00, 0.92, 0.76), step(0.52, zoneRand));
+                archEmissive += officeCol * (litProb * turnOn * paneMask * 0.82);
+              }
+            } else if (isJpMansion) {
+              // Modern Japanese Mansion / Tower Mansion: crisp horizontal balcony bands + recessed dark windows
+              if (detailVis > 0.01) {
+                float isBalconyRail = 1.0 - smoothstep(0.32, 0.40, fStory);
+                float isCeilingSlab = smoothstep(0.88, 0.94, fStory);
+                float isPartyWall   = smoothstep(0.86, 0.93, fBay);
+                float railMask = max(max(isBalconyRail, isCeilingSlab), isPartyWall * 0.75);
+                vec3 railCol = diffuseColor.rgb * 1.03;
+                vec3 recessGlass = mix(diffuseColor.rgb * 0.36, uSkyReflectColor * 0.55, 0.42);
+                diffuseColor.rgb = mix(diffuseColor.rgb, mix(recessGlass, railCol, railMask), detailVis * 0.88);
+              }
+              if (uNightFactor > 0.02) {
+                float winMask = detailVis > 0.02
+                  ? smoothstep(0.36, 0.42, fStory) * (1.0 - smoothstep(0.84, 0.90, fStory)) * (1.0 - smoothstep(0.82, 0.90, fBay))
+                  : 0.48;
+                float aptRand = archHash2(vec2(bayId + vInstSeed * 43.1, floorId * 2.3 + vInstSeed * 19.7));
+                float turnOn = smoothstep(0.14 + aptRand * 0.46, 0.30 + aptRand * 0.46, uNightFactor);
+                float isLit = step(0.42, aptRand) * turnOn;
+                vec3 aptWarm = mix(vec3(1.00, 0.81, 0.46), vec3(1.00, 0.92, 0.74), fract(aptRand * 9.3));
+                archEmissive += aptWarm * (isLit * winMask * 0.80);
+              }
+            } else {
+              // Classical Mid-Rise / Commercial Townhouse Facades
+              float inWinPane = smoothstep(0.20, 0.27, fStory) * (1.0 - smoothstep(0.73, 0.80, fStory)) *
+                                smoothstep(0.20, 0.27, fBay)   * (1.0 - smoothstep(0.73, 0.80, fBay));
+              if (detailVis > 0.01) {
+                float slab = smoothstep(0.84, 0.93, fStory);
+                vec3 winDark = mix(diffuseColor.rgb * 0.44, uSkyReflectColor * 0.58, 0.45);
+                vec3 wallLit = diffuseColor.rgb * mix(1.0, 1.04, slab);
+                diffuseColor.rgb = mix(diffuseColor.rgb, mix(wallLit, winDark, inWinPane * 0.85), detailVis);
+              }
+              if (uNightFactor > 0.02) {
+                float winMask = detailVis > 0.02 ? inWinPane : 0.40;
+                float wRand = archHash2(vec2(bayId * 1.3 + vInstSeed * 71.3, floorId + vInstSeed * 29.1));
+                float turnOn = smoothstep(0.15 + wRand * 0.45, 0.32 + wRand * 0.45, uNightFactor);
+                float isLit = step(0.46, wRand) * turnOn;
+                vec3 warmClassic = mix(vec3(1.00, 0.78, 0.42), vec3(1.00, 0.89, 0.66), fract(wRand * 6.7));
+                archEmissive += warmClassic * (isLit * winMask * 0.78);
+              }
+            }
           }
         }
 
-        // 3. Subtle architectural model crease lines along roof ridges, gables, spires & setbacks
+        // 3. Japanese Rooftop Red Aviation Obstruction Beacons (航空障害灯) on tall skyscrapers (> 48m) at night!
+        if (uNightFactor > 0.22 && vBldgHWorld > 0.55 && vUnitY > 0.962) {
+          float cornerDist = max(abs(vObjPosArch.x), abs(vObjPosArch.z));
+          if (cornerDist > 0.39 && abs(abs(vObjPosArch.x) - abs(vObjPosArch.z)) < 0.08) {
+            float blink = 0.55 + 0.45 * sin(uTimeSec * 2.6 + vInstSeed * 25.1);
+            archEmissive += vec3(1.0, 0.15, 0.10) * (blink * smoothstep(0.22, 0.55, uNightFactor) * 1.15);
+          }
+        }
+
+        // 4. Subtle architectural model crease lines along roof ridges & corners
         float crease = length(fwidth(vObjNormArch));
-        float edgeDark = 1.0 - clamp(crease * 0.16, 0.0, 0.13);
+        float edgeDark = 1.0 - clamp(crease * 0.15, 0.0, 0.12);
         diffuseColor.rgb *= edgeDark;`
+      )
+      .replace(
+        '#include <opaque_fragment>',
+        `outgoingLight += archEmissive;
+        #include <opaque_fragment>`
       );
   };
+  mat.customProgramCacheKey = () => `arch-main-v2-${vertexColors ? 1 : 0}-${useAttrUnitY ? 1 : 0}`;
   return mat;
 }
 
@@ -398,12 +708,15 @@ export function createLodBuildingBoxGeometry() {
 }
 
 /**
- * Lightweight Mid/Far LOD building material: evaluates base AO and wall/roof blend
- * without per-fragment fwidth() story-banding derivative math.
+ * Lightweight Mid/Far LOD building material (zero fwidth() derivative math!):
+ * Evaluates base AO, wall/roof blend, and derivative-free distant night city glow
+ * so all 12 cities and 666 TOD districts sparkle from 10–80 km altitude at night!
  */
-export function createLodBuildingMaterial() {
+export function createLodBuildingMaterial(envUniforms = null) {
+  const env = envUniforms || createBuildingEnvUniforms();
   const mat = new THREE.MeshLambertMaterial({ color: 0xffffff });
   mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uNightFactor = env.uNightFactor;
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
@@ -412,30 +725,57 @@ export function createLodBuildingMaterial() {
         attribute vec3 aRoofColor;
         varying float vPartMask;
         varying vec3 vRoofCol;
-        varying float vBaseAO;`
+        varying float vBaseAO;
+        varying vec3 vLodWorldPos;
+        varying float vLodSeed;`
       )
       .replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
         vPartMask = aPartMask;
         vRoofCol = aRoofColor;
-        vBaseAO = mix(0.84, 1.0, smoothstep(0.0, 0.26, position.y));`
+        vBaseAO = mix(0.84, 1.0, smoothstep(0.0, 0.26, position.y));
+        vec4 wpLod = vec4(transformed, 1.0);
+        #ifdef USE_INSTANCING
+          wpLod = instanceMatrix * wpLod;
+          vLodSeed = fract(sin(dot(instanceMatrix[3].xz, vec2(12.9898, 78.233))) * 43758.5453);
+        #else
+          vLodSeed = 0.5;
+        #endif
+        vLodWorldPos = (modelMatrix * wpLod).xyz;`
       );
     shader.fragmentShader = shader.fragmentShader
       .replace(
         '#include <common>',
         `#include <common>
+        uniform float uNightFactor;
         varying float vPartMask;
         varying vec3 vRoofCol;
-        varying float vBaseAO;`
+        varying float vBaseAO;
+        varying vec3 vLodWorldPos;
+        varying float vLodSeed;`
       )
       .replace(
         '#include <color_fragment>',
         `#include <color_fragment>
-        diffuseColor.rgb = mix(diffuseColor.rgb, vRoofCol, clamp(vPartMask, 0.0, 1.0)) * vBaseAO;`
+        diffuseColor.rgb = mix(diffuseColor.rgb, vRoofCol, clamp(vPartMask, 0.0, 1.0)) * vBaseAO;
+        vec3 lodNightGlow = vec3(0.0);
+        if (uNightFactor > 0.02 && vPartMask < 0.5) {
+          float fy = floor(vLodWorldPos.y * 23.0);
+          float fx = floor((vLodWorldPos.x + vLodWorldPos.z) * 28.0);
+          float h = fract(sin(fx * 127.1 + fy * 311.7 + vLodSeed * 73.1) * 43758.5453);
+          float on = step(0.46, h) * smoothstep(0.10 + h * 0.4, 0.35 + h * 0.4, uNightFactor);
+          vec3 glowCol = mix(vec3(1.00, 0.80, 0.45), vec3(0.88, 0.94, 1.00), step(0.74, h));
+          lodNightGlow = glowCol * (on * 0.62);
+        }`
+      )
+      .replace(
+        '#include <opaque_fragment>',
+        `outgoingLight += lodNightGlow;
+        #include <opaque_fragment>`
       );
   };
-  mat.customProgramCacheKey = () => 'arch-lod-lambert-v1';
+  mat.customProgramCacheKey = () => 'arch-lod-lambert-v2';
   return mat;
 }
 
