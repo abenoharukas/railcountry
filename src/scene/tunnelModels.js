@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 /**
  * Procedural 3D Tunnel Cross-Sections, Swept Bores & Concrete Portal Headwalls
@@ -65,6 +66,7 @@ function seededRandom(seed) {
 }
 
 function concreteTexture() {
+  if (typeof document === 'undefined') return null;
   const size = 256;
   const canvas = document.createElement('canvas');
   canvas.width = size;
@@ -133,7 +135,7 @@ export function createTunnelMaterials() {
     fitting,
     wire,
     dispose() {
-      map.dispose();
+      map?.dispose();
       lining.dispose();
       portal.dispose();
       coping.dispose();
@@ -145,9 +147,6 @@ export function createTunnelMaterials() {
   };
 }
 
-/**
- * Closed cross-section profile in world units (X = lateral, Y = vertical above rail).
- */
 function sectionProfileUnits(spec, kind, worldScale, elevScale) {
   const hw = spec.halfWidthM * worldScale;
   const bed = spec.trackbedHalfWidthM * worldScale;
@@ -230,7 +229,6 @@ function sweepSection(curve, profile, rings, lengthM, worldScale) {
     }
   }
 
-  // Winding puts normals INWARD so exterior/above-ground views back-face cull cleanly.
   for (let ring = 0; ring < rings; ring++) {
     for (let i = 0; i < profileCount - 1; i++) {
       const a = ring * profileCount + i;
@@ -249,10 +247,6 @@ function sweepSection(curve, profile, rings, lengthM, worldScale) {
   return geometry;
 }
 
-/**
- * Concrete portal headwall with arched or box cutout hole, extruded slightly for
- * crisp 3D depth from aerial & street-level cameras.
- */
 function buildPortalHeadwallGeometry(profile, spec, kind, worldScale, elevScale) {
   const hw = spec.halfWidthM * worldScale;
   const crownY = spec.crownM * elevScale;
@@ -285,10 +279,6 @@ function buildPortalHeadwallGeometry(profile, spec, kind, worldScale, elevScale)
   return geo;
 }
 
-/**
- * Builds a complete 3D tunnel portal (headwall with arched/box cutout, coping cap,
- * flaring concrete wingwalls, and dark interior throat liner) oriented at `angle`.
- */
 export function buildTunnelPortalGroup({
   ux,
   uy,
@@ -308,50 +298,48 @@ export function buildTunnelPortalGroup({
   group.position.set(ux, uy, uz);
   group.rotation.y = angle;
 
-  // 1. Concrete headwall with real arched/box bore opening
-  const headwall = new THREE.Mesh(
-    buildPortalHeadwallGeometry(profile, spec, kind, worldScale, elevScale),
-    materials.portal
-  );
-  headwall.userData.sharedMaterials = true;
-  group.add(headwall);
-
   const hw = spec.halfWidthM * worldScale;
   const crownY = spec.crownM * elevScale;
   const marginX = 3.2 * worldScale;
   const marginTop = 2.6 * elevScale;
 
-  // 2. Top parapet coping slab
-  const copingW = (hw + marginX) * 2 + 0.8 * worldScale;
-  const copingH = 0.75 * elevScale;
-  const copingD = 2.4 * worldScale;
-  const copingMesh = new THREE.Mesh(
-    new THREE.BoxGeometry(copingW, copingH, copingD),
-    materials.coping
-  );
-  copingMesh.position.set(0, crownY + marginTop + copingH * 0.4, 0);
-  copingMesh.userData.sharedMaterials = true;
-  group.add(copingMesh);
-
-  // 3. Flared concrete retaining wingwalls flanking the mouth
+  // 1. Concrete headwall + flared retaining wingwalls merged into 1 single mesh!
+  const headwallGeo = buildPortalHeadwallGeometry(profile, spec, kind, worldScale, elevScale);
   const wingLen = 5.2 * worldScale;
   const wingThick = 0.9 * worldScale;
   const wingH = crownY + marginTop * 0.6;
-  const wingGeo = new THREE.BoxGeometry(wingThick, wingH, wingLen);
+  const portalParts = [headwallGeo.index ? headwallGeo.toNonIndexed() : headwallGeo];
+  if (headwallGeo.index) headwallGeo.dispose();
+
   for (const side of [-1, 1]) {
-    const wing = new THREE.Mesh(wingGeo, materials.portal);
-    wing.position.set(
+    const wg = new THREE.BoxGeometry(wingThick, wingH, wingLen).toNonIndexed();
+    wg.rotateY(side * -0.24);
+    wg.translate(
       side * (hw + marginX * 0.85),
       wingH * 0.5 - 0.8 * elevScale,
       -wingLen * 0.42
     );
-    wing.rotation.y = side * -0.24;
-    wing.userData.sharedMaterials = true;
-    group.add(wing);
+    portalParts.push(wg);
+  }
+  const mergedPortal = mergeGeometries(portalParts, false);
+  for (const g of portalParts) g.dispose();
+  if (mergedPortal) {
+    const portalMesh = new THREE.Mesh(mergedPortal, materials.portal);
+    portalMesh.userData.sharedMaterials = true;
+    group.add(portalMesh);
   }
 
-  // 4. Short dark-lined throat collar extending 10m into the mountain so portals read
-  // with crisp depth even from steep aerial angles
+  // 2. Top parapet coping slab
+  const copingW = (hw + marginX) * 2 + 0.8 * worldScale;
+  const copingH = 0.75 * elevScale;
+  const copingD = 2.4 * worldScale;
+  const copingGeo = new THREE.BoxGeometry(copingW, copingH, copingD);
+  copingGeo.translate(0, crownY + marginTop + copingH * 0.4, 0);
+  const copingMesh = new THREE.Mesh(copingGeo, materials.coping);
+  copingMesh.userData.sharedMaterials = true;
+  group.add(copingMesh);
+
+  // 3. Short dark-lined throat collar extending 10m into the mountain
   const throatLen = 10 * worldScale;
   const throatCurve = new THREE.LineCurve3(
     new THREE.Vector3(0, 0, -0.5 * worldScale),
@@ -367,10 +355,6 @@ export function buildTunnelPortalGroup({
   return group;
 }
 
-/**
- * Builds one full 3D tunnel bore along a list of world-unit points:
- * inward-facing concrete lining shell, ceiling luminaires, wall cable runs, and catenary.
- */
 export function buildTunnelBoreFromPoints({
   points,
   lengthM,
@@ -397,7 +381,6 @@ export function buildTunnelBoreFromPoints({
   group.add(lining);
 
   if (detail === 'full' && lengthM >= 60) {
-    // Ceiling luminaires
     const count = THREE.MathUtils.clamp(Math.floor(lengthM / spec.luminaireSpacingM), 2, 180);
     const lamps = new THREE.InstancedMesh(
       new THREE.BoxGeometry(0.32 * worldScale, 0.12 * elevScale, 1.6 * worldScale),
@@ -442,8 +425,8 @@ export function buildTunnelBoreFromPoints({
     housings.userData.sharedMaterials = true;
     group.add(lamps, housings);
 
-    // Wall cable runs & overhead catenary contact wire
-    const samples = THREE.MathUtils.clamp(Math.ceil(lengthM / 22), 6, 120);
+    // Merged wall cables & merged overhead contact wires
+    const samples = THREE.MathUtils.clamp(Math.ceil(lengthM / 26), 6, 96);
     const offsetCurve = (latU, upU) => {
       const pts = [];
       for (let i = 0; i <= samples; i++) {
@@ -455,28 +438,38 @@ export function buildTunnelBoreFromPoints({
       return new THREE.CatmullRomCurve3(pts, false, 'centripetal');
     };
 
+    const cableGeos = [];
     for (const side of [-1, 1]) {
       for (const hM of [spec.springlineM - 0.55, spec.springlineM - 0.9]) {
         const cable = offsetCurve(side * (spec.halfWidthM - 0.18) * worldScale, hM * elevScale);
-        const mesh = new THREE.Mesh(
-          new THREE.TubeGeometry(cable, samples, 0.06 * worldScale, 4, false),
-          materials.fitting
-        );
-        mesh.userData.sharedMaterials = true;
-        group.add(mesh);
+        cableGeos.push(new THREE.TubeGeometry(cable, samples, 0.06 * worldScale, 4, false));
+      }
+    }
+    if (cableGeos.length > 0) {
+      const mergedCables = mergeGeometries(cableGeos, false);
+      for (const g of cableGeos) g.dispose();
+      if (mergedCables) {
+        const cableMesh = new THREE.Mesh(mergedCables, materials.fitting);
+        cableMesh.userData.sharedMaterials = true;
+        group.add(cableMesh);
       }
     }
 
     if (spec.contactWireM > 0) {
       const wireY = spec.contactWireM * elevScale;
+      const wireGeos = [];
       for (const trackOffsetM of spec.trackOffsetsM) {
         const wireCurve = offsetCurve(trackOffsetM * worldScale, wireY);
-        const wireMesh = new THREE.Mesh(
-          new THREE.TubeGeometry(wireCurve, samples, 0.04 * worldScale, 4, false),
-          materials.wire
-        );
-        wireMesh.userData.sharedMaterials = true;
-        group.add(wireMesh);
+        wireGeos.push(new THREE.TubeGeometry(wireCurve, samples, 0.04 * worldScale, 4, false));
+      }
+      if (wireGeos.length > 0) {
+        const mergedWires = mergeGeometries(wireGeos, false);
+        for (const g of wireGeos) g.dispose();
+        if (mergedWires) {
+          const wireMesh = new THREE.Mesh(mergedWires, materials.wire);
+          wireMesh.userData.sharedMaterials = true;
+          group.add(wireMesh);
+        }
       }
     }
   }

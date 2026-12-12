@@ -84,8 +84,32 @@ function buildConvexPlazaPolygon(cx, cz, rawPoints) {
   return { cx, cz, rBound, vertices: hull, planes };
 }
 
+function packGridKey(cx, cz) {
+  return ((cx + 32768) << 16) | ((cz + 32768) & 0xffff);
+}
+
+function pointToSegDistSq(px, pz, x0, z0, x1, z1) {
+  const dx = x1 - x0;
+  const dz = z1 - z0;
+  const lenSq = dx * dx + dz * dz;
+  if (lenSq < 1e-6) {
+    const rx = px - x0;
+    const rz = pz - z0;
+    return rx * rx + rz * rz;
+  }
+  let t = ((px - x0) * dx + (pz - z0) * dz) / lenSq;
+  if (t < 0) t = 0;
+  else if (t > 1) t = 1;
+  const rx = px - (x0 + dx * t);
+  const rz = pz - (z0 + dz * t);
+  return rx * rx + rz * rz;
+}
+
 function isInsideConvexPlaza(px, pz, plaza, shrinkM = 0) {
-  if (Math.hypot(px - plaza.cx, pz - plaza.cz) > plaza.rBound - shrinkM + 2) return false;
+  const lim = plaza.rBound - shrinkM + 2;
+  const dx = px - plaza.cx;
+  const dz = pz - plaza.cz;
+  if (Math.abs(dx) > lim || Math.abs(dz) > lim || dx * dx + dz * dz > lim * lim) return false;
   const planes = plaza.planes;
   for (let i = 0; i < planes.length; i++) {
     const pl = planes[i];
@@ -408,15 +432,19 @@ export class UrbanWorldGenerator {
     const allRailSegs = [];
     const registerRailSeg = (x0, z0, x1, z1, halfW, lineId = null) => {
       const idx = allRailSegs.length;
-      allRailSegs.push({ x0, z0, x1, z1, halfW, lineId });
+      const minX = Math.min(x0, x1);
+      const maxX = Math.max(x0, x1);
+      const minZ = Math.min(z0, z1);
+      const maxZ = Math.max(z0, z1);
+      allRailSegs.push({ x0, z0, x1, z1, minX, maxX, minZ, maxZ, halfW, lineId });
       const pad = halfW + 24;
-      const c0 = Math.floor((Math.min(x0, x1) - pad) / railHashCellM);
-      const c1 = Math.floor((Math.max(x0, x1) + pad) / railHashCellM);
-      const r0 = Math.floor((Math.min(z0, z1) - pad) / railHashCellM);
-      const r1 = Math.floor((Math.max(z0, z1) + pad) / railHashCellM);
+      const c0 = Math.floor((minX - pad) / railHashCellM);
+      const c1 = Math.floor((maxX + pad) / railHashCellM);
+      const r0 = Math.floor((minZ - pad) / railHashCellM);
+      const r1 = Math.floor((maxZ + pad) / railHashCellM);
       for (let cx = c0; cx <= c1; cx++) {
         for (let cz = r0; cz <= r1; cz++) {
-          const k = `${cx},${cz}`;
+          const k = packGridKey(cx, cz);
           let bkt = railSegHash.get(k);
           if (!bkt) {
             bkt = [];
@@ -435,11 +463,13 @@ export class UrbanWorldGenerator {
       const r1 = Math.floor((pz + pad) / railHashCellM);
       for (let cx = c0; cx <= c1; cx++) {
         for (let cz = r0; cz <= r1; cz++) {
-          const bkt = railSegHash.get(`${cx},${cz}`);
+          const bkt = railSegHash.get(packGridKey(cx, cz));
           if (!bkt) continue;
           for (let i = 0; i < bkt.length; i++) {
             const rs = allRailSegs[bkt[i]];
-            if (pointToSegDist(px, pz, rs.x0, rs.z0, rs.x1, rs.z1) < rs.halfW + extraRadM) {
+            const thresh = rs.halfW + extraRadM;
+            if (px < rs.minX - thresh || px > rs.maxX + thresh || pz < rs.minZ - thresh || pz > rs.maxZ + thresh) continue;
+            if (pointToSegDistSq(px, pz, rs.x0, rs.z0, rs.x1, rs.z1) < thresh * thresh) {
               return false;
             }
           }
@@ -517,7 +547,7 @@ export class UrbanWorldGenerator {
       const r1 = Math.floor((z + boundR) / boxHashCellM);
       for (let cx = c0; cx <= c1; cx++) {
         for (let cz = r0; cz <= r1; cz++) {
-          const k = `${cx},${cz}`;
+          const k = packGridKey(cx, cz);
           let bkt = stationBoxHash.get(k);
           if (!bkt) {
             bkt = [];
@@ -535,11 +565,14 @@ export class UrbanWorldGenerator {
       const r1 = Math.floor((pz + radM) / boxHashCellM);
       for (let cx = c0; cx <= c1; cx++) {
         for (let cz = r0; cz <= r1; cz++) {
-          const bkt = stationBoxHash.get(`${cx},${cz}`);
+          const bkt = stationBoxHash.get(packGridKey(cx, cz));
           if (!bkt) continue;
           for (let i = 0; i < bkt.length; i++) {
             const box = stationBoxes[bkt[i]];
-            if (Math.hypot(px - box.x, pz - box.z) > box.boundR + radM) continue;
+            const lim = box.boundR + radM;
+            const dx = px - box.x;
+            const dz = pz - box.z;
+            if (Math.abs(dx) > lim || Math.abs(dz) > lim || dx * dx + dz * dz > lim * lim) continue;
             if (pointToOBBDist(px, pz, box) < radM) return false;
           }
         }
@@ -1285,15 +1318,19 @@ export class UrbanWorldGenerator {
         const a = pts[i];
         const b = pts[i + 1];
         const segIdx = allHwySegs.length;
-        allHwySegs.push({ x0: a.x, z0: a.z, x1: b.x, z1: b.z });
+        const minX = Math.min(a.x, b.x);
+        const maxX = Math.max(a.x, b.x);
+        const minZ = Math.min(a.z, b.z);
+        const maxZ = Math.max(a.z, b.z);
+        allHwySegs.push({ x0: a.x, z0: a.z, x1: b.x, z1: b.z, minX, maxX, minZ, maxZ });
 
-        const c0 = Math.floor((Math.min(a.x, b.x) - 32) / hwyCellM);
-        const c1 = Math.floor((Math.max(a.x, b.x) + 32) / hwyCellM);
-        const r0 = Math.floor((Math.min(a.z, b.z) - 32) / hwyCellM);
-        const r1 = Math.floor((Math.max(a.z, b.z) + 32) / hwyCellM);
+        const c0 = Math.floor((minX - 32) / hwyCellM);
+        const c1 = Math.floor((maxX + 32) / hwyCellM);
+        const r0 = Math.floor((minZ - 32) / hwyCellM);
+        const r1 = Math.floor((maxZ + 32) / hwyCellM);
         for (let cx = c0; cx <= c1; cx++) {
           for (let cz = r0; cz <= r1; cz++) {
-            const k = `${cx},${cz}`;
+            const k = packGridKey(cx, cz);
             let bkt = hwyHash.get(k);
             if (!bkt) {
               bkt = [];
@@ -1310,13 +1347,15 @@ export class UrbanWorldGenerator {
       const c1 = Math.floor((px + padM + 16) / hwyCellM);
       const r0 = Math.floor((pz - padM - 16) / hwyCellM);
       const r1 = Math.floor((pz + padM + 16) / hwyCellM);
+      const padSq = padM * padM;
       for (let cx = c0; cx <= c1; cx++) {
         for (let cz = r0; cz <= r1; cz++) {
-          const bkt = hwyHash.get(`${cx},${cz}`);
+          const bkt = hwyHash.get(packGridKey(cx, cz));
           if (!bkt) continue;
           for (let i = 0; i < bkt.length; i++) {
             const h = allHwySegs[bkt[i]];
-            if (pointToSegDist(px, pz, h.x0, h.z0, h.x1, h.z1) < padM) return false;
+            if (px < h.minX - padM || px > h.maxX + padM || pz < h.minZ - padM || pz > h.maxZ + padM) continue;
+            if (pointToSegDistSq(px, pz, h.x0, h.z0, h.x1, h.z1) < padSq) return false;
           }
         }
       }
@@ -1332,7 +1371,7 @@ export class UrbanWorldGenerator {
       const r1 = Math.floor((sz + scanR) / railHashCellM);
       for (let cx = c0; cx <= c1; cx++) {
         for (let cz = r0; cz <= r1; cz++) {
-          const bkt = railSegHash.get(`${cx},${cz}`);
+          const bkt = railSegHash.get(packGridKey(cx, cz));
           if (!bkt) continue;
           for (let bi = 0; bi < bkt.length; bi++) {
             const rs = allRailSegs[bkt[bi]];
@@ -1383,7 +1422,7 @@ export class UrbanWorldGenerator {
       const r1 = Math.floor((nd.z + nd.boundCatchR) / nodeCellM);
       for (let cx = c0; cx <= c1; cx++) {
         for (let cz = r0; cz <= r1; cz++) {
-          const k = `${cx},${cz}`;
+          const k = packGridKey(cx, cz);
           let bkt = nodeHash.get(k);
           if (!bkt) {
             bkt = [];
@@ -1400,8 +1439,7 @@ export class UrbanWorldGenerator {
      *   zone 1 (Low-Rise Houses): outside coreR up to polygonal catchR — 360° closed non-circular sheet!
      */
     const evaluateTodAtPoint = (bx, bz) => {
-      const k = `${Math.floor(bx / nodeCellM)},${Math.floor(bz / nodeCellM)}`;
-      const near = nodeHash.get(k);
+      const near = nodeHash.get(packGridKey(Math.floor(bx / nodeCellM), Math.floor(bz / nodeCellM)));
       if (!near) return null;
 
       let bestZone = 0;
@@ -1498,7 +1536,7 @@ export class UrbanWorldGenerator {
       const rr1 = Math.floor((Math.max(z0, z1) + rPad) / railHashCellM);
       for (let cx = rc0; cx <= rc1; cx++) {
         for (let cz = rr0; cz <= rr1; cz++) {
-          const bkt = railSegHash.get(`${cx},${cz}`);
+          const bkt = railSegHash.get(packGridKey(cx, cz));
           if (!bkt) continue;
           for (let bi = 0; bi < bkt.length; bi++) {
             const rs = allRailSegs[bkt[bi]];
@@ -1526,7 +1564,7 @@ export class UrbanWorldGenerator {
       const hr1 = Math.floor((Math.max(z0, z1) + hPad) / hwyCellM);
       for (let cx = hc0; cx <= hc1; cx++) {
         for (let cz = hr0; cz <= hr1; cz++) {
-          const bkt = hwyHash.get(`${cx},${cz}`);
+          const bkt = hwyHash.get(packGridKey(cx, cz));
           if (!bkt) continue;
           for (let bi = 0; bi < bkt.length; bi++) {
             const h = allHwySegs[bkt[bi]];
@@ -1565,7 +1603,7 @@ export class UrbanWorldGenerator {
       const r1 = Math.floor((plaza.cz + pad) / plazaCellM);
       for (let cx = c0; cx <= c1; cx++) {
         for (let cz = r0; cz <= r1; cz++) {
-          const k = `${cx},${cz}`;
+          const k = packGridKey(cx, cz);
           let bkt = plazaHash.get(k);
           if (!bkt) {
             bkt = [];
@@ -1579,7 +1617,7 @@ export class UrbanWorldGenerator {
     const isInsideAnyPlaza = (px, pz, shrinkM = 1.6) => {
       const cx = Math.floor(px / plazaCellM);
       const cz = Math.floor(pz / plazaCellM);
-      const bkt = plazaHash.get(`${cx},${cz}`);
+      const bkt = plazaHash.get(packGridKey(cx, cz));
       if (!bkt) return false;
       for (let i = 0; i < bkt.length; i++) {
         if (isInsideConvexPlaza(px, pz, plazas[bkt[i]], shrinkM)) return true;
@@ -1916,7 +1954,7 @@ export class UrbanWorldGenerator {
         const rr1 = Math.floor((z + 28) / railHashCellM);
         for (let cx = rc0; cx <= rc1; cx++) {
           for (let cz = rr0; cz <= rr1; cz++) {
-            const bkt = railSegHash.get(`${cx},${cz}`);
+            const bkt = railSegHash.get(packGridKey(cx, cz));
             if (!bkt) continue;
             for (let bi = 0; bi < bkt.length; bi++) {
               const rs = allRailSegs[bkt[bi]];
@@ -1953,7 +1991,7 @@ export class UrbanWorldGenerator {
         const hr1 = Math.floor((z + 24) / hwyCellM);
         for (let cx = hc0; cx <= hc1; cx++) {
           for (let cz = hr0; cz <= hr1; cz++) {
-            const bkt = hwyHash.get(`${cx},${cz}`);
+            const bkt = hwyHash.get(packGridKey(cx, cz));
             if (!bkt) continue;
             for (let bi = 0; bi < bkt.length; bi++) {
               const h = allHwySegs[bkt[bi]];
@@ -1998,7 +2036,7 @@ export class UrbanWorldGenerator {
       const seen = new Set();
       for (let cx = c0; cx <= c1; cx++) {
         for (let cz = r0; cz <= r1; cz++) {
-          const bkt = nodeHash.get(`${cx},${cz}`);
+          const bkt = nodeHash.get(packGridKey(cx, cz));
           if (!bkt) continue;
           for (let i = 0; i < bkt.length; i++) {
             const o = bkt[i];
@@ -2057,7 +2095,7 @@ export class UrbanWorldGenerator {
       let bestRailD = 22.0;
       for (let cx = rc0; cx <= rc1; cx++) {
         for (let cz = rr0; cz <= rr1; cz++) {
-          const bkt = railSegHash.get(`${cx},${cz}`);
+          const bkt = railSegHash.get(packGridKey(cx, cz));
           if (!bkt) continue;
           for (let bi = 0; bi < bkt.length; bi++) {
             const rs = allRailSegs[bkt[bi]];
@@ -2386,7 +2424,7 @@ export class UrbanWorldGenerator {
       const r1 = Math.floor((wz + rad) / nodeCellM);
       for (let cx = c0; cx <= c1; cx++) {
         for (let cz = r0; cz <= r1; cz++) {
-          const bkt = nodeHash.get(`${cx},${cz}`);
+          const bkt = nodeHash.get(packGridKey(cx, cz));
           if (!bkt) continue;
           for (let i = 0; i < bkt.length; i++) {
             const nd = bkt[i];
@@ -2473,13 +2511,18 @@ export class UrbanWorldGenerator {
     const segHash = new Map();
     for (let si = 0; si < allSegments.length; si++) {
       const seg = allSegments[si];
-      const minCx = Math.floor((Math.min(seg.x0, seg.x1) - 20) / segCellM);
-      const maxCx = Math.floor((Math.max(seg.x0, seg.x1) + 20) / segCellM);
-      const minCz = Math.floor((Math.min(seg.z0, seg.z1) - 20) / segCellM);
-      const maxCz = Math.floor((Math.max(seg.z0, seg.z1) + 20) / segCellM);
+      seg.minX = Math.min(seg.x0, seg.x1);
+      seg.maxX = Math.max(seg.x0, seg.x1);
+      seg.minZ = Math.min(seg.z0, seg.z1);
+      seg.maxZ = Math.max(seg.z0, seg.z1);
+      seg.streetHalfPlus1 = (seg.isArterial ? 5.6 : 3.4) + 1.0;
+      const minCx = Math.floor((seg.minX - 20) / segCellM);
+      const maxCx = Math.floor((seg.maxX + 20) / segCellM);
+      const minCz = Math.floor((seg.minZ - 20) / segCellM);
+      const maxCz = Math.floor((seg.maxZ + 20) / segCellM);
       for (let cx = minCx; cx <= maxCx; cx++) {
         for (let cz = minCz; cz <= maxCz; cz++) {
-          const k = `${cx},${cz}`;
+          const k = packGridKey(cx, cz);
           let bucket = segHash.get(k);
           if (!bucket) {
             bucket = [];
@@ -2490,6 +2533,9 @@ export class UrbanWorldGenerator {
       }
     }
 
+    const segSeenStamp = new Int32Array(allSegments.length + 8);
+    let segStampCounter = 1;
+
     const queryNearbySegIndices = (x0, z0, x1, z1, extraPad = 22) => {
       const seen = new Set();
       const minCx = Math.floor((Math.min(x0, x1) - extraPad) / segCellM);
@@ -2498,7 +2544,7 @@ export class UrbanWorldGenerator {
       const maxCz = Math.floor((Math.max(z0, z1) + extraPad) / segCellM);
       for (let cx = minCx; cx <= maxCx; cx++) {
         for (let cz = minCz; cz <= maxCz; cz++) {
-          const bucket = segHash.get(`${cx},${cz}`);
+          const bucket = segHash.get(packGridKey(cx, cz));
           if (bucket) {
             for (let i = 0; i < bucket.length; i++) seen.add(bucket[i]);
           }
@@ -2521,12 +2567,32 @@ export class UrbanWorldGenerator {
     const buildings = [];
 
     const isPointClearOfStreets = (px, pz, bldgRadM) => {
-      const nearby = queryNearbySegIndices(px - bldgRadM, pz - bldgRadM, px + bldgRadM, pz + bldgRadM, bldgRadM + 10);
-      for (const idx of nearby) {
-        const s = allSegments[idx];
-        const streetHalf = s.isArterial ? 5.6 : 3.4;
-        if (pointToSegDist(px, pz, s.x0, s.z0, s.x1, s.z1) < streetHalf + bldgRadM + 1.0) {
-          return false;
+      const pad = bldgRadM + 8.0;
+      const minCx = Math.floor((px - pad) / segCellM);
+      const maxCx = Math.floor((px + pad) / segCellM);
+      const minCz = Math.floor((pz - pad) / segCellM);
+      const maxCz = Math.floor((pz + pad) / segCellM);
+      let stamp = ++segStampCounter;
+      if (stamp >= 0x7ffffffe) {
+        segSeenStamp.fill(0);
+        segStampCounter = 1;
+        stamp = 1;
+      }
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        for (let cz = minCz; cz <= maxCz; cz++) {
+          const bucket = segHash.get(packGridKey(cx, cz));
+          if (!bucket) continue;
+          for (let i = 0; i < bucket.length; i++) {
+            const idx = bucket[i];
+            if (segSeenStamp[idx] === stamp) continue;
+            segSeenStamp[idx] = stamp;
+            const s = allSegments[idx];
+            const thresh = s.streetHalfPlus1 + bldgRadM;
+            if (px < s.minX - thresh || px > s.maxX + thresh || pz < s.minZ - thresh || pz > s.maxZ + thresh) continue;
+            if (pointToSegDistSq(px, pz, s.x0, s.z0, s.x1, s.z1) < thresh * thresh) {
+              return false;
+            }
+          }
         }
       }
       return true;
@@ -2547,15 +2613,15 @@ export class UrbanWorldGenerator {
       // 4. Strict ZERO overlap with ANY urban street (fronting sidewalk cleanly!)
       if (!isPointClearOfStreets(bx, bz, roadRad)) return false;
 
-      // 5. Exact building-to-building clearance via spatial hash
-      const checkR = footRad + 28;
+      // 5. Exact building-to-building clearance via spatial hash (each registered building already spans [o.x-o._footRad, o.x+o._footRad])
+      const checkR = footRad + padGapM + 0.5;
       const c0 = Math.floor((bx - checkR) / bldgCellM);
       const c1 = Math.floor((bx + checkR) / bldgCellM);
       const r0 = Math.floor((bz - checkR) / bldgCellM);
       const r1 = Math.floor((bz + checkR) / bldgCellM);
       for (let cx = c0; cx <= c1; cx++) {
         for (let cz = r0; cz <= r1; cz++) {
-          const bkt = bldgHash.get(`${cx},${cz}`);
+          const bkt = bldgHash.get(packGridKey(cx, cz));
           if (!bkt) continue;
           for (let i = 0; i < bkt.length; i++) {
             const o = buildings[bkt[i]];
@@ -2580,7 +2646,7 @@ export class UrbanWorldGenerator {
       const r1 = Math.floor((b.z + footRad) / bldgCellM);
       for (let cx = c0; cx <= c1; cx++) {
         for (let cz = r0; cz <= r1; cz++) {
-          const k = `${cx},${cz}`;
+          const k = packGridKey(cx, cz);
           let bkt = bldgHash.get(k);
           if (!bkt) {
             bkt = [];
@@ -2605,10 +2671,6 @@ export class UrbanWorldGenerator {
       if (st.archetype === 'port' || st.archetype === 'estuary_metro') {
         this._addHarborPiers(st, isPointClearOfRails, registerBuilding);
       }
-    }
-
-    for (let i = 0; i < buildings.length; i++) {
-      delete buildings[i]._footRad;
     }
 
     // 13. Woodland: clustered forests on foothills + lowland copses + scattered field trees,
@@ -2645,18 +2707,18 @@ export class UrbanWorldGenerator {
 
     // 13b. Urban Park & Boulevard 3D Trees (conflict-free with buildings, rails, stations & roads)
     const isClearOfBuildings = (px, pz, padM) => {
-      const checkR = padM + 28;
+      const checkR = padM + 0.5;
       const c0 = Math.floor((px - checkR) / bldgCellM);
       const c1 = Math.floor((px + checkR) / bldgCellM);
       const r0 = Math.floor((pz - checkR) / bldgCellM);
       const r1 = Math.floor((pz + checkR) / bldgCellM);
       for (let cx = c0; cx <= c1; cx++) {
         for (let cz = r0; cz <= r1; cz++) {
-          const bkt = bldgHash.get(`${cx},${cz}`);
+          const bkt = bldgHash.get(packGridKey(cx, cz));
           if (!bkt) continue;
           for (let i = 0; i < bkt.length; i++) {
             const o = buildings[bkt[i]];
-            const sep = Math.hypot(o.w * 0.5, o.d * 0.5) + padM;
+            const sep = o._footRad + padM;
             const dx = px - o.x;
             const dz = pz - o.z;
             if (dx * dx + dz * dz < sep * sep) return false;
@@ -2733,6 +2795,10 @@ export class UrbanWorldGenerator {
         });
         urbanTreesAdded++;
       }
+    }
+
+    for (let i = 0; i < buildings.length; i++) {
+      delete buildings[i]._footRad;
     }
 
     return {

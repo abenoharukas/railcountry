@@ -356,6 +356,90 @@ export function createArchitecturalBuildingMaterial({ vertexColors = false, useA
 }
 
 /**
+ * 5-face bottomless box geometry (10 triangles) for Mid/Far spatial chunk LODs.
+ * Preserves exact 0.90 footprint fill and `aPartMask` (0.0 on walls, 1.0 on roof)
+ * so wall/roof two-tone colors match LOD 0 seamlessly without sub-pixel gable aliasing.
+ */
+export function createLodBuildingBoxGeometry() {
+  const hw = 0.45;
+  const hd = 0.44;
+  const pos = new Float32Array([
+    // +Z front wall
+    -hw, 0,  hd,   hw, 0,  hd,   hw, 1,  hd,
+    -hw, 0,  hd,   hw, 1,  hd,  -hw, 1,  hd,
+    // -Z back wall
+     hw, 0, -hd,  -hw, 0, -hd,  -hw, 1, -hd,
+     hw, 0, -hd,  -hw, 1, -hd,   hw, 1, -hd,
+    // +X right wall
+     hw, 0,  hd,   hw, 0, -hd,   hw, 1, -hd,
+     hw, 0,  hd,   hw, 1, -hd,   hw, 1,  hd,
+    // -X left wall
+    -hw, 0, -hd,  -hw, 0,  hd,  -hw, 1,  hd,
+    -hw, 0, -hd,  -hw, 1,  hd,  -hw, 1, -hd,
+    // +Y roof face
+    -hw, 1,  hd,   hw, 1,  hd,   hw, 1, -hd,
+    -hw, 1,  hd,   hw, 1, -hd,  -hw, 1, -hd
+  ]);
+  const norm = new Float32Array([
+    0, 0, 1,  0, 0, 1,  0, 0, 1,  0, 0, 1,  0, 0, 1,  0, 0, 1,
+    0, 0,-1,  0, 0,-1,  0, 0,-1,  0, 0,-1,  0, 0,-1,  0, 0,-1,
+    1, 0, 0,  1, 0, 0,  1, 0, 0,  1, 0, 0,  1, 0, 0,  1, 0, 0,
+   -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0,
+    0, 1, 0,  0, 1, 0,  0, 1, 0,  0, 1, 0,  0, 1, 0,  0, 1, 0
+  ]);
+  const mask = new Float32Array(30);
+  for (let i = 24; i < 30; i++) mask[i] = 1.0;
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
+  geo.setAttribute('aPartMask', new THREE.BufferAttribute(mask, 1));
+  return geo;
+}
+
+/**
+ * Lightweight Mid/Far LOD building material: evaluates base AO and wall/roof blend
+ * without per-fragment fwidth() story-banding derivative math.
+ */
+export function createLodBuildingMaterial() {
+  const mat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        attribute float aPartMask;
+        attribute vec3 aRoofColor;
+        varying float vPartMask;
+        varying vec3 vRoofCol;
+        varying float vBaseAO;`
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+        vPartMask = aPartMask;
+        vRoofCol = aRoofColor;
+        vBaseAO = mix(0.84, 1.0, smoothstep(0.0, 0.26, position.y));`
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        varying float vPartMask;
+        varying vec3 vRoofCol;
+        varying float vBaseAO;`
+      )
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+        diffuseColor.rgb = mix(diffuseColor.rgb, vRoofCol, clamp(vPartMask, 0.0, 1.0)) * vBaseAO;`
+      );
+  };
+  mat.customProgramCacheKey = () => 'arch-lod-lambert-v1';
+  return mat;
+}
+
+/**
  * Builds two lightweight merged 3D BufferGeometries (`{ frameGeo, glassGeo }`) for ALL
  * railway stations in a Crystal Palace / modern European glass-and-steel train-shed style:
  *

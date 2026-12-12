@@ -496,6 +496,41 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
     }
   };
 
+  const packSegCell = (cx, cz) => ((cx + 32768) << 16) | ((cz + 32768) & 0xffff);
+  const SEG_CELL_M = 140;
+  const buildCorridorSegGrid = stakes => {
+    const grid = new Map();
+    const n = stakes.length;
+    for (let j = 0; j < n - 1; j++) {
+      const a = stakes[j];
+      const b = stakes[j + 1];
+      const c0 = Math.floor(Math.min(a.x, b.x) / SEG_CELL_M);
+      const c1 = Math.floor(Math.max(a.x, b.x) / SEG_CELL_M);
+      const r0 = Math.floor(Math.min(a.z, b.z) / SEG_CELL_M);
+      const r1 = Math.floor(Math.max(a.z, b.z) / SEG_CELL_M);
+      for (let cx = c0; cx <= c1; cx++) {
+        for (let cz = r0; cz <= r1; cz++) {
+          const k = packSegCell(cx, cz);
+          let bkt = grid.get(k);
+          if (!bkt) {
+            bkt = [];
+            grid.set(k, bkt);
+          }
+          bkt.push(j);
+        }
+      }
+    }
+    return grid;
+  };
+
+  let maxStakesLen = 64;
+  for (let ci = 0; ci < corridors.length; ci++) {
+    corridors[ci].segGrid = buildCorridorSegGrid(corridors[ci].stakes);
+    if (corridors[ci].stakes.length > maxStakesLen) maxStakesLen = corridors[ci].stakes.length;
+  }
+  let seenLoStamp = new Int32Array(maxStakesLen + 16);
+  let stampCounter = 1;
+
   for (let spreadPass = 0; spreadPass < 6; spreadPass++) {
     let passMoved = false;
     for (let hiIdx = 0; hiIdx < corridors.length; hiIdx++) {
@@ -534,7 +569,7 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
         ) continue;
 
         const sLo = cLo.stakes;
-        const nLo = sLo.length;
+        const loGrid = cLo.segGrid;
         const defaultSide = ((hiIdx + loIdx) % 2 === 0 ? 1 : -1);
 
         for (let i = 0; i < nHi; i++) {
@@ -542,43 +577,64 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
           const st = sHi[i];
           const px = st.x + shiftX[i];
           const pz = st.z + shiftZ[i];
+          if (
+            px < cLo.bbox.minX - targetSep ||
+            px > cLo.bbox.maxX + targetSep ||
+            pz < cLo.bbox.minZ - targetSep ||
+            pz > cLo.bbox.maxZ + targetSep
+          ) continue;
           const tHx = st.tx || 0;
           const tHz = st.tz || 1;
 
           let bestD = targetSep;
           let bestPushX = 0;
           let bestPushZ = 0;
-          for (let j = 0; j < nLo - 1; j++) {
-            const a = sLo[j];
-            const b = sLo[j + 1];
-            if (
-              px < Math.min(a.x, b.x) - targetSep || px > Math.max(a.x, b.x) + targetSep ||
-              pz < Math.min(a.z, b.z) - targetSep || pz > Math.max(a.z, b.z) + targetSep
-            ) continue;
-            const vx = b.x - a.x;
-            const vz = b.z - a.z;
-            const len = Math.hypot(vx, vz) || 1;
-            const tLx = vx / len;
-            const tLz = vz / len;
-            // Spread horizontally whenever two tracks run parallel / shallow-angle (angle < ~48 deg)
-            if (Math.abs(tHx * tLx + tHz * tLz) < 0.66) continue;
-            const t = Math.max(0, Math.min(1, ((px - a.x) * vx + (pz - a.z) * vz) / (len * len)));
-            const qx = a.x + vx * t;
-            const qz = a.z + vz * t;
-            const rx = px - qx;
-            const rz = pz - qz;
-            const dist = Math.hypot(rx, rz);
-            if (dist >= bestD) continue;
-            if (shouldIgnoreCrossing(cLo, cHi, qx, qz)) continue;
+          const qc0 = Math.floor((px - targetSep) / SEG_CELL_M);
+          const qc1 = Math.floor((px + targetSep) / SEG_CELL_M);
+          const qr0 = Math.floor((pz - targetSep) / SEG_CELL_M);
+          const qr1 = Math.floor((pz + targetSep) / SEG_CELL_M);
+          const stamp = ++stampCounter;
 
-            const nx = -tLz;
-            const nz = tLx;
-            const signed = rx * nx + rz * nz;
-            const side = Math.abs(signed) > 1.2 ? Math.sign(signed) : defaultSide;
-            const pushMag = targetSep - dist;
-            bestD = dist;
-            bestPushX = nx * side * pushMag;
-            bestPushZ = nz * side * pushMag;
+          for (let qcx = qc0; qcx <= qc1; qcx++) {
+            for (let qcz = qr0; qcz <= qr1; qcz++) {
+              const bkt = loGrid.get(packSegCell(qcx, qcz));
+              if (!bkt) continue;
+              for (let bi = 0; bi < bkt.length; bi++) {
+                const j = bkt[bi];
+                if (seenLoStamp[j] === stamp) continue;
+                seenLoStamp[j] = stamp;
+                const a = sLo[j];
+                const b = sLo[j + 1];
+                if (
+                  px < Math.min(a.x, b.x) - targetSep || px > Math.max(a.x, b.x) + targetSep ||
+                  pz < Math.min(a.z, b.z) - targetSep || pz > Math.max(a.z, b.z) + targetSep
+                ) continue;
+                const vx = b.x - a.x;
+                const vz = b.z - a.z;
+                const len = Math.hypot(vx, vz) || 1;
+                const tLx = vx / len;
+                const tLz = vz / len;
+                // Spread horizontally whenever two tracks run parallel / shallow-angle (angle < ~48 deg)
+                if (Math.abs(tHx * tLx + tHz * tLz) < 0.66) continue;
+                const t = Math.max(0, Math.min(1, ((px - a.x) * vx + (pz - a.z) * vz) / (len * len)));
+                const qx = a.x + vx * t;
+                const qz = a.z + vz * t;
+                const rx = px - qx;
+                const rz = pz - qz;
+                const dist = Math.hypot(rx, rz);
+                if (dist >= bestD) continue;
+                if (shouldIgnoreCrossing(cLo, cHi, qx, qz)) continue;
+
+                const nx = -tLz;
+                const nz = tLx;
+                const signed = rx * nx + rz * nz;
+                const side = Math.abs(signed) > 1.2 ? Math.sign(signed) : defaultSide;
+                const pushMag = targetSep - dist;
+                bestD = dist;
+                bestPushX = nx * side * pushMag;
+                bestPushZ = nz * side * pushMag;
+              }
+            }
           }
 
           if (bestD < targetSep) {
@@ -627,6 +683,7 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
         }
         recomputeStakeKinematics(sHi, cHi.isLoop);
         cHi.bbox = computeBBox(sHi);
+        cHi.segGrid = buildCorridorSegGrid(sHi);
         if (cHi.ref) {
           cHi.ref.totalM = sHi[nHi - 1].distM;
           cHi.ref.lengthKm = Number((cHi.ref.totalM / 1000).toFixed(2));
@@ -916,6 +973,17 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
   // Re-snap urban branch junction endpoints onto the Bézier-subdivided parent lines
   for (const cBr of corridors) snapBranchToParent(cBr);
 
+  // Build spatial segment grids on finalized Bézier-subdivided stakes for O(1) crossing lookup
+  maxStakesLen = 64;
+  for (let ci = 0; ci < corridors.length; ci++) {
+    corridors[ci].segGrid = buildCorridorSegGrid(corridors[ci].stakes);
+    if (corridors[ci].stakes.length > maxStakesLen) maxStakesLen = corridors[ci].stakes.length;
+  }
+  if (seenLoStamp.length <= maxStakesLen) {
+    seenLoStamp = new Int32Array(maxStakesLen + 16);
+    stampCounter = 1;
+  }
+
   // Run up to 5 full sweeps in ascending priority order for TRUE crossings only
   let totalCrossingsSeparated = 0;
 
@@ -979,7 +1047,7 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
         }
 
         const sLo = cLo.stakes;
-        const nLo = sLo.length;
+        const loGrid = cLo.segGrid;
         const proxSq = needSep * needSep;
 
         for (let i = 0; i < nHi - 1; i++) {
@@ -990,58 +1058,79 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
           const segMaxX = Math.max(a.x, b.x) + pad;
           const segMinZ = Math.min(a.z, b.z) - pad;
           const segMaxZ = Math.max(a.z, b.z) + pad;
+          if (
+            segMaxX < bLo.minX ||
+            segMinX > bLo.maxX ||
+            segMaxZ < bLo.minZ ||
+            segMinZ > bLo.maxZ
+          ) continue;
 
-          for (let j = 0; j < nLo - 1; j++) {
-            const c = sLo[j];
-            const d = sLo[j + 1];
-            if (
-              Math.max(c.x, d.x) < segMinX ||
-              Math.min(c.x, d.x) > segMaxX ||
-              Math.max(c.z, d.z) < segMinZ ||
-              Math.min(c.z, d.z) > segMaxZ
-            ) {
-              continue;
-            }
-            if (isDeepTunnelAt(sLo, j)) continue;
+          const qc0 = Math.floor(segMinX / SEG_CELL_M);
+          const qc1 = Math.floor(segMaxX / SEG_CELL_M);
+          const qr0 = Math.floor(segMinZ / SEG_CELL_M);
+          const qr1 = Math.floor(segMaxZ / SEG_CELL_M);
+          const stamp = ++stampCounter;
 
-            const res = segToSegDistSq(a.x, a.z, b.x, b.z, c.x, c.z, d.x, d.z);
-            if (res.distSq >= proxSq) continue;
+          for (let qcx = qc0; qcx <= qc1; qcx++) {
+            for (let qcz = qr0; qcz <= qr1; qcz++) {
+              const bkt = loGrid.get(packSegCell(qcx, qcz));
+              if (!bkt) continue;
+              for (let bi = 0; bi < bkt.length; bi++) {
+                const j = bkt[bi];
+                if (seenLoStamp[j] === stamp) continue;
+                seenLoStamp[j] = stamp;
+                const c = sLo[j];
+                const d = sLo[j + 1];
+                if (
+                  Math.max(c.x, d.x) < segMinX ||
+                  Math.min(c.x, d.x) > segMaxX ||
+                  Math.max(c.z, d.z) < segMinZ ||
+                  Math.min(c.z, d.z) > segMaxZ
+                ) {
+                  continue;
+                }
+                if (isDeepTunnelAt(sLo, j)) continue;
 
-            const cx = a.x + (b.x - a.x) * res.sc;
-            const cz = a.z + (b.z - a.z) * res.sc;
-            if (shouldIgnoreCrossing(cLo, cHi, cx, cz)) continue;
+                const res = segToSegDistSq(a.x, a.z, b.x, b.z, c.x, c.z, d.x, d.z);
+                if (res.distSq >= proxSq) continue;
 
-            const loY = sampleElevationAtStakeIndex(sLo, j, res.tc);
-            const hiY = sampleElevationAtStakeIndex(sHi, i, res.sc);
+                const cx = a.x + (b.x - a.x) * res.sc;
+                const cz = a.z + (b.z - a.z) * res.sc;
+                if (shouldIgnoreCrossing(cLo, cHi, cx, cz)) continue;
 
-            // If cHi is ALREADY safely above or below by >= VERTICAL_CLEARANCE_M, no lift needed
-            if (Math.abs(hiY - loY) >= VERTICAL_CLEARANCE_M - 0.15) continue;
+                const loY = sampleElevationAtStakeIndex(sLo, j, res.tc);
+                const hiY = sampleElevationAtStakeIndex(sHi, i, res.sc);
 
-            // Zero-collision vertical safety net (strict acyclic DAG: only lift cHi over cLo!)
-            const targetY = loY + VERTICAL_CLEARANCE_M;
-            if (targetY <= hiY + 0.15) continue;
-            const crossDistM = a.distM + (b.distM - a.distM) * res.sc;
+                // If cHi is ALREADY safely above or below by >= VERTICAL_CLEARANCE_M, no lift needed
+                if (Math.abs(hiY - loY) >= VERTICAL_CLEARANCE_M - 0.15) continue;
 
-            // Apply plateau + smooth cosine approach ramps along cHi
-            const platH = cHi.plateauHalfM;
-            const rampH = cHi.rampHalfM;
-            const isOwnParent = cHi.isBranch && cHi.parentLineId === cLo.id;
-            for (let k = 0; k < nHi; k++) {
-              const dk = arcDist(sHi, cHi.isLoop, sHi[k].distM, crossDistM);
-              if (dk > rampH) continue;
-              const needAtK =
-                dk <= platH
-                  ? targetY
-                  : sHi[k].designY + Math.max(0, targetY - sHi[k].designY) * (1 - smoothstep01((dk - platH) / (rampH - platH)));
-              if (needAtK > reqFloor[k]) {
-                reqFloor[k] = needAtK;
-                hadLift = true;
+                // Zero-collision vertical safety net (strict acyclic DAG: only lift cHi over cLo!)
+                const targetY = loY + VERTICAL_CLEARANCE_M;
+                if (targetY <= hiY + 0.15) continue;
+                const crossDistM = a.distM + (b.distM - a.distM) * res.sc;
+
+                // Apply plateau + smooth cosine approach ramps along cHi
+                const platH = cHi.plateauHalfM;
+                const rampH = cHi.rampHalfM;
+                const isOwnParent = cHi.isBranch && cHi.parentLineId === cLo.id;
+                for (let k = 0; k < nHi; k++) {
+                  const dk = arcDist(sHi, cHi.isLoop, sHi[k].distM, crossDistM);
+                  if (dk > rampH) continue;
+                  const needAtK =
+                    dk <= platH
+                      ? targetY
+                      : sHi[k].designY + Math.max(0, targetY - sHi[k].designY) * (1 - smoothstep01((dk - platH) / (rampH - platH)));
+                  if (needAtK > reqFloor[k]) {
+                    reqFloor[k] = needAtK;
+                    hadLift = true;
+                  }
+                  if (!isOwnParent && needAtK > nonParentReqFloor[k]) {
+                    nonParentReqFloor[k] = needAtK;
+                  }
+                }
+                if (sweep === 0) totalCrossingsSeparated++;
               }
-              if (!isOwnParent && needAtK > nonParentReqFloor[k]) {
-                nonParentReqFloor[k] = needAtK;
-              }
             }
-            if (sweep === 0) totalCrossingsSeparated++;
           }
         }
       }

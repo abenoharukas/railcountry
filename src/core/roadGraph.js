@@ -95,6 +95,10 @@ function properOrNearIntersection(ax, az, bx, bz, cx, cz, dx, dz, tolM = 5.0) {
   return null;
 }
 
+function packGridKey(cx, cz) {
+  return ((cx + 32768) << 16) | ((cz + 32768) & 0xffff);
+}
+
 export class PlanarRoadGraph {
   constructor({
     snapTolM = 5.5,
@@ -116,6 +120,8 @@ export class PlanarRoadGraph {
 
     this.nodeGrid = new Map();
     this.edgeGrid = new Map();
+    this._edgeSeenStamp = new Int32Array(8192);
+    this._edgeStampCounter = 1;
   }
 
   _halfW(isArterial) {
@@ -125,7 +131,7 @@ export class PlanarRoadGraph {
   _insertNodeGrid(node) {
     const cx = Math.floor(node.x / this.nodeCellM);
     const cz = Math.floor(node.z / this.nodeCellM);
-    const k = `${cx},${cz}`;
+    const k = packGridKey(cx, cz);
     let bkt = this.nodeGrid.get(k);
     if (!bkt) {
       bkt = [];
@@ -135,6 +141,11 @@ export class PlanarRoadGraph {
   }
 
   _insertEdgeGrid(edge) {
+    if (edge.id >= this._edgeSeenStamp.length) {
+      const next = new Int32Array(this._edgeSeenStamp.length * 2);
+      next.set(this._edgeSeenStamp);
+      this._edgeSeenStamp = next;
+    }
     const a = this.nodes[edge.u];
     const b = this.nodes[edge.v];
     const pad = 16;
@@ -144,7 +155,7 @@ export class PlanarRoadGraph {
     const r1 = Math.floor((Math.max(a.z, b.z) + pad) / this.edgeCellM);
     for (let cx = c0; cx <= c1; cx++) {
       for (let cz = r0; cz <= r1; cz++) {
-        const k = `${cx},${cz}`;
+        const k = packGridKey(cx, cz);
         let bkt = this.edgeGrid.get(k);
         if (!bkt) {
           bkt = [];
@@ -164,11 +175,14 @@ export class PlanarRoadGraph {
     let bestD = tolM;
     for (let cx = c0; cx <= c1; cx++) {
       for (let cz = r0; cz <= r1; cz++) {
-        const bkt = this.nodeGrid.get(`${cx},${cz}`);
+        const bkt = this.nodeGrid.get(packGridKey(cx, cz));
         if (!bkt) continue;
         for (let i = 0; i < bkt.length; i++) {
           const nd = this.nodes[bkt[i]];
-          const d = Math.hypot(x - nd.x, z - nd.z);
+          const dx = x - nd.x;
+          const dz = z - nd.z;
+          if (Math.abs(dx) > bestD || Math.abs(dz) > bestD) continue;
+          const d = Math.hypot(dx, dz);
           if (d <= bestD) {
             bestD = d;
             best = nd;
@@ -184,16 +198,22 @@ export class PlanarRoadGraph {
     const c1 = Math.floor((maxX + padM) / this.edgeCellM);
     const r0 = Math.floor((minZ - padM) / this.edgeCellM);
     const r1 = Math.floor((maxZ + padM) / this.edgeCellM);
-    const seen = new Set();
+    let stamp = ++this._edgeStampCounter;
+    if (stamp >= 0x7ffffffe) {
+      this._edgeSeenStamp.fill(0);
+      this._edgeStampCounter = 1;
+      stamp = 1;
+    }
+    const seen = this._edgeSeenStamp;
     const out = [];
     for (let cx = c0; cx <= c1; cx++) {
       for (let cz = r0; cz <= r1; cz++) {
-        const bkt = this.edgeGrid.get(`${cx},${cz}`);
+        const bkt = this.edgeGrid.get(packGridKey(cx, cz));
         if (!bkt) continue;
         for (let i = 0; i < bkt.length; i++) {
           const eid = bkt[i];
-          if (seen.has(eid)) continue;
-          seen.add(eid);
+          if (seen[eid] === stamp) continue;
+          seen[eid] = stamp;
           const e = this.edges[eid];
           if (e && e.active) out.push(e);
         }

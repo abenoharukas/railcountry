@@ -1,9 +1,13 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 /**
  * Procedural 3D Station Platform Canopies & Surface Furniture
  * Ported from transport-simulator (vvs/components/canopy.ts & surfaceFurniture.ts)
  * for railcountry's passing-loop & surface station platforms.
+ *
+ * All static sub-parts sharing a material are merged at build time so each canopy
+ * costs only 4 draw calls instead of 11+, with cached accent fascia materials.
  */
 
 export function createCanopyMaterials() {
@@ -16,6 +20,7 @@ export function createCanopyMaterials() {
   const frame = new THREE.MeshLambertMaterial({ color: 0x3b4856 });
   const light = new THREE.MeshBasicMaterial({ color: 0xfff3d4 });
   const mast = new THREE.MeshLambertMaterial({ color: 0x4b5563 });
+  const fasciaCache = new Map();
 
   return {
     roof,
@@ -23,12 +28,22 @@ export function createCanopyMaterials() {
     frame,
     light,
     mast,
+    getFascia(hex) {
+      let m = fasciaCache.get(hex);
+      if (!m) {
+        m = new THREE.MeshLambertMaterial({ color: hex });
+        fasciaCache.set(hex, m);
+      }
+      return m;
+    },
     dispose() {
       roof.dispose();
       glassRoof.dispose();
       frame.dispose();
       light.dispose();
       mast.dispose();
+      for (const m of fasciaCache.values()) m.dispose();
+      fasciaCache.clear();
     }
   };
 }
@@ -59,67 +74,68 @@ export function buildPlatformCanopyGroup({
   const tilt = side * -0.045;
 
   // 1. Canopy roof slab
-  const roofMesh = new THREE.Mesh(
-    new THREE.BoxGeometry(widthU, 0.22 * elevScale, lenU),
-    materials.roof
-  );
-  roofMesh.position.set(0, roofY, 0);
-  roofMesh.rotation.z = tilt;
+  const roofGeo = new THREE.BoxGeometry(widthU, 0.22 * elevScale, lenU);
+  roofGeo.rotateZ(tilt);
+  roofGeo.translate(0, roofY, 0);
+  const roofMesh = new THREE.Mesh(roofGeo, materials.roof);
   roofMesh.userData.sharedMaterials = true;
   group.add(roofMesh);
 
-  // 2. Accent fascia strips along both long edges
-  const fasciaMat = new THREE.MeshLambertMaterial({ color: accentColorHex });
+  // 2. Merged accent fascia strips + approach sign plate (1 draw call)
+  const fasciaMat = materials.getFascia
+    ? materials.getFascia(accentColorHex)
+    : new THREE.MeshLambertMaterial({ color: accentColorHex });
+  const fasciaParts = [];
   for (const edge of [-1, 1]) {
-    const fascia = new THREE.Mesh(
-      new THREE.BoxGeometry(0.18 * worldScale, 0.38 * elevScale, lenU + 0.2 * worldScale),
-      fasciaMat
-    );
-    fascia.position.set(
+    const fg = new THREE.BoxGeometry(0.18 * worldScale, 0.38 * elevScale, lenU + 0.2 * worldScale);
+    fg.translate(
       edge * (widthU * 0.48),
       roofY - 0.10 * elevScale + Math.sin(tilt) * edge * (widthU * 0.48),
       0
     );
-    group.add(fascia);
+    fasciaParts.push(fg);
+  }
+  const mastH = 4.6 * elevScale;
+  const signGeo = new THREE.BoxGeometry(0.14 * worldScale, 0.7 * elevScale, 1.3 * worldScale);
+  signGeo.translate(side * 1.1 * worldScale, mastH * 0.82, -lenU * 0.54);
+  fasciaParts.push(signGeo);
+
+  const mergedFascia = mergeGeometries(fasciaParts, false);
+  for (const g of fasciaParts) g.dispose();
+  if (mergedFascia) {
+    const fasciaMesh = new THREE.Mesh(mergedFascia, fasciaMat);
+    fasciaMesh.userData.sharedMaterials = Boolean(materials.getFascia);
+    group.add(fasciaMesh);
   }
 
   // 3. Under-canopy warm light strip
-  const lightStrip = new THREE.Mesh(
-    new THREE.BoxGeometry(0.28 * worldScale, 0.10 * elevScale, lenU * 0.88),
-    materials.light
-  );
-  lightStrip.position.set(0, roofY - 0.14 * elevScale, 0);
+  const lightGeo = new THREE.BoxGeometry(0.28 * worldScale, 0.10 * elevScale, lenU * 0.88);
+  lightGeo.translate(0, roofY - 0.14 * elevScale, 0);
+  const lightStrip = new THREE.Mesh(lightGeo, materials.light);
   lightStrip.userData.sharedMaterials = true;
   group.add(lightStrip);
 
-  // 4. Support columns along platform spine
+  // 4. Merged support columns + approach totem mast (1 draw call instead of postCount + 1)
   const postCount = Math.max(3, Math.round(lengthM / 18) + 1);
   const postH = roofY - 0.1 * elevScale;
-  const postGeo = new THREE.BoxGeometry(0.22 * worldScale, postH, 0.22 * worldScale);
+  const frameParts = [];
   for (let i = 0; i < postCount; i++) {
     const zOff = (i / (postCount - 1) - 0.5) * (lenU - 6 * worldScale);
-    const post = new THREE.Mesh(postGeo, materials.frame);
-    post.position.set(side * 0.9 * worldScale, postH * 0.5, zOff);
-    post.userData.sharedMaterials = true;
-    group.add(post);
+    const pg = new THREE.BoxGeometry(0.22 * worldScale, postH, 0.22 * worldScale);
+    pg.translate(side * 0.9 * worldScale, postH * 0.5, zOff);
+    frameParts.push(pg);
   }
+  const mastGeo = new THREE.CylinderGeometry(0.10 * worldScale, 0.12 * worldScale, mastH, 6);
+  mastGeo.translate(side * 1.1 * worldScale, mastH * 0.5, -lenU * 0.54);
+  frameParts.push(mastGeo);
 
-  // 5. Station mast / totem at platform approach end
-  const mastH = 4.6 * elevScale;
-  const mastMesh = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.10 * worldScale, 0.12 * worldScale, mastH, 6),
-    materials.mast
-  );
-  mastMesh.position.set(side * 1.1 * worldScale, mastH * 0.5, -lenU * 0.54);
-  mastMesh.userData.sharedMaterials = true;
-  group.add(mastMesh);
-
-  const signPlate = new THREE.Mesh(
-    new THREE.BoxGeometry(0.14 * worldScale, 0.7 * elevScale, 1.3 * worldScale),
-    fasciaMat
-  );
-  signPlate.position.set(side * 1.1 * worldScale, mastH * 0.82, -lenU * 0.54);
-  group.add(signPlate);
+  const mergedFrame = mergeGeometries(frameParts, false);
+  for (const g of frameParts) g.dispose();
+  if (mergedFrame) {
+    const frameMesh = new THREE.Mesh(mergedFrame, materials.frame);
+    frameMesh.userData.sharedMaterials = true;
+    group.add(frameMesh);
+  }
 
   return group;
 }

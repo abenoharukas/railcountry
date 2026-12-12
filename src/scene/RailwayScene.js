@@ -3,6 +3,7 @@ import { buildTopographicCanvas } from './mapTexture.js';
 import {
   MODEL_UNITS_PER_M,
   carBogieHalfM,
+  carLengthM,
   getConsistLayoutUnits,
   getCarGeometry,
   getTrainMaterial
@@ -12,11 +13,15 @@ import {
   hasTransportSimulatorModel,
   getTransportConsistLayoutUnits,
   createBakedTransportCarGroup,
-  createFullTransportCarGroup
+  createFullTransportCarGroup,
+  createFarTrainCarGeometry,
+  createFarTrainCarMaterial
 } from './transportVehicleAdapter.js';
 import {
   createArchitecturalGeometries,
   createArchitecturalBuildingMaterial,
+  createLodBuildingBoxGeometry,
+  createLodBuildingMaterial,
   buildMultiTrackStationComplexGeometry
 } from './archGeometries.js';
 import {
@@ -42,14 +47,28 @@ import {
  *
  * World scale:
  * - Horizontal: 1 Three.js unit = 100 meters (WORLD_SCALE = 0.01; 80km x 50km = 800 x 500 units)
- * - Vertical relief: ELEV_SCALE = 0.0128 (1.28x subtle relief so mountains & valleys read crisply
- *   from 80km satellite altitude down to 120m street/viaduct/train-cab views)
- * - Per-vertex perspective screen-pixel adaptation in ZOOM_RIBBON_VERT keeps foreground tracks at
- *   true physical gauge (~4.6m spacing) while distant horizon railways stay crisp and legible.
+ * - Vertical relief: ELEV_SCALE = 0.0128
+ * - Multi-Tier Spatial Chunking (8km x 8km) + 3D Frustum Culling (`THREE.Frustum` + tight `THREE.Sphere`)
+ *   + 3-Tier Distance LOD for 500k+ buildings, 58k+ trees, 100k+ streets, station sheds, canopies & portals
+ * - 3-Tier Rolling Stock LOD + Frustum Culling + Single-Draw-Call Far Fleet `InstancedMesh`
+ * - 3-Draw-Call GPU Zoom-Adaptive Station & Ward Bullseye (`◎`) `InstancedMesh`es
+ * - Zero Synchronous DOM Layout Thrashing (cached viewport metrics + quantized dirty-checked DOM writes)
  */
 export const WORLD_SCALE = 0.01;
 export const ELEV_SCALE = 0.0128;
 const BLDG_H_SCALE = 0.0115;
+
+// Spatial Chunking & Distance LOD Thresholds (1 unit = 100m -> 80 units = 8km)
+const CHUNK_SIZE_U = 80;
+const CHUNK_LOD0_DIST_3D = 95;   // < 9.5 km: full 11 architectural typologies + full trees + street casings + sheds
+const CHUNK_LOD1_DIST_3D = 235;  // 9.5 - 23.5 km: 10-tri two-tone box LOD1 + street fill + thinned trees
+const CHUNK_LOD0_DIST_2D = 78;
+const CHUNK_LOD1_DIST_2D = 195;
+const CHUNK_HYST_U = 6;          // ±600m hysteresis prevents boundary popping
+
+// Rolling-stock 3-Tier LOD distances (units; 1 unit = 100m)
+const TRAIN_LOD0_DIST = 5.8;     // < 580m: full merged-by-material PBR hierarchy (followed + up to 2 nearest)
+const TRAIN_LOD1_DIST = 24.0;    // 580m - 2.4km: 2-mesh exterior baked car model; > 2.4km: 1-draw-call InstancedMesh
 
 // Real physical vs minimum screen-pixel constants for railway tracks
 const REAL_TRACK_SPACING = 0.046;   // 4.6m center-to-center track spacing
@@ -59,6 +78,10 @@ const SCREEN_RAIL_HALF_W_PX = 0.84;
 
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
+
+function packChunkKey(cx, cz) {
+  return ((cx + 16384) << 16) | ((cz + 16384) & 0xffff);
+}
 
 const ZOOM_RIBBON_VERT = /* glsl */ `
   #include <common>
@@ -117,24 +140,20 @@ const ZOOM_RIBBON_FRAG = /* glsl */ `
         float fwX = max(0.012, fwidth(absX));
         float fwD = max(0.015, fwidth(vDistM));
 
-        // 1. Crushed-stone ballast bed with crisp route-color identification band along centerline
         float grain = fract(sin(floor(vDistM * 5.0) * 12.9898 + floor(vAcross * 9.0) * 78.233) * 43758.5453);
         vec3 ballast = vec3(0.74, 0.72, 0.68) + (grain - 0.5) * 0.055;
         float centerBand = 1.0 - smoothstep(0.28 - fwX, 0.34 + fwX, absX);
         vec3 trackCol = mix(ballast, mix(uColor, ballast, 0.18), centerBand * 0.85);
 
-        // 2. Repeating timber / prestressed-concrete sleepers (枕木, 0.65m spacing)
         float tieCycle = fract(vDistM / 0.65);
         float tieAA = clamp(fwD / 0.65, 0.02, 0.22);
         float tieLong = smoothstep(0.18 - tieAA, 0.18 + tieAA, tieCycle) * (1.0 - smoothstep(0.56 - tieAA, 0.56 + tieAA, tieCycle));
         float tieLat = 1.0 - smoothstep(0.86 - fwX, 0.90 + fwX, absX);
-        // Fade sleepers smoothly before sub-pixel moire can appear
         float tieFade = 1.0 - smoothstep(0.18, 0.42, fwD / 0.65);
         float tieMask = tieLong * tieLat * tieFade;
         vec3 sleeperCol = vec3(0.35, 0.30, 0.26);
         trackCol = mix(trackCol, sleeperCol, tieMask * 0.88);
 
-        // 3. Two parallel metallic steel rails (两条标准轨距金属钢轨 at |vAcross| = 0.62)
         float railDist = abs(absX - 0.62);
         float railShadow = 1.0 - smoothstep(0.115 - fwX, 0.135 + fwX, railDist);
         float railHead   = 1.0 - smoothstep(0.055 - fwX, 0.075 + fwX, railDist);
@@ -154,6 +173,47 @@ const ZOOM_RIBBON_FRAG = /* glsl */ `
   }
 `;
 
+const GPU_MARKER_VERT = /* glsl */ `
+  #include <common>
+  #include <logdepthbuf_pars_vertex>
+  uniform float uTanHalfFov;
+  uniform float uViewportH;
+  attribute vec3 aMarkerParams; // x = minPhysRad, y = pxRad, z = maxVisDist
+  varying vec3 vMarkerColor;
+
+  void main() {
+    #ifdef USE_INSTANCING_COLOR
+      vMarkerColor = instanceColor;
+    #else
+      vMarkerColor = vec3(1.0);
+    #endif
+
+    vec4 worldCenter = modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+    float dist = distance(cameraPosition, worldCenter.xyz);
+    if (dist > aMarkerParams.z) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
+
+    float upp = (2.0 * max(0.4, dist) * uTanHalfFov) / max(1.0, uViewportH);
+    float r = max(aMarkerParams.x, aMarkerParams.y * upp);
+    vec3 scaledLocal = vec3(position.x * r, position.y, position.z * r);
+    gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(scaledLocal, 1.0);
+    #include <logdepthbuf_vertex>
+  }
+`;
+
+const GPU_MARKER_FRAG = /* glsl */ `
+  #include <logdepthbuf_pars_fragment>
+  varying vec3 vMarkerColor;
+
+  void main() {
+    gl_FragColor = vec4(vMarkerColor, 1.0);
+    #include <logdepthbuf_fragment>
+    #include <colorspace_fragment>
+  }
+`;
+
 export class RailwayScene {
   constructor(container, callbacks = {}) {
     this.container = container;
@@ -164,10 +224,11 @@ export class RailwayScene {
     this.urbanRailData = null;
     this.stations = [];
     this.lines = [];
+    this._lineIndexById = new Map();
     this.selectedLineId = null;
     this.followedTrainId = null;
-    this.followMode = 'track'; // 'track' (aerial helicopter chase + live 3D trail) | 'ride' (onboard cabin view)
-    this.rideSeat = 'front';   // 'front' | 'left' | 'right'
+    this.followMode = 'track';
+    this.rideSeat = 'front';
     this.rideYawOffset = 0;
     this.ridePitchOffset = -0.03;
     this.rideFovDeg = 52;
@@ -182,6 +243,15 @@ export class RailwayScene {
     this.showContours = true;
     this.interactionMode = 'inspect';
 
+    // Cached DOM viewport metrics (eliminates 1,000+ synchronous forced layout reflows per frame!)
+    this._viewW = 1280;
+    this._viewH = 800;
+    this._canvasLeft = 0;
+    this._canvasTop = 0;
+    this._canvasWidth = 1280;
+    this._canvasHeight = 800;
+    this._lastHoverRaycastMs = 0;
+
     // Exact rendered 3D terrain mesh heightfield cache for zero-pokethrough barycentric draping
     this._meshSegX = 0;
     this._meshSegZ = 0;
@@ -195,30 +265,41 @@ export class RailwayScene {
     this.desiredTarget = { x: 0, y: 0, z: 0 };
     this.camDistance = 620;
     this.desiredDistance = 620;
-    this.minDistance = 0.12;     // 12m ultra-close train-side / cab inspection
-    this.maxDistance = 1280;     // 128km high-altitude satellite overview
-    this.camPitch = 50 * DEG2RAD;       // 50 deg tilted 3D aerial view
+    this.minDistance = 0.12;
+    this.maxDistance = 1280;
+    this.camPitch = 50 * DEG2RAD;
     this.desiredPitch = 50 * DEG2RAD;
-    this.minPitch = 11.5 * DEG2RAD;     // Low horizon street-level view
-    this.maxPitch = 89.2 * DEG2RAD;     // Vertical top-down 2D map view
+    this.minPitch = 11.5 * DEG2RAD;
+    this.maxPitch = 89.2 * DEG2RAD;
     this.saved3DPitch = 48 * DEG2RAD;
-    this.camYaw = 0;                    // 0 = looking North (-Z), East (+X) right
+    this.camYaw = 0;
     this.desiredYaw = 0;
 
-    // Shared GPU uniforms for perspective zoom-adaptive track & highway shaders
+    // 3D Frustum Culling & Spatial Chunk Registries
+    this._frustum = new THREE.Frustum();
+    this._projScreenMatrix = new THREE.Matrix4();
+    this._worldChunks = [];
+    this._netChunks = [];
+    this.tunnelBoreGroup = new THREE.Group();
+
+    // Shared GPU uniforms for perspective zoom-adaptive track, highway & station marker shaders
     this.sharedTanHalfFov = { value: Math.tan((this.fovDeg * 0.5) * DEG2RAD) };
     this.sharedViewportH = { value: 900 };
     this.sharedFogColor = { value: new THREE.Color(0xeae3d9) };
 
-    // Progressive automated construction animation state (default 1.0x real-time)
+    // Progressive automated construction animation state
     this.constructionSpeed = 1.0;
     this.buildProgress = 1.0;
     this.isConstructing = false;
     this.activeBuildLineIdx = -1;
 
-    // Physics-based train simulator
+    // Physics-based train simulator & Far-LOD Fleet InstancedMesh
     this.trainSim = new TrainSimulator();
     this.trainVisuals = [];
+    this._trainVisualById = new Map();
+    this._farTrainInstMesh = null;
+    this._farTrainStripeAttr = null;
+    this._trainSphere = new THREE.Sphere();
 
     // 3D World Scene Groups
     this.terrainMesh = null;
@@ -226,7 +307,7 @@ export class RailwayScene {
     this.frameGroup = new THREE.Group();
     this.hydroGroup = new THREE.Group();
     this.urbanGroup = new THREE.Group();
-    this.structureGroup = new THREE.Group(); // 3D concrete viaduct piers, girders & tunnel portals
+    this.structureGroup = new THREE.Group();
     this.urbanRailGroup = new THREE.Group();
     this.railwayGroup = new THREE.Group();
     this.stationGroup = new THREE.Group();
@@ -240,6 +321,7 @@ export class RailwayScene {
 
     this.stationMarkerHolders = [];
     this.wardMarkerHolders = [];
+    this._pendingWardMarkerSpecs = [];
     this.lineRenderRecords = [];
     this.labelElements = [];
     this._treeMeshes = [];
@@ -247,7 +329,7 @@ export class RailwayScene {
     this._wasInTunnelRide = false;
 
     // Pointer & Keyboard Navigation State
-    this._dragMode = null; // 'pan' | 'orbit' | null
+    this._dragMode = null;
     this._dragStartClient = { x: 0, y: 0 };
     this._dragPrevClient = { x: 0, y: 0 };
     this._panAnchorWorld = null;
@@ -255,7 +337,9 @@ export class RailwayScene {
     this._keysDown = new Set();
 
     this._dummy = new THREE.Object3D();
+    this._dummy.rotation.order = 'YXZ';
     this._projVec = new THREE.Vector3();
+    this._scrOut = { sx: 0, sy: 0, distUnits: 0, visible: false };
     this._raycaster = new THREE.Raycaster();
     this._ndcVec = new THREE.Vector2();
     this._clock = new THREE.Clock();
@@ -272,18 +356,37 @@ export class RailwayScene {
     return elevM * ELEV_SCALE;
   }
 
-  _initThree() {
-    const w = this.container.clientWidth || window.innerWidth;
-    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
-    const aspect = w / h;
+  _refreshViewportMetrics() {
+    const w = this.container.clientWidth || window.innerWidth || 1280;
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight || 800);
+    this._viewW = w;
+    this._viewH = h;
     this.sharedViewportH.value = h;
+    if (this.renderer?.domElement) {
+      const rect = this.renderer.domElement.getBoundingClientRect();
+      this._canvasLeft = rect.left;
+      this._canvasTop = rect.top;
+      this._canvasWidth = Math.max(1, rect.width || w);
+      this._canvasHeight = Math.max(1, rect.height || h);
+    } else {
+      this._canvasLeft = 0;
+      this._canvasTop = 0;
+      this._canvasWidth = w;
+      this._canvasHeight = h;
+    }
+  }
+
+  _initThree() {
+    this._refreshViewportMetrics();
+    const w = this._viewW;
+    const h = this._viewH;
+    const aspect = w / h;
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0xd5e5ee);
     this.scene.fog = new THREE.FogExp2(0xdae7ee, 0.00032);
 
     this.camera = new THREE.PerspectiveCamera(this.fovDeg, aspect, 0.2, 3500);
-    this._syncCameraTransform();
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -295,6 +398,7 @@ export class RailwayScene {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.container.appendChild(this.renderer.domElement);
     this.renderer.domElement.style.cursor = 'grab';
+    this._refreshViewportMetrics();
 
     // Warm Sunlit Architectural Miniature Illumination (Golden Daylight + Soft Sky Bounce — Zero Bloom!)
     const hemiLight = new THREE.HemisphereLight(0xf4f7fa, 0xa9b49a, 1.12);
@@ -312,6 +416,43 @@ export class RailwayScene {
     this.weatherSky = new WeatherSky(this.scene, sunLight.position);
     this._tunnelMaterials = createTunnelMaterials();
     this._canopyMaterials = createCanopyMaterials();
+
+    // Shared building & tree materials reused across all spatial chunks (compiles shader once!)
+    this._archGeos = createArchitecturalGeometries();
+    this._archMat = createArchitecturalBuildingMaterial();
+    this._lodBoxGeo = createLodBuildingBoxGeometry();
+    this._lodArchMat = createLodBuildingMaterial();
+    this._treeMat = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
+    this._broadTreeGeo = buildBroadleafGeometry();
+    this._conifTreeGeo = buildConiferGeometry();
+    this._wardShedFrameMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.36,
+      metalness: 0.62
+    });
+    this._wardShedGlassMat = new THREE.MeshStandardMaterial({
+      color: 0xcbe8f7,
+      transparent: true,
+      opacity: 0.22,
+      roughness: 0.06,
+      metalness: 0.18,
+      side: THREE.DoubleSide,
+      depthWrite: false
+    });
+    this._streetCaseMat = new THREE.MeshBasicMaterial({
+      color: 0xa8aeb3,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1
+    });
+    this._streetFillMat = new THREE.MeshBasicMaterial({
+      color: 0x7b8288,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2
+    });
 
     this.scene.add(this.frameGroup);
     this.scene.add(this.hydroGroup);
@@ -339,6 +480,8 @@ export class RailwayScene {
     this.surveyCursorMesh.visible = false;
     this.surveyCursorMesh.renderOrder = 50;
     this.scene.add(this.surveyCursorMesh);
+
+    this._syncCameraTransform();
   }
 
   _initRideCabinInterior() {
@@ -381,11 +524,9 @@ export class RailwayScene {
       return mesh;
     };
 
-    // 1. Floor & central aisle runner (~20m realistic saloon length at physical carW)
     addBox(0.92, 0.03, 6.20, 0, 0.16, 0, floorMat);
     addBox(0.30, 0.034, 6.14, 0, 0.162, 0, aisleMat);
 
-    // 2. Ceiling, warm LED light strips & overhead luggage racks
     addBox(0.92, 0.04, 6.20, 0, 0.96, 0, ceilingMat);
     addBox(0.055, 0.012, 5.80, -0.17, 0.936, -0.04, lightStripMat);
     addBox(0.055, 0.012, 5.80, +0.17, 0.936, -0.04, lightStripMat);
@@ -394,20 +535,16 @@ export class RailwayScene {
       addBox(0.016, 0.016, 5.30, sx * 0.21, 0.84, -0.18, metalMat);
     }
 
-    // 3. Lower side wainscoting, window sills & upper header beams (leaving y=0.46..0.84 wide open for windows!)
     for (const sx of [-1, 1]) {
       addBox(0.032, 0.30, 6.16, sx * 0.455, 0.31, 0, wallMat);
       addBox(0.052, 0.022, 6.16, sx * 0.445, 0.462, 0, sillMat);
       addBox(0.036, 0.11, 6.16, sx * 0.455, 0.895, 0, wallMat);
-      // Accent trim stripe below window sill
       addBox(0.012, 0.024, 6.04, sx * 0.436, 0.415, 0, this._cabinAccentMat);
 
-      // Vertical window pillars creating 6 wide panoramic side windows per side
       for (const pz of [-2.95, -1.96, -0.98, 0.0, 0.98, 1.96, 2.92]) {
         addBox(0.038, 0.39, 0.068, sx * 0.455, 0.652, pz, pillarMat);
       }
 
-      // Subtle tinted transparent side window glass
       const sideGlass = new THREE.Mesh(new THREE.PlaneGeometry(5.96, 0.38), glassMat);
       sideGlass.position.set(sx * 0.462, 0.652, -0.02);
       sideGlass.rotation.y = Math.PI * 0.5;
@@ -415,12 +552,10 @@ export class RailwayScene {
       g.add(sideGlass);
     }
 
-    // 4. Front cab dashboard, instrument cluster & panoramic front windshield (z = +3.02)
     addBox(0.90, 0.30, 0.06, 0, 0.31, 3.02, consoleMat);
     addBox(0.86, 0.04, 0.28, 0, 0.445, 2.89, consoleMat, 0.16);
     addBox(0.24, 0.028, 0.04, -0.14, 0.478, 2.92, dashDisplayMat, -0.35);
     addBox(0.022, 0.065, 0.022, +0.16, 0.48, 2.86, metalMat, -0.25);
-    // Front windshield upper visor & A-pillars
     addBox(0.90, 0.10, 0.05, 0, 0.90, 3.02, wallMat);
     addBox(0.048, 0.40, 0.05, -0.44, 0.655, 3.02, pillarMat);
     addBox(0.048, 0.40, 0.05, +0.44, 0.655, 3.02, pillarMat);
@@ -429,23 +564,17 @@ export class RailwayScene {
     frontGlass.renderOrder = 45;
     g.add(frontGlass);
 
-    // 5. Rear bulkhead & transparent gangway doorway (z = -3.05) so looking backward shows trailing cars
     addBox(0.29, 0.78, 0.045, -0.315, 0.56, -3.05, wallMat);
     addBox(0.29, 0.78, 0.045, +0.315, 0.56, -3.05, wallMat);
     addBox(0.36, 0.13, 0.045, 0, 0.885, -3.05, wallMat);
     addBox(0.022, 0.66, 0.052, -0.17, 0.49, -3.05, metalMat);
     addBox(0.022, 0.66, 0.052, +0.17, 0.49, -3.05, metalMat);
 
-    // 6. Passenger seats (5 rows, low profile below window line) + vertical doorway grab poles
     for (const sz of [-2.45, -1.55, -0.65, 0.25, 1.15]) {
       for (const sx of [-1, 1]) {
-        // Cushion
         addBox(0.24, 0.065, 0.24, sx * 0.29, 0.285, sz, this._cabinSeatMat);
-        // Seat pedestal
         addBox(0.16, 0.10, 0.14, sx * 0.30, 0.21, sz, consoleMat);
-        // Backrest (reclined slightly behind seat)
         addBox(0.24, 0.23, 0.05, sx * 0.29, 0.405, sz - 0.11, this._cabinSeatMat, -0.14);
-        // Crisp white headrest cover
         addBox(0.22, 0.07, 0.054, sx * 0.29, 0.515, sz - 0.125, headrestMat, -0.14);
       }
     }
@@ -461,10 +590,6 @@ export class RailwayScene {
     this.container.appendChild(this.overlayEl);
   }
 
-  /**
-   * Exact barycentric height lookup on the displaced 3D terrain mesh triangles
-   * so draped roads, rivers, buildings, piers, and surface rails have 0.000mm pokethrough.
-   */
   _sampleTerrainMeshY(ux, uz) {
     if (!this._meshHeights) {
       if (!this.terrain) return 0;
@@ -497,14 +622,103 @@ export class RailwayScene {
     return (2.0 * Math.max(0.4, distUnits) * this.sharedTanHalfFov.value) / h;
   }
 
+  /**
+   * 3D Frustum Culling (`THREE.Frustum` + tight `THREE.Sphere`) & Hysteresis 3-Tier LOD
+   * across all 8km x 8km world chunks and railway infrastructure chunks.
+   */
+  _updateChunkVisibilityAndLod() {
+    const camPos = this.camera.position;
+    const frustum = this._frustum;
+    const inRide = Boolean(this.followedTrainId && this.followMode === 'ride');
+    const topDown = !inRide && this.is2DTopDown();
+    const lod0Max = topDown ? CHUNK_LOD0_DIST_2D : CHUNK_LOD0_DIST_3D;
+    const lod1Max = topDown ? CHUNK_LOD1_DIST_2D : CHUNK_LOD1_DIST_3D;
+
+    // 1. Urban buildings, trees, local streets & ward station sheds
+    for (let i = 0; i < this._worldChunks.length; i++) {
+      const ch = this._worldChunks[i];
+      if (!frustum.intersectsSphere(ch.sphere)) {
+        if (ch.root.visible) ch.root.visible = false;
+        continue;
+      }
+      if (!ch.root.visible) ch.root.visible = true;
+
+      const centerDist = camPos.distanceTo(ch.sphere.center);
+      const effDist = Math.max(0, centerDist - ch.horizRadius * 0.55);
+
+      let nextLod = ch.currentLod;
+      if (nextLod < 0) {
+        nextLod = effDist < lod0Max ? 0 : effDist < lod1Max ? 1 : 2;
+      } else if (nextLod === 0) {
+        if (effDist > lod1Max + CHUNK_HYST_U) nextLod = 2;
+        else if (effDist > lod0Max + CHUNK_HYST_U) nextLod = 1;
+      } else if (nextLod === 1) {
+        if (effDist < lod0Max - CHUNK_HYST_U) nextLod = 0;
+        else if (effDist > lod1Max + CHUNK_HYST_U) nextLod = 2;
+      } else {
+        if (effDist < lod0Max - CHUNK_HYST_U) nextLod = 0;
+        else if (effDist < lod1Max - CHUNK_HYST_U) nextLod = 1;
+      }
+
+      if (nextLod !== ch.currentLod) {
+        ch.currentLod = nextLod;
+        ch.lod0Group.visible = nextLod === 0;
+        if (ch.lod1Group) ch.lod1Group.visible = nextLod === 1 || (nextLod === 2 && !ch.lod2Group);
+        if (ch.lod2Group) ch.lod2Group.visible = nextLod === 2;
+        if (ch.localFillMesh) ch.localFillMesh.visible = nextLod <= 1;
+      }
+
+      // Ward station glass/steel sheds: visible in LOD 0 & near-half of LOD 1 (< 17.5 km)
+      if (ch.wardShedGroup) {
+        const wantShed = effDist < 175;
+        if (ch.wardShedGroup.visible !== wantShed) ch.wardShedGroup.visible = wantShed;
+      }
+
+      // Woodland & boulevard trees: full count in LOD 0, 42% thinned in LOD 1 (< 18.5 km), culled beyond
+      if (ch.treeMeshes.length > 0) {
+        const treeBand = effDist < lod0Max ? 0 : effDist < 185 ? 1 : 2;
+        if (treeBand !== ch.treeBand) {
+          ch.treeBand = treeBand;
+          for (let ti = 0; ti < ch.treeMeshes.length; ti++) {
+            const tm = ch.treeMeshes[ti];
+            if (treeBand === 2) {
+              tm.visible = false;
+            } else {
+              tm.visible = true;
+              tm.count = treeBand === 0 ? tm.userData.fullCount : tm.userData.midCount;
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Network detail chunks (passing-station platform canopies & concrete tunnel portals)
+    for (let i = 0; i < this._netChunks.length; i++) {
+      const nch = this._netChunks[i];
+      if (!frustum.intersectsSphere(nch.sphere)) {
+        if (nch.root.visible) nch.root.visible = false;
+        continue;
+      }
+      const effDist = Math.max(0, camPos.distanceTo(nch.sphere.center) - nch.horizRadius * 0.55);
+      const wantVis = effDist < 185;
+      if (nch.root.visible !== wantVis) nch.root.visible = wantVis;
+    }
+
+    // 3. Underground tunnel interior bores, luminaires & wall cables: only render onboard or ultra-close (< 1.8 km)
+    const showTunnelInteriors = inRide || this.camDistance < 18;
+    if (this.tunnelBoreGroup.visible !== showTunnelInteriors) {
+      this.tunnelBoreGroup.visible = showTunnelInteriors;
+    }
+  }
+
   _syncCameraTransform() {
-    const w = this.container.clientWidth || window.innerWidth;
-    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    const w = this._viewW;
+    const h = this._viewH;
     this.sharedViewportH.value = h;
     this.camera.aspect = w / h;
 
     if (this.followedTrainId && this.followMode === 'ride' && this._rideInited) {
-      const tv = this.trainVisuals.find(v => v.simTrain.id === this.followedTrainId);
+      const tv = this._trainVisualById.get(this.followedTrainId);
       const tr = tv?.simTrain;
       const carW = tr?.headWorld?.carW || 0.036;
 
@@ -515,7 +729,6 @@ export class RailwayScene {
       const trackYaw = Math.atan2(nfx, nfz);
       const trackPitch = Math.asin(Math.max(-0.5, Math.min(0.5, dir.y)));
 
-      // Sync 3D onboard cabin interior mesh with the moving car
       this.rideCabinGroup.visible = true;
       this.rideCabinGroup.position.copy(this._ridePos);
       this.rideCabinGroup.scale.set(carW, carW, carW);
@@ -536,8 +749,6 @@ export class RailwayScene {
         }
       }
 
-      // Place camera physically INSIDE the cabin looking out through panoramic front windshield or side windows
-      // Local +X = left side of car, -X = right side of car, +Z = forward, +Y = up
       const localEye = this._projVec;
       if (this.rideSeat === 'left') {
         localEye.set(+0.14, 0.65, -0.25);
@@ -574,14 +785,16 @@ export class RailwayScene {
       const inTunnelNow = Boolean(tr && tr.inTunnel);
       if (inTunnelNow !== this._wasInTunnelRide) {
         this._wasInTunnelRide = inTunnelNow;
-        if (this.weatherSky?.group) this.weatherSky.group.visible = !inTunnelNow;
+        if (this.weatherSky?.mesh) this.weatherSky.mesh.visible = !inTunnelNow;
+        if (this.weatherSky?.cloudRoot) this.weatherSky.cloudRoot.visible = !inTunnelNow;
         this.scene.background.setHex(inTunnelNow ? 0x12171d : 0xd5e5ee);
         if (this.scene.fog) this.scene.fog.color.setHex(inTunnelNow ? 0x12171d : 0xdae7ee);
       }
     } else {
       if (this._wasInTunnelRide) {
         this._wasInTunnelRide = false;
-        if (this.weatherSky?.group) this.weatherSky.group.visible = true;
+        if (this.weatherSky?.mesh) this.weatherSky.mesh.visible = true;
+        if (this.weatherSky?.cloudRoot) this.weatherSky.cloudRoot.visible = true;
         this.scene.background.setHex(0xd5e5ee);
         if (this.scene.fog) this.scene.fog.color.setHex(0xdae7ee);
       }
@@ -591,7 +804,6 @@ export class RailwayScene {
         this.sharedTanHalfFov.value = Math.tan((this.fovDeg * 0.5) * DEG2RAD);
       }
 
-      // Dynamic near/far planes give crystal-clear 24-bit depth buffer at both 100km and 100m!
       this.camera.near = Math.max(0.003, Math.min(6.0, this.camDistance * 0.012));
       this.camera.far = Math.max(1900, this.camDistance * 8.2);
 
@@ -604,7 +816,6 @@ export class RailwayScene {
       const cy = this.camTarget.y + this.camDistance * sinP;
       const cz = this.camTarget.z + this.camDistance * cosP * cosY;
 
-      // Prevent camera eye from dipping below 3D terrain surface or ocean surface on steep mountain pans
       const localFloorY = Math.max(0.08, this._sampleTerrainMeshY(cx, cz) + 0.14);
       this.camera.position.set(cx, Math.max(localFloorY, cy), cz);
       this.camera.up.set(0, 1, 0);
@@ -613,60 +824,20 @@ export class RailwayScene {
       this.camera.updateMatrixWorld();
     }
 
-    // Scale 3D station markers cleanly with per-station camera distance
-    const camPos = this.camera.position;
-    for (const item of this.stationMarkerHolders) {
-      const p = item.holder.position;
-      const dist = camPos.distanceTo(p);
-      const upp = this._unitsPerPixelAtDist(dist);
-      const pxRad = item.isHub ? 7.2 : item.isMajor ? 5.8 : 4.6;
-      const r = Math.max(0.095, pxRad * upp);
-      item.discGroup.scale.set(r, 1, r);
-    }
-
-    for (const wItem of this.wardMarkerHolders) {
-      const p = wItem.holder.position;
-      const dist = camPos.distanceTo(p);
-      const maxDist =
-        wItem.isTransfer || wItem.tier === 'commuter_town' ? 460 :
-        wItem.tier === 'subcenter' || wItem.tier === 'ward' ? 310 :
-        195;
-      const vis = dist <= maxDist;
-      wItem.holder.visible = vis;
-      if (vis) {
-        const upp = this._unitsPerPixelAtDist(dist);
-        const pxRad =
-          wItem.isTransfer ? 4.8 :
-          wItem.tier === 'commuter_town' ? 4.3 :
-          wItem.tier === 'subcenter' ? 4.0 :
-          wItem.tier === 'ward' ? 3.4 : 2.8;
-        const minPhys = wItem.isTransfer ? 0.072 : 0.052;
-        const r = Math.max(minPhys, pxRad * upp);
-        wItem.discGroup.scale.set(r, 1, r);
-      }
-    }
-
-    // Distance LOD for 3D woodland/urban trees and road traffic vehicles
-    const inRide = Boolean(this.followedTrainId && this.followMode === 'ride');
-    const showTrees = inRide || this.camDistance <= (this.is2DTopDown() ? 340 : 460);
-    for (let i = 0; i < this._treeMeshes.length; i++) {
-      this._treeMeshes[i].visible = showTrees;
-    }
+    // Update 3D Camera Frustum & Spatial Chunk LODs
+    this._projScreenMatrix.multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse);
+    this._frustum.setFromProjectionMatrix(this._projScreenMatrix);
+    this._updateChunkVisibilityAndLod();
   }
 
-  /**
-   * Raycast mouse cursor onto the 3D terrain heightfield (coarse-to-fine ray march + plane fallback)
-   */
   screenToWorld3D(clientX, clientY, fallbackPlaneY = null) {
-    const rect = this.renderer.domElement.getBoundingClientRect();
-    this._ndcVec.x = ((clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
-    this._ndcVec.y = -((clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1;
+    this._ndcVec.x = ((clientX - this._canvasLeft) / this._canvasWidth) * 2 - 1;
+    this._ndcVec.y = -((clientY - this._canvasTop) / this._canvasHeight) * 2 + 1;
     this._raycaster.setFromCamera(this._ndcVec, this.camera);
 
     const origin = this._raycaster.ray.origin;
     const dir = this._raycaster.ray.direction;
 
-    // When a fixed horizontal drag plane is requested (for rock-solid 1:1 Google Earth grab-panning)
     if (fallbackPlaneY !== null) {
       if (dir.y < -0.015) {
         const t = Math.min(this.camDistance * 5.5, (fallbackPlaneY - origin.y) / dir.y);
@@ -682,13 +853,11 @@ export class RailwayScene {
       return { ux, uy: fallbackPlaneY, uz, wx: ux / WORLD_SCALE, wz: uz / WORLD_SCALE };
     }
 
-    // Ray-march against exact 3D terrain heightfield (with sea level floor y = 0)
     if (this._meshHeights && dir.y < -0.004) {
       const tSea = dir.y < -1e-4 ? Math.max(0, -origin.y / dir.y) : this.camDistance * 3;
       const maxT = Math.min(this.camera.far * 0.9, Math.max(tSea * 1.25, this.camDistance * 3.5));
       const steps = 68;
       let prevT = 0;
-      let prevDiff = origin.y - Math.max(0, this._sampleTerrainMeshY(origin.x, origin.z));
 
       for (let i = 1; i <= steps; i++) {
         const t = (i / steps) * maxT;
@@ -696,9 +865,7 @@ export class RailwayScene {
         const py = origin.y + dir.y * t;
         const pz = origin.z + dir.z * t;
         const terrY = Math.max(0, this._sampleTerrainMeshY(px, pz));
-        const diff = py - terrY;
-        if (diff <= 0) {
-          // Binary refine intersection to sub-meter accuracy
+        if (py - terrY <= 0) {
           let lo = prevT;
           let hi = t;
           for (let b = 0; b < 7; b++) {
@@ -716,12 +883,9 @@ export class RailwayScene {
           return { ux, uy, uz, wx: ux / WORLD_SCALE, wz: uz / WORLD_SCALE };
         }
         prevT = t;
-        prevDiff = diff;
       }
-      void prevDiff;
     }
 
-    // Fallback intersection with sea/target plane
     const planeY = this.camTarget.y;
     const t = dir.y < -0.01 ? Math.max(0.1, (planeY - origin.y) / dir.y) : this.camDistance;
     const ux = origin.x + dir.x * t;
@@ -729,9 +893,9 @@ export class RailwayScene {
     return { ux, uy: planeY, uz, wx: ux / WORLD_SCALE, wz: uz / WORLD_SCALE };
   }
 
-  worldToScreen3D(ux, uy, uz) {
-    const w = this.container.clientWidth || window.innerWidth;
-    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+  worldToScreen3D(ux, uy, uz, out = null) {
+    const w = this._viewW;
+    const h = this._viewH;
 
     this._projVec.set(ux, uy, uz);
     const distUnits = this.camera.position.distanceTo(this._projVec);
@@ -745,12 +909,12 @@ export class RailwayScene {
       this._projVec.y >= -1.08 &&
       this._projVec.y <= 1.08;
 
-    return {
-      sx: (this._projVec.x * 0.5 + 0.5) * w,
-      sy: (-this._projVec.y * 0.5 + 0.5) * h,
-      distUnits,
-      visible: inFrame
-    };
+    const res = out || { sx: 0, sy: 0, distUnits: 0, visible: false };
+    res.sx = (this._projVec.x * 0.5 + 0.5) * w;
+    res.sy = (-this._projVec.y * 0.5 + 0.5) * h;
+    res.distUnits = distUnits;
+    res.visible = inFrame;
+    return res;
   }
 
   zoomByFactor(factor, pivotClientX = null, pivotClientY = null) {
@@ -772,7 +936,6 @@ export class RailwayScene {
   }
 
   resetNorth() {
-    // Snap desiredYaw to nearest multiple of 2*PI so rotation takes shortest path (<180 deg)
     const twoPi = Math.PI * 2;
     this.desiredYaw = Math.round(this.camYaw / twoPi) * twoPi;
   }
@@ -808,9 +971,7 @@ export class RailwayScene {
   resetCameraOverview() {
     if (!this.terrain) return;
     this.followTrain(null);
-    const w = this.container.clientWidth || window.innerWidth;
-    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
-    const aspect = w / h;
+    const aspect = this._viewW / this._viewH;
 
     const mapW = this.terrain.widthM * WORLD_SCALE;
     const mapH = this.terrain.heightM * WORLD_SCALE;
@@ -855,7 +1016,6 @@ export class RailwayScene {
     this.desiredTarget.x = ux;
     this.desiredTarget.z = uz;
     this.desiredTarget.y = Math.max(0, this._sampleTerrainMeshY(ux, uz));
-    // Convert legacy viewHeight span (~13..38) into comfortable 3D camera range
     const dist = targetSpanOrDist * 1.22;
     this.desiredDistance = Math.max(this.minDistance, Math.min(this.maxDistance, dist));
     if (this.desiredPitch > 62 * DEG2RAD) {
@@ -878,7 +1038,7 @@ export class RailwayScene {
     }
 
     const found = trainId
-      ? this.trainVisuals.find(v => v.simTrain.id === trainId)?.simTrain || null
+      ? this._trainVisualById.get(trainId)?.simTrain || null
       : null;
 
     if (found) {
@@ -914,9 +1074,44 @@ export class RailwayScene {
     }
   }
 
+  _ensureTrainCarHolders(tv) {
+    if (tv.cars) return;
+    const cls = tv.simTrain.cls;
+    const carGroup = new THREE.Group();
+    const cars = [];
+    const simpleMeshes = [];
+    const trainMat = getTrainMaterial();
+
+    for (let ci = 0; ci < cls.carCount; ci++) {
+      const carHolder = new THREE.Group();
+      carHolder.rotation.order = 'YXZ';
+
+      if (tv.usesTransport) {
+        const bakedGrp = createBakedTransportCarGroup(cls, ci, cls.carCount);
+        carHolder.add(bakedGrp);
+        simpleMeshes.push(bakedGrp);
+      } else {
+        const { geometry, flip } = getCarGeometry(cls, ci, cls.carCount, tv.simTrain.lineIndex);
+        const carMesh = new THREE.Mesh(geometry, trainMat);
+        if (flip) carMesh.rotation.y = Math.PI;
+        carMesh.userData.sharedResources = true;
+        carHolder.add(carMesh);
+        simpleMeshes.push(carMesh);
+      }
+      carGroup.add(carHolder);
+      cars.push(carHolder);
+    }
+
+    this.trainGroup.add(carGroup);
+    tv.carGroup = carGroup;
+    tv.cars = cars;
+    tv.simpleMeshes = simpleMeshes;
+  }
+
   _setTrainDetailActive(tv, active) {
-    if (!tv || !hasTransportSimulatorModel(tv.simTrain.cls)) return;
+    if (!tv || !tv.usesTransport) return;
     if (active) {
+      this._ensureTrainCarHolders(tv);
       if (!tv.detailGroups) {
         const cls = tv.simTrain.cls;
         tv.detailGroups = [];
@@ -926,13 +1121,15 @@ export class RailwayScene {
           tv.detailGroups.push(grp);
         }
       }
-      for (let i = 0; i < tv.cars.length; i++) {
-        if (tv.simpleMeshes?.[i]) tv.simpleMeshes[i].visible = false;
-        if (tv.detailGroups[i]) tv.detailGroups[i].visible = true;
+      if (!tv.useDetailModel) {
+        for (let i = 0; i < tv.cars.length; i++) {
+          if (tv.simpleMeshes?.[i]) tv.simpleMeshes[i].visible = false;
+          if (tv.detailGroups[i]) tv.detailGroups[i].visible = true;
+        }
+        tv.useDetailModel = true;
       }
-      tv.useDetailModel = true;
     } else if (tv.useDetailModel) {
-      for (let i = 0; i < tv.cars.length; i++) {
+      for (let i = 0; i < (tv.cars?.length || 0); i++) {
         if (tv.detailGroups?.[i]) tv.detailGroups[i].visible = false;
         if (tv.simpleMeshes?.[i]) tv.simpleMeshes[i].visible = true;
       }
@@ -940,15 +1137,13 @@ export class RailwayScene {
     }
   }
 
-  /**
-   * Dual-LOD transport-simulator renderer: all passenger trains use authentic
-   * baked transport-simulator 3D meshes map-wide, while the followed train AND
-   * closest nearby trains automatically mount the full unmerged PBR hierarchy.
-   */
   _syncFollowedTrainDetail() {
     const nextTv = this.followedTrainId
-      ? this.trainVisuals.find(v => v.simTrain.id === this.followedTrainId) || null
+      ? this._trainVisualById.get(this.followedTrainId) || null
       : null;
+    if (this._detailedTrainVisual && this._detailedTrainVisual !== nextTv) {
+      this._setTrainDetailActive(this._detailedTrainVisual, false);
+    }
     if (nextTv) {
       this._setTrainDetailActive(nextTv, true);
     }
@@ -960,7 +1155,7 @@ export class RailwayScene {
     this.followMode = mode;
     if (!this.followedTrainId) return;
 
-    const found = this.trainVisuals.find(v => v.simTrain.id === this.followedTrainId)?.simTrain || null;
+    const found = this._trainVisualById.get(this.followedTrainId)?.simTrain || null;
     if (!found) return;
 
     if (mode === 'ride') {
@@ -990,7 +1185,7 @@ export class RailwayScene {
     this.rideYawOffset = 0;
     this.ridePitchOffset = seat === 'front' ? -0.03 : -0.04;
     if (this.followedTrainId) {
-      const found = this.trainVisuals.find(v => v.simTrain.id === this.followedTrainId)?.simTrain || null;
+      const found = this._trainVisualById.get(this.followedTrainId)?.simTrain || null;
       if (found) {
         this._seedRideCameraFromTrain(found);
         if (this.callbacks.onSelectTrain) {
@@ -1142,11 +1337,6 @@ export class RailwayScene {
     return mat;
   }
 
-  /**
-   * Precomputes a C1-smooth vertical 3D elevation (`s.renderY`) along every stake
-   * so tunnel portals have zero vertical cliff drop and tracks/portals/bores/trains
-   * all share one continuous longitudinal profile.
-   */
   _precomputeSmoothStakeY(stakes, elevMode = 'auto', flatZones = null) {
     const n = stakes.length;
     if (n === 0) return;
@@ -1169,7 +1359,6 @@ export class RailwayScene {
       }
     }
 
-    // Lock dead-flat (0‰) station platform zones before smoothing so tracks inside stations never slope
     if (Array.isArray(flatZones) && flatZones.length > 0) {
       for (const fz of flatZones) {
         let maxY = -Infinity;
@@ -1191,7 +1380,6 @@ export class RailwayScene {
       }
     }
 
-    // Mark ±18 stakes (~±180m) around every tunnel entrance/exit for extra vertical curve smoothing
     for (let i = 1; i < n; i++) {
       if ((stakes[i - 1].struct === 'tunnel') !== (stakes[i].struct === 'tunnel')) {
         const a = Math.max(1, i - 18);
@@ -1242,9 +1430,6 @@ export class RailwayScene {
     return Math.max(rawDesignY, Math.max(0.012, terrY + 0.014)) + yLayerOffset;
   }
 
-  /**
-   * Builds a 3D terrain/grade-following centerline-anchored zoom-adaptive ribbon geometry
-   */
   _createZoomRibbonGeometry3D(stakes, i0, i1, laneLeft, laneRight, yLayerOffset, opts = {}) {
     const dashed = Boolean(opts.dashed);
     const elevMode = opts.elevMode || 'auto';
@@ -1312,6 +1497,7 @@ export class RailwayScene {
   }
 
   setWorld(terrain, stations, lines, urbanData, urbanRailData = null, opts = { animateConstruction: true }) {
+    this._refreshViewportMetrics();
     this.terrain = terrain;
     this.stations = stations;
     this.lines = lines;
@@ -1324,9 +1510,6 @@ export class RailwayScene {
     this.setNetwork(stations, lines, opts);
   }
 
-  /**
-   * 3D Displaced Relief Terrain + Translucent Pacific Ocean Surface + Sandtable Side Plinth Skirt
-   */
   _build3DTerrainAndOcean(terrain, urbanData) {
     if (this.terrainMesh) {
       this.terrainMesh.geometry.dispose();
@@ -1388,7 +1571,6 @@ export class RailwayScene {
     this.terrainMesh.renderOrder = 0;
     this.scene.add(this.terrainMesh);
 
-    // Translucent 3D Sea Surface at 0m ASL (shallow coastal seabed glows subtly underneath!)
     const seaGeo = new THREE.PlaneGeometry(wUnits, hUnits, 1, 1);
     seaGeo.rotateX(-Math.PI / 2);
     const seaMat = new THREE.MeshPhongMaterial({
@@ -1406,7 +1588,6 @@ export class RailwayScene {
     this.seaMesh.renderOrder = 1;
     this.scene.add(this.seaMesh);
 
-    // Architectural 3D Sandtable Geological Cross-Section Plinth Skirt around all 4 map borders
     this._buildTerrainSideSkirt(wUnits, hUnits, segX, segZ, heights);
   }
 
@@ -1440,30 +1621,10 @@ export class RailwayScene {
     const halfW = wUnits * 0.5;
     const halfH = hUnits * 0.5;
 
-    // North edge (iz = 0, z = -halfH)
-    addSkirtStrip(
-      segX,
-      ix => ({ x: -halfW + (ix / segX) * wUnits, z: -halfH, y: heights[ix] }),
-      0, -1, true
-    );
-    // South edge (iz = segZ, z = +halfH)
-    addSkirtStrip(
-      segX,
-      ix => ({ x: -halfW + (ix / segX) * wUnits, z: halfH, y: heights[segZ * stride + ix] }),
-      0, 1, false
-    );
-    // West edge (ix = 0, x = -halfW)
-    addSkirtStrip(
-      segZ,
-      iz => ({ x: -halfW, z: -halfH + (iz / segZ) * hUnits, y: heights[iz * stride] }),
-      -1, 0, false
-    );
-    // East edge (ix = segX, x = +halfW)
-    addSkirtStrip(
-      segZ,
-      iz => ({ x: halfW, z: -halfH + (iz / segZ) * hUnits, y: heights[iz * stride + segX] }),
-      1, 0, true
-    );
+    addSkirtStrip(segX, ix => ({ x: -halfW + (ix / segX) * wUnits, z: -halfH, y: heights[ix] }), 0, -1, true);
+    addSkirtStrip(segX, ix => ({ x: -halfW + (ix / segX) * wUnits, z: halfH, y: heights[segZ * stride + ix] }), 0, 1, false);
+    addSkirtStrip(segZ, iz => ({ x: -halfW, z: -halfH + (iz / segZ) * hUnits, y: heights[iz * stride] }), -1, 0, false);
+    addSkirtStrip(segZ, iz => ({ x: halfW, z: -halfH + (iz / segZ) * hUnits, y: heights[iz * stride + segX] }), 1, 0, true);
 
     const skirtGeo = new THREE.BufferGeometry();
     skirtGeo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
@@ -1475,13 +1636,9 @@ export class RailwayScene {
     this.frameGroup.add(skirtMesh);
   }
 
-  /**
-   * 3D Draped Mountain-Valley Rivers & crisp 0m ASL Shoreline Vector Contour
-   */
   _build3DRiversAndCoastline(terrain) {
     this._clearGroup(this.hydroGroup);
 
-    // 1. Marching-Squares 0m ASL shoreline stroke
     const cols = terrain.cols;
     const rows = terrain.rows;
     const elev = terrain.elevation;
@@ -1542,7 +1699,6 @@ export class RailwayScene {
       this.hydroGroup.add(coastLines);
     }
 
-    // 2. 3D Draped Mountain-to-Sea Vector Rivers
     for (const river of terrain.rivers) {
       if (river.length < 3) continue;
       const trimmed = [];
@@ -1632,33 +1788,94 @@ export class RailwayScene {
   }
 
   /**
-   * 3D Extruded TOD Cities (High-Rise Towers, Manshon Apartments, Ikkodate Houses,
-   * Station Canopies & Terminals), 3D Forest Conifers, Draped Streets & Viaduct Highways!
+   * Builds 8km x 8km Spatial Chunks with tight 3D Bounding Spheres & 3-Tier Distance LODs
+   * for 500k+ buildings, 58k+ trees, 100k+ local streets & 650+ ward station sheds,
+   * while keeping arterial avenues, national highways & primary city terminals globally visible.
    */
   _build3DUrbanBuildingsAndRoads(urbanData) {
     this._clearGroup(this.urbanGroup);
+    this._worldChunks = [];
+    this._treeMeshes = [];
     if (!urbanData) return;
 
-    // 1. Low-poly woodland (InstancedMesh): broadleaf copses in the lowlands, conifers up the hills
-    if (urbanData.trees && urbanData.trees.length > 0) {
-      this._build3DTrees(urbanData.trees);
+    const chunkMap = new Map();
+    const archGeos = this._archGeos;
+    const archKeys = Object.keys(archGeos);
+
+    const getOrCreateChunk = (ux, uz) => {
+      const cx = Math.floor(ux / CHUNK_SIZE_U);
+      const cz = Math.floor(uz / CHUNK_SIZE_U);
+      const key = packChunkKey(cx, cz);
+      let ch = chunkMap.get(key);
+      if (!ch) {
+        const bldgBuckets = {};
+        for (let k = 0; k < archKeys.length; k++) bldgBuckets[archKeys[k]] = [];
+        ch = {
+          cx,
+          cz,
+          minX: Infinity,
+          maxX: -Infinity,
+          minY: Infinity,
+          maxY: -Infinity,
+          minZ: Infinity,
+          maxZ: -Infinity,
+          bldgBuckets,
+          lod1Bldgs: [],
+          lod2Bldgs: [],
+          broadTrees: [],
+          conifTrees: [],
+          localStreets: [],
+          wardComplexes: []
+        };
+        chunkMap.set(key, ch);
+      }
+      return ch;
+    };
+
+    const expandChunkBounds = (ch, x, y0, y1, z, pad = 0.5) => {
+      if (x - pad < ch.minX) ch.minX = x - pad;
+      if (x + pad > ch.maxX) ch.maxX = x + pad;
+      if (y0 < ch.minY) ch.minY = y0;
+      if (y1 > ch.maxY) ch.maxY = y1;
+      if (z - pad < ch.minZ) ch.minZ = z - pad;
+      if (z + pad > ch.maxZ) ch.maxZ = z + pad;
+    };
+
+    // 1. Partition 58k+ Woodland & Boulevard Trees into chunks
+    const treeList = urbanData.trees || [];
+    for (let i = 0; i < treeList.length; i++) {
+      const t = treeList[i];
+      const ux = t.x * WORLD_SCALE;
+      const uz = t.z * WORLD_SCALE;
+      const uy = this._sampleTerrainMeshY(ux, uz) - 0.004;
+      const ch = getOrCreateChunk(ux, uz);
+      expandChunkBounds(ch, ux, uy, uy + 0.16, uz, 0.25);
+      const item = { ux, uy, uz, scale: t.scale, tone: t.tone ?? ((i * 0.618) % 1) };
+      if (t.kind === 'conifer') ch.conifTrees.push(item);
+      else ch.broadTrees.push(item);
     }
 
-    // 2. 3D Terrain-Draped Neighborhood Streets (路地・生活道路 — realistic 6.4m asphalt width)
-    if (urbanData.localStreets.length > 0) {
-      const casingMesh = this._buildDraped3DSegmentQuads(urbanData.localStreets, 0.034, 0.014, 0xa8aeb3, 4, -1);
-      const fillMesh = this._buildDraped3DSegmentQuads(urbanData.localStreets, 0.026, 0.018, 0x7b8288, 5, -2);
-      this.urbanGroup.add(casingMesh, fillMesh);
+    // 2. Partition ~98k Local Neighborhood Streets into chunks
+    const localStreets = urbanData.localStreets || [];
+    for (let i = 0; i < localStreets.length; i++) {
+      const s = localStreets[i];
+      const mx = (s.x0 + s.x1) * 0.5 * WORLD_SCALE;
+      const mz = (s.z0 + s.z1) * 0.5 * WORLD_SCALE;
+      const my = this._sampleTerrainMeshY(mx, mz);
+      const ch = getOrCreateChunk(mx, mz);
+      const spanPad = Math.hypot(s.x1 - s.x0, s.z1 - s.z0) * 0.5 * WORLD_SCALE + 0.1;
+      expandChunkBounds(ch, mx, my, my + 0.05, mz, spanPad);
+      ch.localStreets.push(s);
     }
 
-    // 3. 3D Terrain-Draped Radial Arterial Spokes & Rail-Flanking Twin Roads (11.2m urban asphalt)
-    if (urbanData.avenues.length > 0) {
+    // 3. Global Arterial Avenues (only 2 meshes map-wide — keeps road skeleton visible at all zoom levels)
+    if (urbanData.avenues && urbanData.avenues.length > 0) {
       const casingMesh = this._buildDraped3DSegmentQuads(urbanData.avenues, 0.056, 0.020, 0x9aa2a9, 6, -2);
       const fillMesh = this._buildDraped3DSegmentQuads(urbanData.avenues, 0.044, 0.024, 0x5c646c, 7, -3);
       this.urbanGroup.add(casingMesh, fillMesh);
     }
 
-    // 4. 3D Intercity National Highways (with sea/river bridge elevation & concrete highway piers!)
+    // 4. Global 3D Intercity National Highways
     const hwyCaseMat = this._createZoomRibbonMaterial({
       colorHex: 0xc4882d,
       opacity: 0.96,
@@ -1681,7 +1898,7 @@ export class RailwayScene {
     });
 
     const hwyPiers = [];
-    for (const hwy of urbanData.highways) {
+    for (const hwy of urbanData.highways || []) {
       if (hwy.points.length < 2) continue;
       const roadStakes = hwy.points.map((p, idx) => {
         const prev = hwy.points[Math.max(0, idx - 1)];
@@ -1690,14 +1907,7 @@ export class RailwayScene {
         const dz = next.z - prev.z;
         const len = Math.hypot(dx, dz) || 1;
         const struct = p.isBridge ? 'bridge' : 'ground';
-        return {
-          x: p.x,
-          z: p.z,
-          designY: p.y ?? 3.0,
-          struct,
-          tx: dx / len,
-          tz: dz / len
-        };
+        return { x: p.x, z: p.z, designY: p.y ?? 3.0, struct, tx: dx / len, tz: dz / len };
       });
 
       const caseGeo = this._createZoomRibbonGeometry3D(roadStakes, 0, roadStakes.length - 1, 0, 0, 0.020);
@@ -1729,7 +1939,7 @@ export class RailwayScene {
       }
     }
 
-    // 4b. 3D Draped Non-Circular Polygonal TOD Core Dashed Outlines (Primary City Hubs Only — Zero Compass Circles!)
+    // 4b. Polygonal TOD Core Dashed Outlines (Primary City Hubs Only)
     if (urbanData.todCircles && urbanData.todCircles.length > 0) {
       for (const tc of urbanData.todCircles) {
         if (tc.tier !== 'main_city' || !tc.polyVertices || tc.polyVertices.length < 3) continue;
@@ -1760,232 +1970,321 @@ export class RailwayScene {
           }
         }
         const ringGeo = new THREE.BufferGeometry().setFromPoints(dashPts);
-        const ringMat = new THREE.LineBasicMaterial({
-          color: 0xc9533b,
-          transparent: true,
-          opacity: 0.36
-        });
+        const ringMat = new THREE.LineBasicMaterial({ color: 0xc9533b, transparent: true, opacity: 0.36 });
         const ringLines = new THREE.LineSegments(ringGeo, ringMat);
         ringLines.renderOrder = 13;
         this.urbanGroup.add(ringLines);
       }
     }
 
-    // 5. 3D Sculpted Architectural Miniature City (European Classical + Modern Setback Skyscrapers + Pitched 一户建)
-    const archGeos = createArchitecturalGeometries();
-    const unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
-    unitBoxGeo.translate(0, 0.5, 0);
-
+    // 5. Partition 500k+ Buildings into Spatial Chunks & Build LOD 0 / LOD 1 / LOD 2 Lists
     const bldgList = urbanData.buildings || [];
-    const stationStructList = urbanData.stationStructures || [];
-
-    if (bldgList.length > 0) {
-      const buckets = {};
-      for (const k of Object.keys(archGeos)) buckets[k] = [];
-      const pierItems = [];
-
-      for (let i = 0; i < bldgList.length; i++) {
-        const b = bldgList[i];
-        const ux = b.x * WORLD_SCALE;
-        const uz = b.z * WORLD_SCALE;
-        if (b.category === 'pier') {
-          pierItems.push({ ux, uz, sw: b.w * WORLD_SCALE, sd: b.d * WORLD_SCALE, h: Math.max(0.04, b.h * BLDG_H_SCALE), rotY: b.angle, colorHex: b.colorHex });
-          continue;
-        }
-        const baseY = Math.max(0.005, this._sampleTerrainMeshY(ux, uz));
-        const sw = b.w * WORLD_SCALE;
-        const sd = b.d * WORLD_SCALE;
-        const fullH = Math.max(0.058, b.h * BLDG_H_SCALE);
-        const rotY = b.angle + Math.PI * 0.5;
-        const shapeKey = archGeos[b.shape] ? b.shape : 'ikkodate_gable';
-
-        buckets[shapeKey].push({
-          ux,
-          uz,
-          baseY,
-          sw,
-          sd,
-          h: fullH,
-          rotY,
-          colorHex: b.colorHex,
-          roofColorHex: b.roofColorHex ?? b.towerColorHex ?? 0x767f88
-        });
+    const pierItems = [];
+    for (let i = 0; i < bldgList.length; i++) {
+      const b = bldgList[i];
+      const ux = b.x * WORLD_SCALE;
+      const uz = b.z * WORLD_SCALE;
+      if (b.category === 'pier') {
+        pierItems.push({ ux, uz, sw: b.w * WORLD_SCALE, sd: b.d * WORLD_SCALE, h: Math.max(0.04, b.h * BLDG_H_SCALE), rotY: b.angle, colorHex: b.colorHex });
+        continue;
       }
+      const baseY = Math.max(0.005, this._sampleTerrainMeshY(ux, uz));
+      const sw = b.w * WORLD_SCALE;
+      const sd = b.d * WORLD_SCALE;
+      const fullH = Math.max(0.058, b.h * BLDG_H_SCALE);
+      const rotY = b.angle + Math.PI * 0.5;
+      const shapeKey = archGeos[b.shape] ? b.shape : 'ikkodate_gable';
+      const item = {
+        ux,
+        uz,
+        baseY,
+        sw,
+        sd,
+        h: fullH,
+        rotY,
+        colorHex: b.colorHex,
+        roofColorHex: b.roofColorHex ?? b.towerColorHex ?? 0x767f88
+      };
 
-      const archMat = createArchitecturalBuildingMaterial();
-      const wallCol = new THREE.Color();
-      const roofCol = new THREE.Color();
+      const ch = getOrCreateChunk(ux, uz);
+      expandChunkBounds(ch, ux, baseY, baseY + fullH, uz, Math.max(sw, sd));
+      ch.bldgBuckets[shapeKey].push(item);
 
-      for (const [key, items] of Object.entries(buckets)) {
-        if (items.length === 0) continue;
-        const geo = archGeos[key].clone();
-        const roofArr = new Float32Array(items.length * 3);
-        const inst = new THREE.InstancedMesh(geo, archMat, items.length);
-
-        for (let i = 0; i < items.length; i++) {
-          const it = items[i];
-          this._dummy.position.set(it.ux, it.baseY - 0.012, it.uz);
-          this._dummy.rotation.set(0, it.rotY, 0);
-          this._dummy.scale.set(it.sw, it.h + 0.012, it.sd);
-          this._dummy.updateMatrix();
-          inst.setMatrixAt(i, this._dummy.matrix);
-
-          wallCol.setHex(it.colorHex);
-          inst.setColorAt(i, wallCol);
-
-          roofCol.setHex(it.roofColorHex);
-          roofArr[i * 3] = roofCol.r;
-          roofArr[i * 3 + 1] = roofCol.g;
-          roofArr[i * 3 + 2] = roofCol.b;
-        }
-        geo.setAttribute('aRoofColor', new THREE.InstancedBufferAttribute(roofArr, 3));
-        if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
-        this.urbanGroup.add(inst);
-      }
-
-      if (pierItems.length > 0) {
-        const pierMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
-        const pierInst = new THREE.InstancedMesh(unitBoxGeo, pierMat, pierItems.length);
-        for (let i = 0; i < pierItems.length; i++) {
-          const it = pierItems[i];
-          this._dummy.position.set(it.ux, 0.0, it.uz);
-          this._dummy.rotation.set(0, it.rotY, 0);
-          this._dummy.scale.set(it.sw, it.h, it.sd);
-          this._dummy.updateMatrix();
-          pierInst.setMatrixAt(i, this._dummy.matrix);
-          wallCol.setHex(it.colorHex);
-          pierInst.setColorAt(i, wallCol);
-        }
-        if (pierInst.instanceColor) pierInst.instanceColor.needsUpdate = true;
-        this.urbanGroup.add(pierInst);
+      const isUrbanCoreBldg = b.category !== 'house' || b.h >= 10.5;
+      if (isUrbanCoreBldg) {
+        ch.lod1Bldgs.push(item);
+        ch.lod2Bldgs.push(item);
+      } else if (b.h >= 7.2 || (((i * 2654435761) >>> 0) % 100) < 55) {
+        ch.lod1Bldgs.push(item);
       }
     }
 
-    // 5c. 3D Multi-Track Over-Track Station Complexes (X-shaped transfer stations, joined fan-sector
-    // concourses, Y/T branch stations, 1-line cross-gable bridge-stations) & Grand Chateau Terminals!
+    if (pierItems.length > 0) {
+      const unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+      unitBoxGeo.translate(0, 0.5, 0);
+      const pierMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+      const pierInst = new THREE.InstancedMesh(unitBoxGeo, pierMat, pierItems.length);
+      const wallCol = new THREE.Color();
+      for (let i = 0; i < pierItems.length; i++) {
+        const it = pierItems[i];
+        this._dummy.position.set(it.ux, 0.0, it.uz);
+        this._dummy.rotation.set(0, it.rotY, 0);
+        this._dummy.scale.set(it.sw, it.h, it.sd);
+        this._dummy.updateMatrix();
+        pierInst.setMatrixAt(i, this._dummy.matrix);
+        wallCol.setHex(it.colorHex);
+        pierInst.setColorAt(i, wallCol);
+      }
+      if (pierInst.instanceColor) pierInst.instanceColor.needsUpdate = true;
+      pierInst.computeBoundingSphere();
+      this.urbanGroup.add(pierInst);
+    }
+
+    // 5b. Partition Ward Station Complexes into chunks; keep Primary Hub Complexes & Terminals global
     this._stationComplexById = new Map();
-    if (stationStructList.length > 0) {
-      const complexes = stationStructList.filter(s => s.kind === 'station_complex');
-      const terminals = stationStructList.filter(s => s.kind === 'terminal');
-      for (const sc of complexes) {
-        if (sc.stationId) this._stationComplexById.set(sc.stationId, sc);
+    const stationStructList = urbanData.stationStructures || [];
+    const mainComplexes = [];
+    const terminals = [];
+    for (let i = 0; i < stationStructList.length; i++) {
+      const s = stationStructList[i];
+      if (s.kind === 'terminal') {
+        terminals.push(s);
+      } else if (s.kind === 'station_complex') {
+        if (s.stationId) this._stationComplexById.set(s.stationId, s);
+        if (s.isMain) {
+          mainComplexes.push(s);
+        } else {
+          const ux = s.x * WORLD_SCALE;
+          const uz = s.z * WORLD_SCALE;
+          const uy = this._sampleTerrainMeshY(ux, uz);
+          const ch = getOrCreateChunk(ux, uz);
+          expandChunkBounds(ch, ux, uy, uy + 0.35, uz, 0.8);
+          ch.wardComplexes.push(s);
+        }
+      }
+    }
+
+    if (mainComplexes.length > 0) {
+      const { frameGeo, glassGeo } = buildMultiTrackStationComplexGeometry(
+        mainComplexes,
+        (ux, uz) => this._sampleTerrainMeshY(ux, uz),
+        WORLD_SCALE,
+        BLDG_H_SCALE,
+        ELEV_SCALE
+      );
+      const frameMesh = new THREE.Mesh(frameGeo, this._wardShedFrameMat);
+      frameMesh.userData.sharedMaterials = true;
+      this.urbanGroup.add(frameMesh);
+
+      const glassMesh = new THREE.Mesh(glassGeo, this._wardShedGlassMat);
+      glassMesh.renderOrder = 25;
+      glassMesh.userData.sharedMaterials = true;
+      this.urbanGroup.add(glassMesh);
+    }
+
+    if (terminals.length > 0) {
+      const termGeo = archGeos.euro_chateau.clone();
+      const termInst = new THREE.InstancedMesh(termGeo, this._archMat, terminals.length);
+      termInst.userData.sharedMaterials = true;
+      const roofArr = new Float32Array(terminals.length * 3);
+      const col = new THREE.Color(0xf3ede1);
+      const rCol = new THREE.Color(0x31746b);
+
+      for (let i = 0; i < terminals.length; i++) {
+        const t = terminals[i];
+        const ux = t.x * WORLD_SCALE;
+        const uz = t.z * WORLD_SCALE;
+        const baseY = Math.max(0.01, this._sampleTerrainMeshY(ux, uz));
+        const sw = t.w * WORLD_SCALE;
+        const sd = t.d * WORLD_SCALE;
+        const sh = Math.max(0.18, Math.min(0.75, t.h * BLDG_H_SCALE * 0.72));
+
+        this._dummy.position.set(ux, baseY - 0.01, uz);
+        this._dummy.rotation.set(0, t.angle + Math.PI * 0.5, 0);
+        this._dummy.scale.set(sd, sh + 0.01, sw);
+        this._dummy.updateMatrix();
+        termInst.setMatrixAt(i, this._dummy.matrix);
+        termInst.setColorAt(i, col);
+        roofArr[i * 3] = rCol.r;
+        roofArr[i * 3 + 1] = rCol.g;
+        roofArr[i * 3 + 2] = rCol.b;
+      }
+      termGeo.setAttribute('aRoofColor', new THREE.InstancedBufferAttribute(roofArr, 3));
+      if (termInst.instanceColor) termInst.instanceColor.needsUpdate = true;
+      termInst.computeBoundingSphere();
+      this.urbanGroup.add(termInst);
+    }
+
+    // 6. Materialize GPU InstancedMeshes & Geometries for every non-empty 8km x 8km Spatial Chunk!
+    const BROAD_TINTS = [0x6f9a4a, 0x80a852, 0x5d8a45, 0x8fae5a, 0x678f4c, 0x9ab35e].map(h => new THREE.Color(h));
+    const CONIF_TINTS = [0x4f7a4c, 0x456f47, 0x5b8552, 0x3f6743].map(h => new THREE.Color(h));
+    const wallCol = new THREE.Color();
+    const roofCol = new THREE.Color();
+    const treeCol = new THREE.Color();
+
+    const buildBldgInst = (items, baseGeo, mat) => {
+      if (!items || items.length === 0) return null;
+      const geo = baseGeo.clone();
+      const roofArr = new Float32Array(items.length * 3);
+      const inst = new THREE.InstancedMesh(geo, mat, items.length);
+      inst.frustumCulled = false; // Culled accurately per chunk via ch.sphere!
+      inst.userData.sharedMaterials = true;
+
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        this._dummy.position.set(it.ux, it.baseY - 0.012, it.uz);
+        this._dummy.rotation.set(0, it.rotY, 0);
+        this._dummy.scale.set(it.sw, it.h + 0.012, it.sd);
+        this._dummy.updateMatrix();
+        inst.setMatrixAt(i, this._dummy.matrix);
+
+        wallCol.setHex(it.colorHex);
+        inst.setColorAt(i, wallCol);
+
+        roofCol.setHex(it.roofColorHex);
+        roofArr[i * 3] = roofCol.r;
+        roofArr[i * 3 + 1] = roofCol.g;
+        roofArr[i * 3 + 2] = roofCol.b;
+      }
+      geo.setAttribute('aRoofColor', new THREE.InstancedBufferAttribute(roofArr, 3));
+      if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+      return inst;
+    };
+
+    const buildTreeInst = (list, baseGeo, tints, hJitter) => {
+      if (!list || list.length === 0) return null;
+      const inst = new THREE.InstancedMesh(baseGeo, this._treeMat, list.length);
+      inst.frustumCulled = false;
+      inst.userData.sharedResources = true;
+      inst.userData.fullCount = list.length;
+      inst.userData.midCount = Math.max(1, Math.ceil(list.length * 0.42));
+
+      for (let i = 0; i < list.length; i++) {
+        const t = list[i];
+        const s = t.scale;
+        const tone = t.tone;
+        this._dummy.position.set(t.ux, t.uy, t.uz);
+        this._dummy.rotation.set(0, tone * Math.PI * 2, 0);
+        this._dummy.scale.set(s, s * (1 - hJitter + tone * hJitter * 2), s);
+        this._dummy.updateMatrix();
+        inst.setMatrixAt(i, this._dummy.matrix);
+
+        const k = Math.floor(tone * tints.length) % tints.length;
+        treeCol.copy(tints[k]).lerp(tints[(k + 1) % tints.length], (tone * tints.length) % 1);
+        inst.setColorAt(i, treeCol);
+      }
+      if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+      return inst;
+    };
+
+    for (const ch of chunkMap.values()) {
+      if (!Number.isFinite(ch.minX)) continue;
+      const root = new THREE.Group();
+      const lod0Group = new THREE.Group();
+
+      for (let k = 0; k < archKeys.length; k++) {
+        const key = archKeys[k];
+        const inst = buildBldgInst(ch.bldgBuckets[key], archGeos[key], this._archMat);
+        if (inst) lod0Group.add(inst);
       }
 
-      if (complexes.length > 0) {
+      let localFillMesh = null;
+      if (ch.localStreets.length > 0) {
+        const caseMesh = this._buildDraped3DSegmentQuads(ch.localStreets, 0.034, 0.014, 0xa8aeb3, 4, -1, this._streetCaseMat);
+        caseMesh.frustumCulled = false;
+        lod0Group.add(caseMesh);
+
+        localFillMesh = this._buildDraped3DSegmentQuads(ch.localStreets, 0.026, 0.018, 0x7b8288, 5, -2, this._streetFillMat);
+        localFillMesh.frustumCulled = false;
+        root.add(localFillMesh);
+      }
+      root.add(lod0Group);
+
+      const lod1Inst = buildBldgInst(ch.lod1Bldgs, this._lodBoxGeo, this._lodArchMat);
+      let lod1Group = null;
+      if (lod1Inst) {
+        lod1Group = new THREE.Group();
+        lod1Group.visible = false;
+        lod1Group.add(lod1Inst);
+        root.add(lod1Group);
+      }
+
+      const lod2Inst = buildBldgInst(ch.lod2Bldgs, this._lodBoxGeo, this._lodArchMat);
+      let lod2Group = null;
+      if (lod2Inst) {
+        lod2Group = new THREE.Group();
+        lod2Group.visible = false;
+        lod2Group.add(lod2Inst);
+        root.add(lod2Group);
+      }
+
+      let wardShedGroup = null;
+      if (ch.wardComplexes.length > 0) {
         const { frameGeo, glassGeo } = buildMultiTrackStationComplexGeometry(
-          complexes,
+          ch.wardComplexes,
           (ux, uz) => this._sampleTerrainMeshY(ux, uz),
           WORLD_SCALE,
           BLDG_H_SCALE,
           ELEV_SCALE
         );
-        const frameMat = new THREE.MeshStandardMaterial({
-          vertexColors: true,
-          roughness: 0.36,
-          metalness: 0.62
-        });
-        const frameMesh = new THREE.Mesh(frameGeo, frameMat);
-        this.urbanGroup.add(frameMesh);
-
-        const glassMat = new THREE.MeshStandardMaterial({
-          color: 0xcbe8f7,
-          transparent: true,
-          opacity: 0.22,
-          roughness: 0.06,
-          metalness: 0.18,
-          side: THREE.DoubleSide,
-          depthWrite: false
-        });
-        const glassMesh = new THREE.Mesh(glassGeo, glassMat);
-        glassMesh.renderOrder = 25;
-        this.urbanGroup.add(glassMesh);
+        wardShedGroup = new THREE.Group();
+        const fMesh = new THREE.Mesh(frameGeo, this._wardShedFrameMat);
+        fMesh.frustumCulled = false;
+        fMesh.userData.sharedMaterials = true;
+        const gMesh = new THREE.Mesh(glassGeo, this._wardShedGlassMat);
+        gMesh.renderOrder = 25;
+        gMesh.frustumCulled = false;
+        gMesh.userData.sharedMaterials = true;
+        wardShedGroup.add(fMesh, gMesh);
+        root.add(wardShedGroup);
       }
 
-      if (terminals.length > 0) {
-        const termGeo = archGeos.euro_chateau.clone();
-        const termMat = createArchitecturalBuildingMaterial();
-        const termInst = new THREE.InstancedMesh(termGeo, termMat, terminals.length);
-        const roofArr = new Float32Array(terminals.length * 3);
-        const col = new THREE.Color();
-        const rCol = new THREE.Color(0x31746b); // Iconic oxidized-copper station terminal spires!
-
-        for (let i = 0; i < terminals.length; i++) {
-          const t = terminals[i];
-          const ux = t.x * WORLD_SCALE;
-          const uz = t.z * WORLD_SCALE;
-          const baseY = Math.max(0.01, this._sampleTerrainMeshY(ux, uz));
-          const sw = t.w * WORLD_SCALE;
-          const sd = t.d * WORLD_SCALE;
-          const sh = Math.max(0.18, Math.min(0.75, t.h * BLDG_H_SCALE * 0.72));
-
-          this._dummy.position.set(ux, baseY - 0.01, uz);
-          this._dummy.rotation.set(0, t.angle + Math.PI * 0.5, 0);
-          this._dummy.scale.set(sd, sh + 0.01, sw);
-          this._dummy.updateMatrix();
-          termInst.setMatrixAt(i, this._dummy.matrix);
-
-          col.setHex(0xf3ede1);
-          termInst.setColorAt(i, col);
-          roofArr[i * 3] = rCol.r;
-          roofArr[i * 3 + 1] = rCol.g;
-          roofArr[i * 3 + 2] = rCol.b;
-        }
-        termGeo.setAttribute('aRoofColor', new THREE.InstancedBufferAttribute(roofArr, 3));
-        if (termInst.instanceColor) termInst.instanceColor.needsUpdate = true;
-        this.urbanGroup.add(termInst);
+      const treeMeshes = [];
+      const bTree = buildTreeInst(ch.broadTrees, this._broadTreeGeo, BROAD_TINTS, 0.12);
+      if (bTree) {
+        root.add(bTree);
+        treeMeshes.push(bTree);
+        this._treeMeshes.push(bTree);
       }
+      const cTree = buildTreeInst(ch.conifTrees, this._conifTreeGeo, CONIF_TINTS, 0.18);
+      if (cTree) {
+        root.add(cTree);
+        treeMeshes.push(cTree);
+        this._treeMeshes.push(cTree);
+      }
+
+      const cxMid = (ch.minX + ch.maxX) * 0.5;
+      const cyMid = (ch.minY + ch.maxY) * 0.5;
+      const czMid = (ch.minZ + ch.maxZ) * 0.5;
+      const dx = (ch.maxX - ch.minX) * 0.5;
+      const dy = (ch.maxY - ch.minY) * 0.5;
+      const dz = (ch.maxZ - ch.minZ) * 0.5;
+      const horizRadius = Math.hypot(dx, dz);
+      const sphere = new THREE.Sphere(
+        new THREE.Vector3(cxMid, cyMid, czMid),
+        Math.hypot(horizRadius, dy) + 1.5
+      );
+
+      this.urbanGroup.add(root);
+      this._worldChunks.push({
+        cx: ch.cx,
+        cz: ch.cz,
+        root,
+        lod0Group,
+        lod1Group,
+        lod2Group,
+        localFillMesh,
+        wardShedGroup,
+        treeMeshes,
+        sphere,
+        horizRadius,
+        currentLod: -1,
+        treeBand: -1
+      });
     }
   }
 
-  /**
-   * Instanced low-poly woodland & urban trees: broadleaf + conifer prototypes.
-   */
-  _build3DTrees(trees) {
-    this._treeMeshes = [];
-    const broad = [];
-    const conif = [];
-    for (const t of trees) (t.kind === 'conifer' ? conif : broad).push(t);
-
-    const mat = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
-    const BROAD_TINTS = [0x6f9a4a, 0x80a852, 0x5d8a45, 0x8fae5a, 0x678f4c, 0x9ab35e].map(h => new THREE.Color(h));
-    const CONIF_TINTS = [0x4f7a4c, 0x456f47, 0x5b8552, 0x3f6743].map(h => new THREE.Color(h));
-    const tCol = new THREE.Color();
-
-    const addSet = (list, geo, tints, hJitter) => {
-      if (list.length === 0) return;
-      const inst = new THREE.InstancedMesh(geo, mat, list.length);
-      for (let i = 0; i < list.length; i++) {
-        const t = list[i];
-        const ux = t.x * WORLD_SCALE;
-        const uz = t.z * WORLD_SCALE;
-        const uy = this._sampleTerrainMeshY(ux, uz) - 0.004;
-        const s = t.scale;
-        const tone = t.tone ?? ((i * 0.618) % 1);
-        this._dummy.position.set(ux, uy, uz);
-        this._dummy.rotation.set(0, tone * Math.PI * 2, 0);
-        this._dummy.scale.set(s, s * (1 - hJitter + tone * hJitter * 2), s);
-        this._dummy.updateMatrix();
-        inst.setMatrixAt(i, this._dummy.matrix);
-        const k = Math.floor(tone * tints.length) % tints.length;
-        tCol.copy(tints[k]).lerp(tints[(k + 1) % tints.length], (tone * tints.length) % 1);
-        inst.setColorAt(i, tCol);
-      }
-      inst.instanceMatrix.needsUpdate = true;
-      if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
-      inst.computeBoundingSphere();
-      this.urbanGroup.add(inst);
-      this._treeMeshes.push(inst);
-    };
-
-    addSet(broad, buildBroadleafGeometry(), BROAD_TINTS, 0.12);
-    addSet(conif, buildConiferGeometry(), CONIF_TINTS, 0.18);
-  }
-
-  /**
-   * Subdivides and drapes 2D street segments smoothly onto 3D mountain/hillside triangles
-   */
-  _buildDraped3DSegmentQuads(segments, halfWidth, yLift, colorHex, renderOrder, polyOffsetFactor) {
-    // Subdivide any segment > 38m into 2 sub-quads so hillside streets hug curved terrain cleanly
+  _buildDraped3DSegmentQuads(segments, halfWidth, yLift, colorHex, renderOrder, polyOffsetFactor, sharedMat = null) {
     let totalQuads = 0;
     for (let i = 0; i < segments.length; i++) {
       const s = segments[i];
@@ -2048,16 +2347,15 @@ export class RailwayScene {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     geo.setIndex(new THREE.BufferAttribute(indices, 1));
-    const mesh = new THREE.Mesh(
-      geo,
-      new THREE.MeshBasicMaterial({
-        color: colorHex,
-        side: THREE.DoubleSide,
-        polygonOffset: true,
-        polygonOffsetFactor: polyOffsetFactor,
-        polygonOffsetUnits: polyOffsetFactor
-      })
-    );
+    const mat = sharedMat || new THREE.MeshBasicMaterial({
+      color: colorHex,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: polyOffsetFactor,
+      polygonOffsetUnits: polyOffsetFactor
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    if (sharedMat) mesh.userData.sharedMaterials = true;
     mesh.renderOrder = renderOrder;
     return mesh;
   }
@@ -2076,16 +2374,13 @@ export class RailwayScene {
       this._dummy.updateMatrix();
       inst.setMatrixAt(i, this._dummy.matrix);
     }
+    inst.computeBoundingSphere();
     return inst;
   }
 
-  /**
-   * Filters out viaduct piers whose vertical column would intrude into any strictly lower-level
-   * railway track clearance envelope (e.g. at multi-level grade-separated crossings or hubs).
-   */
   _filterPiersClearOfTracks(pierSpecs, intercityLines = [], urbanLines = []) {
     if (!pierSpecs || pierSpecs.length === 0) return [];
-    const CELL = 1.2; // 120m spatial hash cell
+    const CELL = 1.2;
     const grid = new Map();
     const addSeg = (ax, az, bx, bz, yA, yB, halfW, lineId) => {
       const seg = { ax, az, bx, bz, yA, yB, halfW, lineId };
@@ -2095,7 +2390,7 @@ export class RailwayScene {
       const r1 = Math.floor(Math.max(az, bz) / CELL);
       for (let r = r0; r <= r1; r++) {
         for (let c = c0; c <= c1; c++) {
-          const key = `${c},${r}`;
+          const key = packChunkKey(c, r);
           let bucket = grid.get(key);
           if (!bucket) {
             bucket = [];
@@ -2153,7 +2448,7 @@ export class RailwayScene {
       let blocked = false;
       for (let dr = -1; dr <= 1 && !blocked; dr++) {
         for (let dc = -1; dc <= 1 && !blocked; dc++) {
-          const bucket = grid.get(`${cc + dc},${cr + dr}`);
+          const bucket = grid.get(packChunkKey(cc + dc, cr + dr));
           if (!bucket) continue;
           for (let k = 0; k < bucket.length; k++) {
             const seg = bucket[k];
@@ -2182,15 +2477,11 @@ export class RailwayScene {
     return kept;
   }
 
-  /**
-   * Builds a 3D Concrete Box-Girder Viaduct Deck beneath bridge / elevated railway segments
-   */
   _build3DViaductGirderMesh(stakes, i0, i1, halfDeckW, deckThick, elevMode = 'viaduct', colorHex = 0xd6dce2, yLift = 0.0195, groundEmbed = false) {
     const positions = [];
     const normals = [];
     const indices = [];
 
-    // 4 vertices per stake cross-section: 0=topL, 1=topR, 2=botL, 3=botR
     for (let i = i0; i <= i1; i++) {
       const s = stakes[i];
       const cx = s.x * WORLD_SCALE;
@@ -2211,12 +2502,7 @@ export class RailwayScene {
       const rx = cx + nx * halfDeckW;
       const rz = cz + nz * halfDeckW;
 
-      positions.push(
-        lx, topY, lz,
-        rx, topY, rz,
-        lx, botY, lz,
-        rx, botY, rz
-      );
+      positions.push(lx, topY, lz, rx, topY, rz, lx, botY, lz, rx, botY, rz);
       normals.push(
         -nx * 0.35, 0.94, -nz * 0.35,
         nx * 0.35, 0.94, nz * 0.35,
@@ -2227,13 +2513,9 @@ export class RailwayScene {
       if (i < i1) {
         const b = (i - i0) * 4;
         const n = b + 4;
-        // Top deck
         indices.push(b, b + 1, n, b + 1, n + 1, n);
-        // Left girder wall
         indices.push(b, n, b + 2, n, n + 2, b + 2);
-        // Right girder wall
         indices.push(b + 1, b + 3, n + 1, b + 3, n + 3, n + 1);
-        // Underside soffit
         indices.push(b + 2, n + 2, b + 3, b + 3, n + 2, n + 3);
       }
     }
@@ -2254,9 +2536,42 @@ export class RailwayScene {
     return { geo, mesh: new THREE.Mesh(geo, mat) };
   }
 
+  _getOrCreateNetChunk(map, ux, uy, uz) {
+    const cx = Math.floor(ux / CHUNK_SIZE_U);
+    const cz = Math.floor(uz / CHUNK_SIZE_U);
+    const key = packChunkKey(cx, cz);
+    let nch = map.get(key);
+    if (!nch) {
+      nch = {
+        cx,
+        cz,
+        root: new THREE.Group(),
+        minX: Infinity,
+        maxX: -Infinity,
+        minY: Infinity,
+        maxY: -Infinity,
+        minZ: Infinity,
+        maxZ: -Infinity
+      };
+      map.set(key, nch);
+    }
+    const pad = 1.2;
+    if (ux - pad < nch.minX) nch.minX = ux - pad;
+    if (ux + pad > nch.maxX) nch.maxX = ux + pad;
+    if (uy - 0.2 < nch.minY) nch.minY = uy - 0.2;
+    if (uy + 0.4 > nch.maxY) nch.maxY = uy + 0.4;
+    if (uz - pad < nch.minZ) nch.minZ = uz - pad;
+    if (uz + pad > nch.maxZ) nch.maxZ = uz + pad;
+    return nch;
+  }
+
   setNetwork(stations, lines, opts = { animateConstruction: true }) {
     this.stations = stations;
     this.lines = lines;
+    this._lineIndexById.clear();
+    for (let i = 0; i < lines.length; i++) {
+      this._lineIndexById.set(lines[i].id, i);
+    }
 
     this._clearGroup(this.structureGroup);
     this._clearGroup(this.stationGroup);
@@ -2266,17 +2581,27 @@ export class RailwayScene {
     this._clearTrainTrail();
     this._clearLabels();
 
+    this._netChunks = [];
+    this.tunnelBoreGroup = new THREE.Group();
+    this.tunnelBoreGroup.visible = false;
+    this.structureGroup.add(this.tunnelBoreGroup);
+
     this.stationMarkerHolders = [];
     this.wardMarkerHolders = [];
+    this._pendingWardMarkerSpecs = [];
     this.lineRenderRecords = [];
     this.trainVisuals = [];
+    this._trainVisualById.clear();
+    this._farTrainInstMesh = null;
+    this._farTrainStripeAttr = null;
 
     const allPiers = [];
     const allPortals = [];
+    const netChunkMap = new Map();
 
-    this._build3DStationSymbols(stations);
     this._build3DUrbanRailways(this.urbanRailData, allPiers);
-    this._build3DIntercityRailways(lines, allPiers, allPortals);
+    this._build3DStationSymbols(stations);
+    this._build3DIntercityRailways(lines, allPiers, allPortals, netChunkMap);
 
     const clearPiers = this._filterPiersClearOfTracks(
       allPiers,
@@ -2287,7 +2612,24 @@ export class RailwayScene {
       this.structureGroup.add(this._buildInstancedPiers(clearPiers, 0xc4ccd2));
     }
     if (allPortals.length > 0) {
-      this._addInstancedTunnelPortals(allPortals);
+      this._addInstancedTunnelPortals(allPortals, netChunkMap);
+    }
+
+    for (const nch of netChunkMap.values()) {
+      const cxMid = (nch.minX + nch.maxX) * 0.5;
+      const cyMid = (nch.minY + nch.maxY) * 0.5;
+      const czMid = (nch.minZ + nch.maxZ) * 0.5;
+      const dx = (nch.maxX - nch.minX) * 0.5;
+      const dy = (nch.maxY - nch.minY) * 0.5;
+      const dz = (nch.maxZ - nch.minZ) * 0.5;
+      const horizRadius = Math.hypot(dx, dz);
+      nch.horizRadius = horizRadius;
+      nch.sphere = new THREE.Sphere(
+        new THREE.Vector3(cxMid, cyMid, czMid),
+        Math.hypot(horizRadius, dy) + 1.5
+      );
+      this.structureGroup.add(nch.root);
+      this._netChunks.push(nch);
     }
 
     this._build3DTrains(lines);
@@ -2302,7 +2644,7 @@ export class RailwayScene {
     }
   }
 
-  _addInstancedTunnelPortals(portalSpecs) {
+  _addInstancedTunnelPortals(portalSpecs, netChunkMap) {
     if (!this._tunnelMaterials) this._tunnelMaterials = createTunnelMaterials();
     for (let i = 0; i < portalSpecs.length; i++) {
       const p = portalSpecs[i];
@@ -2317,7 +2659,8 @@ export class RailwayScene {
         worldScale: WORLD_SCALE,
         elevScale: ELEV_SCALE
       });
-      this.structureGroup.add(portalGroup);
+      const nch = this._getOrCreateNetChunk(netChunkMap, p.ux, p.uy, p.uz);
+      nch.root.add(portalGroup);
     }
   }
 
@@ -2338,13 +2681,24 @@ export class RailwayScene {
     }
   }
 
+  _createGpuBullseyeMaterial() {
+    return new THREE.ShaderMaterial({
+      uniforms: {
+        uTanHalfFov: this.sharedTanHalfFov,
+        uViewportH: this.sharedViewportH
+      },
+      vertexShader: GPU_MARKER_VERT,
+      fragmentShader: GPU_MARKER_FRAG,
+      side: THREE.DoubleSide
+    });
+  }
+
+  /**
+   * Packs ALL 12 primary station markers + 654 ward/transfer/commuter bullseye (◎) markers
+   * into 3 GPU zoom-adaptive InstancedMeshes (3 draw calls total instead of 1,680 individual meshes!).
+   */
   _build3DStationSymbols(stations) {
-    const outerGeo = new THREE.CircleGeometry(1.0, 28);
-    outerGeo.rotateX(-Math.PI / 2);
-    const innerGeo = new THREE.CircleGeometry(0.68, 28);
-    innerGeo.rotateX(-Math.PI / 2);
-    const coreGeo = new THREE.CircleGeometry(0.36, 20);
-    coreGeo.rotateX(-Math.PI / 2);
+    const layers = [[], [], []]; // 0 = outer rim, 1 = white mid ring, 2 = inner core
 
     for (const st of stations) {
       const x = st.x * WORLD_SCALE;
@@ -2359,33 +2713,24 @@ export class RailwayScene {
         sc?.stationStyle === 'euro_classic' ? 0.14 :
         sc?.stationStyle === 'flat_stepped' ? 0.06 : 0.02;
       const markerY = groundY + baseClear + styleExtra + (isHub ? 0.03 : 0.01);
+      const pxRad = isHub ? 7.2 : isMajor ? 5.8 : 4.6;
+      const minPhys = 0.095;
+      const maxDist = 2800;
 
-      const holder = new THREE.Group();
-      holder.position.set(x, markerY, z);
-
-      const discGroup = new THREE.Group();
-      const outer = new THREE.Mesh(outerGeo, new THREE.MeshBasicMaterial({ color: 0x1a252e }));
-      outer.renderOrder = 36;
-      discGroup.add(outer);
-
-      const inner = new THREE.Mesh(innerGeo, new THREE.MeshBasicMaterial({ color: 0xffffff }));
-      inner.position.y = 0.004;
-      inner.renderOrder = 37;
-      discGroup.add(inner);
-
+      layers[0].push({ x, y: markerY, z, radMul: 1.0, color: 0x1a252e, minPhys, pxRad, maxDist });
+      layers[1].push({ x, y: markerY + 0.004, z, radMul: 0.68, color: 0xffffff, minPhys, pxRad, maxDist });
       if (isHub || isMajor) {
-        const core = new THREE.Mesh(
-          coreGeo,
-          new THREE.MeshBasicMaterial({ color: isHub ? 0xd93829 : 0x7a2048 })
-        );
-        core.position.y = 0.008;
-        core.renderOrder = 38;
-        discGroup.add(core);
+        layers[2].push({
+          x,
+          y: markerY + 0.008,
+          z,
+          radMul: 0.36,
+          color: isHub ? 0xd93829 : 0x7a2048,
+          minPhys,
+          pxRad,
+          maxDist
+        });
       }
-      holder.add(discGroup);
-
-      this.stationGroup.add(holder);
-      this.stationMarkerHolders.push({ holder, discGroup, isHub, isMajor });
 
       const el = document.createElement('div');
       el.className = `map-station-label ${isHub ? 'tier-hub' : isMajor ? 'tier-major' : 'tier-local'}`;
@@ -2406,9 +2751,65 @@ export class RailwayScene {
         approxH: 22,
         x,
         y: groundY + (isHub ? 0.85 : 0.55),
-        z
+        z,
+        _vis: true,
+        _qx: NaN,
+        _qy: NaN
       });
     }
+
+    for (let wi = 0; wi < this._pendingWardMarkerSpecs.length; wi++) {
+      const wm = this._pendingWardMarkerSpecs[wi];
+      if (wm.isXfer) {
+        layers[0].push({ x: wm.x, y: wm.y, z: wm.z, radMul: 1.26, color: 0x1a252e, minPhys: wm.minPhys, pxRad: wm.pxRad, maxDist: wm.maxDist });
+        layers[1].push({ x: wm.x, y: wm.y + 0.003, z: wm.z, radMul: 0.92, color: 0xffffff, minPhys: wm.minPhys, pxRad: wm.pxRad, maxDist: wm.maxDist });
+        layers[2].push({ x: wm.x, y: wm.y + 0.006, z: wm.z, radMul: 0.52, color: wm.colorHex, minPhys: wm.minPhys, pxRad: wm.pxRad, maxDist: wm.maxDist });
+      } else if (wm.isTown) {
+        layers[0].push({ x: wm.x, y: wm.y, z: wm.z, radMul: 1.08, color: 0x24333f, minPhys: wm.minPhys, pxRad: wm.pxRad, maxDist: wm.maxDist });
+        layers[1].push({ x: wm.x, y: wm.y + 0.003, z: wm.z, radMul: 0.62, color: 0xffffff, minPhys: wm.minPhys, pxRad: wm.pxRad, maxDist: wm.maxDist });
+        layers[2].push({ x: wm.x, y: wm.y + 0.006, z: wm.z, radMul: 0.52, color: wm.colorHex, minPhys: wm.minPhys, pxRad: wm.pxRad, maxDist: wm.maxDist });
+      } else {
+        layers[0].push({ x: wm.x, y: wm.y, z: wm.z, radMul: 1.0, color: wm.colorHex, minPhys: wm.minPhys, pxRad: wm.pxRad, maxDist: wm.maxDist });
+        layers[1].push({ x: wm.x, y: wm.y + 0.003, z: wm.z, radMul: 0.62, color: 0xffffff, minPhys: wm.minPhys, pxRad: wm.pxRad, maxDist: wm.maxDist });
+      }
+    }
+    this._pendingWardMarkerSpecs = [];
+
+    const unitDiscGeo = new THREE.CircleGeometry(1.0, 24);
+    unitDiscGeo.rotateX(-Math.PI / 2);
+    const col = new THREE.Color();
+    const renderOrders = [34, 36, 38];
+
+    for (let li = 0; li < 3; li++) {
+      const list = layers[li];
+      if (list.length === 0) continue;
+      const geo = unitDiscGeo.clone();
+      const mat = this._createGpuBullseyeMaterial();
+      const inst = new THREE.InstancedMesh(geo, mat, list.length);
+      inst.renderOrder = renderOrders[li];
+      inst.frustumCulled = false;
+
+      const paramsArr = new Float32Array(list.length * 3);
+      for (let i = 0; i < list.length; i++) {
+        const it = list[i];
+        this._dummy.position.set(it.x, it.y, it.z);
+        this._dummy.rotation.set(0, 0, 0);
+        this._dummy.scale.set(it.radMul, 1, it.radMul);
+        this._dummy.updateMatrix();
+        inst.setMatrixAt(i, this._dummy.matrix);
+
+        col.set(it.color);
+        inst.setColorAt(i, col);
+
+        paramsArr[i * 3] = it.minPhys;
+        paramsArr[i * 3 + 1] = it.pxRad;
+        paramsArr[i * 3 + 2] = it.maxDist;
+      }
+      geo.setAttribute('aMarkerParams', new THREE.InstancedBufferAttribute(paramsArr, 3));
+      if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+      this.stationGroup.add(inst);
+    }
+    unitDiscGeo.dispose();
 
     if (this.urbanData && this.urbanData.todPois) {
       for (const poi of this.urbanData.todPois) {
@@ -2427,17 +2828,16 @@ export class RailwayScene {
           approxH: 15,
           x: px,
           y: py,
-          z: pz
+          z: pz,
+          _vis: true,
+          _qx: NaN,
+          _qy: NaN
         });
       }
     }
   }
 
-  /**
-   * 3D Intercity & Regional Railways: Elevated Viaducts + Piers, Mountain Tunnel Bores + Portals,
-   * Throat Crossovers, Passing Sidings & Dead-End Terminal Buffer Stubs
-   */
-  _build3DIntercityRailways(lines, allPiers, allPortals) {
+  _build3DIntercityRailways(lines, allPiers, allPortals, netChunkMap) {
     const throatStats = new Map();
     const ensureStat = st => {
       if (!throatStats.has(st.id)) {
@@ -2497,7 +2897,6 @@ export class RailwayScene {
       const statA = throatStats.get(line.fromStation.id);
       const oppTcA = line.throatSignA >= 0 ? statA.negMaxTc : statA.posMaxTc;
       const sameTcA = line.throatSignA >= 0 ? statA.posMaxTc : statA.negMaxTc;
-      // Only taper 4-track outer rails when meeting a single-track branch (tc===1); tc===2 stations now flare to 4 tracks!
       const taperQuadOuterA = trackCount === 4 && oppTcA === 1 && sameTcA === 4 && totalM > 1100;
 
       const statB = throatStats.get(line.toStation.id);
@@ -2507,7 +2906,6 @@ export class RailwayScene {
 
       const hasSingleStationLoops = trackCount === 1 && totalM > 800;
 
-      // Selection highlight halo
       const haloGeo = this._createZoomRibbonGeometry3D(stakes, 0, stakes.length - 1, minLane, maxLane, 0.012);
       const haloMat = this._createZoomRibbonMaterial({
         colorHex: 0xffc107,
@@ -2521,7 +2919,6 @@ export class RailwayScene {
       highlightMesh.renderOrder = 14;
       group.add(highlightMesh);
 
-      const portalWidth = trackCount === 4 ? 0.24 : trackCount === 2 ? 0.14 : 0.095;
       const deckHalfW = trackCount === 4 ? 0.115 : trackCount === 2 ? 0.064 : 0.040;
 
       for (const seg of line.segments) {
@@ -2533,7 +2930,6 @@ export class RailwayScene {
         const stakeEndRatio = i1 / Math.max(1, stakes.length - 1);
 
         if (seg.type === 'tunnel') {
-          // 1. Subsurface X-ray dashed guide so mountain tunnels remain traceable in 3D overview
           for (let ti = 0; ti < laneIndices.length; ti++) {
             const lane = laneIndices[ti];
             const tunnelGeo = this._createZoomRibbonGeometry3D(stakes, i0, i1, lane, lane, 0.022, {
@@ -2554,7 +2950,7 @@ export class RailwayScene {
             progressiveGeometries.push({ geo: tunnelGeo, startR: stakeStartRatio, endR: stakeEndRatio });
           }
 
-          // 2. Full 3D Swept Tunnel Bore (densely sampled along smooth renderY, extended 1 stake past portals)
+          // Underground swept tunnel bore placed in `tunnelBoreGroup` (culled whenever camera is in aerial/overview!)
           const tunnelLenM = Math.max(10, stakes[i1].distM - stakes[i0].distM);
           const boreStart = Math.max(0, i0 - 1);
           const boreEnd = Math.min(stakes.length - 1, i1 + 1);
@@ -2579,10 +2975,9 @@ export class RailwayScene {
               elevScale: ELEV_SCALE,
               detail: tunnelLenM >= 160 ? 'full' : 'shell'
             });
-            this.structureGroup.add(boreGroup);
+            this.tunnelBoreGroup.add(boreGroup);
           }
 
-          // 3. Concrete 3D Tunnel Portals aligned to exact smooth bore elevation at entrance & exit
           if (i0 > 0) {
             const pA = stakes[boreStart];
             allPortals.push({
@@ -2609,7 +3004,6 @@ export class RailwayScene {
           const isBridge = seg.type === 'bridge';
           const elevMode = isBridge ? 'viaduct' : 'auto';
 
-          // 3D Concrete Box-Girder Viaduct + Vertical Concrete Piers dropping to valley/seabed!
           if (isBridge) {
             const girder = this._build3DViaductGirderMesh(stakes, i0, i1, deckHalfW, 0.036, 'viaduct', 0xd7dde3, 0.0195);
             group.add(girder.mesh);
@@ -2680,7 +3074,6 @@ export class RailwayScene {
               progressiveGeometries.push({ geo: bedGeo, startR: stakeStartRatio, endR: stakeEndRatio });
             }
 
-            // Realistic Parallel Tracks (two steel rails + sleepers + route color coding!)
             for (let ti = 0; ti < laneIndices.length; ti++) {
               const lane = laneIndices[ti];
               const isOuterQuad = trackCount === 4 && Math.abs(lane) > 1.0;
@@ -2723,7 +3116,8 @@ export class RailwayScene {
           line,
           lines,
           dimmableMaterials,
-          progressiveGeometries
+          progressiveGeometries,
+          netChunkMap
         );
       }
 
@@ -2753,7 +3147,11 @@ export class RailwayScene {
           lineId: line.id,
           x: mx,
           y: my,
-          z: mz
+          z: mz,
+          _vis: true,
+          _qx: NaN,
+          _qy: NaN,
+          _sel: false
         });
       }
 
@@ -3107,13 +3505,7 @@ export class RailwayScene {
     }
   }
 
-  /**
-   * Renders 4-track passing-loop station layouts (2台4线越行站) on double-track (tc===2) corridors:
-   * - Inner 2 tracks (+-0.5): straight express through-tracks (越行正线, no platforms)
-   * - Outer 2 tracks (+-1.5): platform stopping/passing tracks (站台到发线) with smooth S-curve turnouts
-   * - Raised concrete side platforms hugging the outer +-1.5 stopping tracks
-   */
-  _addDoubleTrackPassingStations3D(group, line, allLines, dimmableMaterials, progressiveGeometries) {
+  _addDoubleTrackPassingStations3D(group, line, allLines, dimmableMaterials, progressiveGeometries, netChunkMap) {
     const zones = computeLinePassingZones(line, allLines);
     if (!zones || zones.length === 0) return;
 
@@ -3205,7 +3597,6 @@ export class RailwayScene {
         return 1.5 - 1.0 * (u * u * (3 - 2 * u));
       };
 
-      // 0. Solid 4-track station concrete deck / embankment spanning both outer tracks AND side platforms (zero floating gap!)
       const deckSamples = [];
       for (let k = 0; k <= 12; k++) {
         deckSamples.push(this.trainSim.sampleStake(stakes, dOuter0 + ((dOuter1 - dOuter0) * k) / 12));
@@ -3229,7 +3620,6 @@ export class RailwayScene {
         progressiveGeometries.push({ geo: widened.geo, startR: dOuter0 / totalM, endR: dOuter1 / totalM });
       }
 
-      // 1. Widened 4-track ballast casing & roadbed flush on top of the solid station deck
       addSpan(
         dOuter0,
         dOuter1,
@@ -3265,15 +3655,11 @@ export class RailwayScene {
         22
       );
 
-      // 2. Outer stopping/platform rails (+-1.5) across the 260m station zone
       addRail(dPlat0, -1.5, dPlat1, -1.5, baseHex);
       addRail(dPlat0, +1.5, dPlat1, +1.5, baseHex);
-
-      // 3. Express through-track inner rail highlight (+-0.5) so all 4 tracks read crisply
       addRail(dPlat0, -0.5, dPlat1, -0.5, 0xd93829);
       addRail(dPlat0, +0.5, dPlat1, +0.5, 0xd93829);
 
-      // 4. Smooth S-curve diverging/merging turnout rails (+-0.5 <-> +-1.5)
       if (dPlat0 > dOuter0 + 8) {
         addRail(dOuter0, -0.5, dPlat0, -1.5, baseHex);
         addRail(dOuter0, +0.5, dPlat0, +1.5, baseHex);
@@ -3283,8 +3669,6 @@ export class RailwayScene {
         addRail(dPlat1, +1.5, dOuter1, +0.5, baseHex);
       }
 
-      // 5. Solid 3D concrete side platforms grounded into the station deck/embankment (zero see-through gap underneath!)
-      // Outer track center = 1.5 * 4.6 = 6.90m, train body outer edge = 8.45m; platLane 2.48 -> 11.41m center, inner edge 9.21m (0.76m clean clearance!)
       const pStart = Math.min(dPlat1 - 12, dPlat0 + (z.kind === 'start' ? 4 : 18));
       const pEnd = Math.max(dPlat0 + 12, dPlat1 - (z.kind === 'end' ? 4 : 18));
       if (pEnd - pStart >= 24 && !isTunnelZone) {
@@ -3317,17 +3701,19 @@ export class RailwayScene {
           group.add(platBlock.mesh);
           progressiveGeometries.push({ geo: platBlock.geo, startR: pStart / totalM, endR: pEnd / totalM });
 
-          // 3D Station Platform Canopy & Totem Mast (grounded flush on top of the solid platform)
           const sMid = this.trainSim.sampleStake(stakes, (pStart + pEnd) * 0.5);
           if (sMid && sMid.struct !== 'tunnel') {
             const tLen = Math.hypot(sMid.tx, sMid.tz) || 1;
             const nx = -sMid.tz / tLen;
             const nz = sMid.tx / tLen;
             if (!this._canopyMaterials) this._canopyMaterials = createCanopyMaterials();
+            const cux = sMid.x * WORLD_SCALE + nx * latOffset;
+            const cuy = this._stake3DY(sMid, 0.0216);
+            const cuz = sMid.z * WORLD_SCALE + nz * latOffset;
             const canopy = buildPlatformCanopyGroup({
-              ux: sMid.x * WORLD_SCALE + nx * latOffset,
-              uy: this._stake3DY(sMid, 0.0216),
-              uz: sMid.z * WORLD_SCALE + nz * latOffset,
+              ux: cux,
+              uy: cuy,
+              uz: cuz,
               angle: Math.atan2(sMid.tx, sMid.tz),
               side,
               lengthM: Math.min(95, (pEnd - pStart) * 0.55),
@@ -3336,7 +3722,8 @@ export class RailwayScene {
               worldScale: WORLD_SCALE,
               elevScale: ELEV_SCALE
             });
-            this.structureGroup.add(canopy);
+            const nch = this._getOrCreateNetChunk(netChunkMap, cux, cuy, cuz);
+            nch.root.add(canopy);
           }
         }
       }
@@ -3401,10 +3788,6 @@ export class RailwayScene {
     group.add(mesh);
   }
 
-  /**
-   * 3D Intra-City Urban Loops (Elevated Viaducts + Piers), Coastal Scenic Railways,
-   * Subways, Streetcars & Multi-Line Transfer Nodes (◎)
-   */
   _build3DUrbanRailways(urbanRailData, allPiers) {
     if (!urbanRailData) return;
     const { urbanLines = [], wardStations = [] } = urbanRailData;
@@ -3434,7 +3817,6 @@ export class RailwayScene {
       const minL = lanes[0];
       const maxL = lanes[lanes.length - 1];
 
-      // Elevated 3D Urban Loop Viaduct Girder & Slender Urban Concrete Columns!
       if (isLoop) {
         const girder = this._build3DViaductGirderMesh(stakes, 0, stakes.length - 1, 0.050, 0.026, 'viaduct', 0xd3dae0, 0.0172);
         this.structureGroup.add(girder.mesh);
@@ -3462,7 +3844,6 @@ export class RailwayScene {
           }
         }
       } else {
-        // Urban core elevated viaduct girders & piers for urban_metro / coastal_rail bridge spans
         const uDeckHalfW = uLine.trackCount >= 2 ? 0.048 : 0.032;
         let spanStart = -1;
         for (let si = 0; si <= stakes.length; si++) {
@@ -3576,27 +3957,16 @@ export class RailwayScene {
             approxH: 20,
             x: mx,
             y: my,
-            z: mz
+            z: mz,
+            _vis: true,
+            _qx: NaN,
+            _qy: NaN
           });
         }
       }
     }
 
-    // 2. 3D Ward, Suburban Town & Interchange Bullseye (◎) Markers
-    const xferRimGeo = new THREE.CircleGeometry(1.26, 24);
-    xferRimGeo.rotateX(-Math.PI / 2);
-    const xferMidGeo = new THREE.CircleGeometry(0.92, 24);
-    xferMidGeo.rotateX(-Math.PI / 2);
-    const xferCoreGeo = new THREE.CircleGeometry(0.52, 20);
-    xferCoreGeo.rotateX(-Math.PI / 2);
-
-    const townRimGeo = new THREE.CircleGeometry(1.08, 22);
-    townRimGeo.rotateX(-Math.PI / 2);
-    const outerGeo = new THREE.CircleGeometry(1.0, 20);
-    outerGeo.rotateX(-Math.PI / 2);
-    const innerGeo = new THREE.CircleGeometry(0.62, 20);
-    innerGeo.rotateX(-Math.PI / 2);
-
+    // Queue 654 Ward, Suburban Town & Interchange Bullseye (◎) Markers into GPU InstancedMesh builder
     for (const w of wardStations) {
       const x = w.x * WORLD_SCALE;
       const z = w.z * WORLD_SCALE;
@@ -3612,52 +3982,28 @@ export class RailwayScene {
         sc?.stationStyle === 'flat_stepped' || sc?.stationStyle === 'simple_pitched' ? 0.035 : 0.012;
       const markerY = groundY + baseClear + styleExtra;
 
-      const holder = new THREE.Group();
-      holder.position.set(x, markerY, z);
-      const discGroup = new THREE.Group();
+      const maxDist =
+        isXfer || isTown ? 460 :
+        w.tier === 'subcenter' || w.tier === 'ward' ? 310 :
+        195;
+      const pxRad =
+        isXfer ? 4.8 :
+        isTown ? 4.3 :
+        w.tier === 'subcenter' ? 4.0 :
+        w.tier === 'ward' ? 3.4 : 2.8;
+      const minPhys = isXfer ? 0.072 : 0.052;
 
-      if (isXfer) {
-        const rim = new THREE.Mesh(xferRimGeo, new THREE.MeshBasicMaterial({ color: 0x1a252e }));
-        rim.renderOrder = 34;
-        discGroup.add(rim);
-
-        const mid = new THREE.Mesh(xferMidGeo, new THREE.MeshBasicMaterial({ color: 0xffffff }));
-        mid.position.y = 0.003;
-        mid.renderOrder = 35;
-        discGroup.add(mid);
-
-        const core = new THREE.Mesh(xferCoreGeo, new THREE.MeshBasicMaterial({ color: w.colorHex }));
-        core.position.y = 0.006;
-        core.renderOrder = 36;
-        discGroup.add(core);
-      } else if (isTown) {
-        const rim = new THREE.Mesh(townRimGeo, new THREE.MeshBasicMaterial({ color: 0x24333f }));
-        rim.renderOrder = 33;
-        discGroup.add(rim);
-
-        const mid = new THREE.Mesh(innerGeo, new THREE.MeshBasicMaterial({ color: 0xffffff }));
-        mid.position.y = 0.003;
-        mid.renderOrder = 34;
-        discGroup.add(mid);
-
-        const core = new THREE.Mesh(xferCoreGeo, new THREE.MeshBasicMaterial({ color: w.colorHex }));
-        core.position.y = 0.006;
-        core.renderOrder = 35;
-        discGroup.add(core);
-      } else {
-        const outer = new THREE.Mesh(outerGeo, new THREE.MeshBasicMaterial({ color: w.colorHex }));
-        outer.renderOrder = 33;
-        discGroup.add(outer);
-
-        const inner = new THREE.Mesh(innerGeo, new THREE.MeshBasicMaterial({ color: 0xffffff }));
-        inner.position.y = 0.003;
-        inner.renderOrder = 34;
-        discGroup.add(inner);
-      }
-
-      holder.add(discGroup);
-      this.urbanRailGroup.add(holder);
-      this.wardMarkerHolders.push({ holder, discGroup, tier: w.tier, isTransfer: isXfer });
+      this._pendingWardMarkerSpecs.push({
+        x,
+        y: markerY,
+        z,
+        isXfer,
+        isTown,
+        colorHex: w.colorHex,
+        minPhys,
+        pxRad,
+        maxDist
+      });
 
       const isCoastSt = Boolean(w.isCoastal);
       const wel = document.createElement('div');
@@ -3696,52 +4042,70 @@ export class RailwayScene {
         approxH: 18,
         x,
         y: markerY + 0.16,
-        z
+        z,
+        _vis: true,
+        _qx: NaN,
+        _qy: NaN
       });
     }
   }
 
   /**
-   * 3D Volumetric Multi-Car Articulated Trains (Shaded 3D Car Bodies, Window Bands, Roof AC Pods & Streamlined Nose)
+   * 3-Tier Train Fleet Builder:
+   * - Pre-allocates 1 shared map-wide `_farTrainInstMesh` (1 draw call for ALL far cars > 2.4km!)
+   * - Lazily mounts LOD 1 `bakedGroup` car holders only for nearby in-frustum trains (<= 2.4km)
+   * - Lazily mounts LOD 0 merged-PBR car groups only for followed + <= 2 close-up trains (< 580m)
    */
   _build3DTrains(lines) {
     const simFleet = this.trainSim.buildFleet(lines, this.urbanRailData?.urbanLines || []);
-
-    // Procedural rolling stock (see trainModels.js): one merged, vertex-coloured mesh per car,
-    // all sharing a single material. Geometry is in car-local units, scaled by activeCarW.
-    const trainMat = getTrainMaterial();
-
     this._detailedTrainVisual = null;
+
+    let totalCars = 0;
+    for (let i = 0; i < simFleet.length; i++) {
+      totalCars += simFleet[i].cls.carCount;
+    }
+
+    if (totalCars > 0) {
+      const farGeo = createFarTrainCarGeometry();
+      const farMat = createFarTrainCarMaterial();
+      const farInst = new THREE.InstancedMesh(farGeo, farMat, totalCars);
+      farInst.frustumCulled = false;
+      farInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      const stripeBuf = new Float32Array(totalCars * 3);
+      const stripeAttr = new THREE.InstancedBufferAttribute(stripeBuf, 3);
+      stripeAttr.setUsage(THREE.DynamicDrawUsage);
+      farGeo.setAttribute('aStripeColor', stripeAttr);
+
+      // Initialize instanceColor buffer up front
+      const initCol = new THREE.Color(0xffffff);
+      for (let i = 0; i < totalCars; i++) farInst.setColorAt(i, initCol);
+      if (farInst.instanceColor) farInst.instanceColor.setUsage(THREE.DynamicDrawUsage);
+      farInst.count = 0;
+
+      this._farTrainInstMesh = farInst;
+      this._farTrainStripeAttr = stripeAttr;
+      this.trainGroup.add(farInst);
+    }
+
     for (const simTrain of simFleet) {
       const cls = simTrain.cls;
       const usesTransport = hasTransportSimulatorModel(cls);
-      const cars = [];
-      const simpleMeshes = [];
+      const baseLayout = usesTransport
+        ? getTransportConsistLayoutUnits(cls, cls.carCount)
+        : getConsistLayoutUnits(cls, cls.carCount);
 
+      const carLengthsUnits = new Float32Array(cls.carCount);
+      const carBogieHalvesM = new Float32Array(cls.carCount);
       for (let ci = 0; ci < cls.carCount; ci++) {
-        const carHolder = new THREE.Group();
-        carHolder.rotation.order = 'YXZ';
-
-        if (usesTransport) {
-          const bakedGrp = createBakedTransportCarGroup(cls, ci, cls.carCount);
-          carHolder.add(bakedGrp);
-          simpleMeshes.push(bakedGrp);
-        } else {
-          const { geometry, flip } = getCarGeometry(cls, ci, cls.carCount, simTrain.lineIndex);
-          const carMesh = new THREE.Mesh(geometry, trainMat);
-          if (flip) carMesh.rotation.y = Math.PI;
-          carMesh.userData.sharedResources = true;
-          carHolder.add(carMesh);
-          simpleMeshes.push(carMesh);
-        }
-
-        this.trainGroup.add(carHolder);
-        cars.push(carHolder);
+        const lenM = baseLayout.lengthsM ? baseLayout.lengthsM[ci] : carLengthM(cls, ci);
+        carLengthsUnits[ci] = lenM * MODEL_UNITS_PER_M;
+        carBogieHalvesM[ci] = baseLayout.lengthsM ? Math.max(3.2, lenM * 0.36) : carBogieHalfM(cls, ci);
       }
 
       const badgeEl = document.createElement('div');
       badgeEl.className = `map-train-badge cls-${cls.code}`;
       badgeEl.innerHTML = `<span class="tr-no">${simTrain.trainNo}</span><span class="tr-spd">0km/h</span>`;
+      badgeEl.style.display = 'none';
       badgeEl.title = '点击锁定 3D 追车视角跟随该列车';
       badgeEl.addEventListener('click', e => {
         e.stopPropagation();
@@ -3749,16 +4113,37 @@ export class RailwayScene {
       });
       this.overlayEl.appendChild(badgeEl);
 
-      this.trainVisuals.push({
+      const tv = {
         simTrain,
-        cars,
-        simpleMeshes,
+        carGroup: null,
+        cars: null,
+        simpleMeshes: null,
         detailGroups: null,
         usesTransport,
         useDetailModel: false,
+        baseLayout,
+        carLengthsUnits,
+        carBogieHalvesM,
+        bodyCol: new THREE.Color(cls.bodyColor ?? 0xe8ecf0),
+        stripeCol: new THREE.Color(cls.stripeColor ?? cls.bodyColor ?? 0xc8372d),
         badgeEl,
-        spdSpan: badgeEl.querySelector('.tr-spd')
-      });
+        spdSpan: badgeEl.querySelector('.tr-spd'),
+        _bVis: false,
+        _bQx: NaN,
+        _bQy: NaN,
+        _bOp: '',
+        _bFol: false,
+        _bTxt: ''
+      };
+      this.trainVisuals.push(tv);
+      this._trainVisualById.set(simTrain.id, tv);
+    }
+  }
+
+  _hideTrainBadge(tv) {
+    if (tv._bVis) {
+      tv.badgeEl.style.display = 'none';
+      tv._bVis = false;
     }
   }
 
@@ -3828,12 +4213,11 @@ export class RailwayScene {
   _updateTrains(dt) {
     const isBuiltFn = lineIdx => !this.isConstructing || lineIdx < this.activeBuildLineIdx;
     const camPos = this.camera.position;
-
-    // Pre-sync each train's local distance-based consist half-span before stepping physics.
-    // Lock to 1:1 physical scale (WORLD_SCALE / MODEL_UNITS_PER_M ≈ 0.0323) at close/station/ride zoom
-    // and cap far-view zoom boost strictly below active track spacing to prevent adjacent-track overlap.
+    const frustum = this._frustum;
     const physCarW = WORLD_SCALE / MODEL_UNITS_PER_M;
-    for (const tv of this.trainVisuals) {
+
+    for (let i = 0; i < this.trainVisuals.length; i++) {
+      const tv = this.trainVisuals[i];
       const tr = tv.simTrain;
       const dist = tr.headWorld.x === 0 && tr.headWorld.z === 0
         ? this.camDistance
@@ -3856,93 +4240,157 @@ export class RailwayScene {
       } else {
         carW = Math.min(0.15, activeSpacing * 0.72, Math.max(physCarW, 1.90 * upp));
       }
-      const layout = tv.usesTransport
-        ? getTransportConsistLayoutUnits(tr.cls, tv.cars.length)
-        : getConsistLayoutUnits(tr.cls, tv.cars.length);
       tv._cachedDist = dist;
-      tv._cachedUpp = upp;
       tv._cachedSpacing = activeSpacing;
       tv._cachedCarW = carW;
-      tv._cachedLayout = layout;
-      tr.visualHalfSpanM = (layout.halfSpanUnits * carW) / WORLD_SCALE;
-    }
-
-    // Proximity full-PBR detail LOD: upgrade followed train + up to 6 closest visible passenger trains (< 32 units)
-    const nearCands = [];
-    for (const tv of this.trainVisuals) {
-      if (!tv.usesTransport) continue;
-      if (tv.simTrain.id === this.followedTrainId) {
-        this._setTrainDetailActive(tv, true);
-        continue;
-      }
-      if (tv._cachedDist < 32) {
-        nearCands.push(tv);
-      } else if (tv.useDetailModel && tv._cachedDist > 36) {
-        this._setTrainDetailActive(tv, false);
-      }
-    }
-    nearCands.sort((a, b) => a._cachedDist - b._cachedDist);
-    for (let i = 0; i < nearCands.length; i++) {
-      this._setTrainDetailActive(nearCands[i], i < 6);
+      tr.visualHalfSpanM = (tv.baseLayout.halfSpanUnits * carW) / WORLD_SCALE;
     }
 
     this.trainSim.update(dt, isBuiltFn);
 
-    for (const tv of this.trainVisuals) {
+    // Select at most 2 closest in-frustum non-followed trains within < 580m for LOD 0 full PBR
+    let bestPbr1 = null, bestDist1 = TRAIN_LOD0_DIST;
+    let bestPbr2 = null, bestDist2 = TRAIN_LOD0_DIST;
+    for (let i = 0; i < this.trainVisuals.length; i++) {
+      const tv = this.trainVisuals[i];
+      if (!tv.usesTransport) continue;
+      if (tv.simTrain.id === this.followedTrainId) continue;
+      const d = tv._cachedDist;
+      if (d < bestDist2) {
+        this._trainSphere.center.set(tv.simTrain.headWorld.x, tv.simTrain.headWorld.y, tv.simTrain.headWorld.z);
+        this._trainSphere.radius = tv.simTrain.visualHalfSpanM * WORLD_SCALE + 1.2;
+        if (!frustum.intersectsSphere(this._trainSphere)) continue;
+        if (d < bestDist1) {
+          bestPbr2 = bestPbr1;
+          bestDist2 = bestDist1;
+          bestPbr1 = tv;
+          bestDist1 = d;
+        } else {
+          bestPbr2 = tv;
+          bestDist2 = d;
+        }
+      }
+    }
+
+    const farInst = this._farTrainInstMesh;
+    const farStripeBuf = this._farTrainStripeAttr ? this._farTrainStripeAttr.array : null;
+    let farCarCount = 0;
+
+    for (let ti = 0; ti < this.trainVisuals.length; ti++) {
+      const tv = this.trainVisuals[ti];
       const tr = tv.simTrain;
       const built = tr.isUrban ? !this.isConstructing : isBuiltFn(tr.lineIndex);
 
       if (!built) {
-        for (const c of tv.cars) c.visible = false;
-        tv.badgeEl.style.display = 'none';
+        if (tv.carGroup && tv.carGroup.visible) tv.carGroup.visible = false;
+        this._hideTrainBadge(tv);
         continue;
       }
 
-      const isCoastalTrain = tr.cls.code === 'coastal_scenic';
+      const isFollowed = this.followedTrainId === tr.id;
       const activeSpacing = tv._cachedSpacing;
       const activeCarW = tv._cachedCarW;
-      const layout = tv._cachedLayout;
-      let headInTunnel = false;
+      const layout = tv.baseLayout;
+      const carCount = tr.cls.carCount;
 
-      for (let ci = 0; ci < tv.cars.length; ci++) {
-        const car = tv.cars[ci];
-        const sCar = tr.centerS + tr.routeDir * ((layout.offsets[ci] * activeCarW) / WORLD_SCALE);
-        const bogieHalfM = layout.lengthsM
-          ? Math.max(3.2, layout.lengthsM[ci] * 0.36)
-          : carBogieHalfM(tr.cls, ci);
-        const pMid = this.trainSim.sampleRouteRailPoint(tr, sCar, activeSpacing, WORLD_SCALE);
-        const pBack = this.trainSim.sampleRouteRailPoint(tr, sCar - tr.routeDir * bogieHalfM, activeSpacing, WORLD_SCALE);
-        const pFwd = this.trainSim.sampleRouteRailPoint(tr, sCar + tr.routeDir * bogieHalfM, activeSpacing, WORLD_SCALE);
+      // Cheap 1-point center sample first so off-screen trains get frustum-culled BEFORE 3xN bogie samples!
+      const sLead = tr.centerS + tr.routeDir * ((layout.offsets[0] * activeCarW) / WORLD_SCALE);
+      const pLead = this.trainSim.sampleRouteRailPoint(tr, sLead, activeSpacing, WORLD_SCALE);
+      const wyLead = this._evalRailPoint3DY(tr, pLead);
+      tr.headWorld.x = pLead.wx;
+      tr.headWorld.y = wyLead;
+      tr.headWorld.z = pLead.wz;
+      tr.headWorld.carW = activeCarW;
 
-        const wyMid = this._evalRailPoint3DY(tr, pMid);
-        const wyBack = this._evalRailPoint3DY(tr, pBack);
-        const wyFwd = this._evalRailPoint3DY(tr, pFwd);
+      const dist = Math.hypot(camPos.x - pLead.wx, camPos.y - wyLead, camPos.z - pLead.wz);
+      tv._cachedDist = dist;
 
-        const hdx = pFwd.wx - pBack.wx;
-        const hdy = wyFwd - wyBack;
-        const hdz = pFwd.wz - pBack.wz;
-        const horiz = Math.hypot(hdx, hdz) || 1e-4;
-        const len3 = Math.hypot(hdx, hdy, hdz) || 1e-4;
+      if (!isFollowed) {
+        this._trainSphere.center.set(pLead.wx, wyLead, pLead.wz);
+        this._trainSphere.radius = tr.visualHalfSpanM * WORLD_SCALE * 2.1 + 1.0;
+        if (!frustum.intersectsSphere(this._trainSphere)) {
+          if (tv.carGroup && tv.carGroup.visible) tv.carGroup.visible = false;
+          if (tv.useDetailModel) this._setTrainDetailActive(tv, false);
+          this._hideTrainBadge(tv);
+          continue;
+        }
+      }
 
-        const isFollowed = this.followedTrainId === tr.id;
-        const occupiedRideCarIdx = this.rideSeat === 'front' ? 0 : (tv.cars.length > 1 ? 1 : 0);
-        car.visible = !(isFollowed && this.followMode === 'ride' && ci === occupiedRideCarIdx);
-        car.position.set(pMid.wx, wyMid, pMid.wz);
-        car.scale.set(activeCarW, activeCarW, activeCarW);
-        car.rotation.y = Math.atan2(hdx, hdz);
-        car.rotation.x = -Math.atan2(hdy, horiz);
+      // Determine LOD tier for this in-frustum train:
+      //   0 = Close PBR (< 580m, followed or top-2 nearest)
+      //   1 = Mid Baked 2-mesh (<= 2.4km)
+      //   2 = Far Shared Single-Draw-Call InstancedMesh (> 2.4km)
+      const wantPbr = isFollowed || tv === bestPbr1 || tv === bestPbr2;
+      const useCarHolders = wantPbr || dist <= TRAIN_LOD1_DIST || (tv.carGroup?.visible && dist <= TRAIN_LOD1_DIST + 2.5);
+
+      if (useCarHolders) {
+        this._ensureTrainCarHolders(tv);
+        if (!tv.carGroup.visible) tv.carGroup.visible = true;
+        this._setTrainDetailActive(tv, wantPbr);
+      } else {
+        if (tv.carGroup && tv.carGroup.visible) tv.carGroup.visible = false;
+        if (tv.useDetailModel) this._setTrainDetailActive(tv, false);
+      }
+
+      let headInTunnel = pLead.struct === 'tunnel';
+      const occupiedRideCarIdx = this.rideSeat === 'front' ? 0 : (carCount > 1 ? 1 : 0);
+
+      for (let ci = 0; ci < carCount; ci++) {
+        const sCar = ci === 0 ? sLead : tr.centerS + tr.routeDir * ((layout.offsets[ci] * activeCarW) / WORLD_SCALE);
+        const bogieHalfM = tv.carBogieHalvesM[ci];
+        const pMid = ci === 0 ? pLead : this.trainSim.sampleRouteRailPoint(tr, sCar, activeSpacing, WORLD_SCALE);
+        const wyMid = ci === 0 ? wyLead : this._evalRailPoint3DY(tr, pMid);
+
+        let yaw, pitch, hdx, hdy, hdz, len3;
+        if (!useCarHolders && dist > 65) {
+          // Ultra-far (> 6.5 km) tangent directly from pMid — saves 2 extra polyline samples per car!
+          hdx = (pMid.tx ?? 0) * tr.routeDir;
+          hdz = (pMid.tz ?? 1) * tr.routeDir;
+          hdy = 0;
+          yaw = Math.atan2(hdx, hdz);
+          pitch = 0;
+          len3 = Math.hypot(hdx, hdz) || 1e-4;
+        } else {
+          const pBack = this.trainSim.sampleRouteRailPoint(tr, sCar - tr.routeDir * bogieHalfM, activeSpacing, WORLD_SCALE);
+          const pFwd = this.trainSim.sampleRouteRailPoint(tr, sCar + tr.routeDir * bogieHalfM, activeSpacing, WORLD_SCALE);
+          const wyBack = this._evalRailPoint3DY(tr, pBack);
+          const wyFwd = this._evalRailPoint3DY(tr, pFwd);
+          hdx = pFwd.wx - pBack.wx;
+          hdy = wyFwd - wyBack;
+          hdz = pFwd.wz - pBack.wz;
+          const horiz = Math.hypot(hdx, hdz) || 1e-4;
+          len3 = Math.hypot(hdx, hdy, hdz) || 1e-4;
+          yaw = Math.atan2(hdx, hdz);
+          pitch = -Math.atan2(hdy, horiz);
+        }
+
+        if (useCarHolders) {
+          const car = tv.cars[ci];
+          car.visible = !(isFollowed && this.followMode === 'ride' && ci === occupiedRideCarIdx);
+          car.position.set(pMid.wx, wyMid, pMid.wz);
+          car.scale.set(activeCarW, activeCarW, activeCarW);
+          car.rotation.y = yaw;
+          car.rotation.x = pitch;
+        } else if (farInst) {
+          const idx = farCarCount++;
+          this._dummy.position.set(pMid.wx, wyMid, pMid.wz);
+          this._dummy.rotation.set(pitch, yaw, 0);
+          this._dummy.scale.set(activeCarW, activeCarW, activeCarW * tv.carLengthsUnits[ci]);
+          this._dummy.updateMatrix();
+          farInst.setMatrixAt(idx, this._dummy.matrix);
+          farInst.setColorAt(idx, tv.bodyCol);
+          farStripeBuf[idx * 3] = tv.stripeCol.r;
+          farStripeBuf[idx * 3 + 1] = tv.stripeCol.g;
+          farStripeBuf[idx * 3 + 2] = tv.stripeCol.b;
+        }
 
         if (ci === 0) {
           headInTunnel = pMid.struct === 'tunnel';
-          tr.headWorld.x = pMid.wx;
-          tr.headWorld.y = wyMid;
-          tr.headWorld.z = pMid.wz;
           tr.headWorld.tx = hdx / len3;
           tr.headWorld.ty = hdy / len3;
           tr.headWorld.tz = hdz / len3;
-          tr.headWorld.carW = activeCarW;
         }
-        if (ci === 1 || (ci === 0 && tv.cars.length === 1)) {
+        if (isFollowed && (ci === 1 || (ci === 0 && carCount === 1))) {
           tr.rideCarWorld = {
             x: pMid.wx,
             y: wyMid,
@@ -3955,33 +4403,72 @@ export class RailwayScene {
         }
       }
 
-      const isFollowed = this.followedTrainId === tr.id;
+      // Zero-reflow dirty-checked DOM badge update
+      const isCoastalTrain = tr.cls.code === 'coastal_scenic';
+      const maxBadgeDist = isCoastalTrain ? 360 : 175;
+      if (
+        (isFollowed && this.followMode === 'ride') ||
+        (!this.showTrainBadges && !isFollowed) ||
+        (tr.isUrban && dist > maxBadgeDist && !isFollowed)
+      ) {
+        this._hideTrainBadge(tv);
+        continue;
+      }
+
       const scr = this.worldToScreen3D(
         tr.headWorld.x,
         tr.headWorld.y + activeCarW * 1.45,
-        tr.headWorld.z
+        tr.headWorld.z,
+        this._scrOut
       );
+      if (!scr.visible) {
+        this._hideTrainBadge(tv);
+        continue;
+      }
 
-      const maxBadgeDist = isCoastalTrain ? 360 : 175;
-      const hideUrbanBadge = tr.isUrban && scr.distUnits > maxBadgeDist && !isFollowed;
-
-      if ((isFollowed && this.followMode === 'ride') || (!this.showTrainBadges && !isFollowed) || hideUrbanBadge || !scr.visible) {
-        tv.badgeEl.style.display = 'none';
-      } else {
+      if (!tv._bVis) {
         tv.badgeEl.style.display = '';
-        tv.badgeEl.style.opacity = headInTunnel && !isFollowed ? '0.62' : '1';
-        tv.badgeEl.style.transform = `translate(-50%, -100%) translate(${scr.sx.toFixed(1)}px, ${(scr.sy - 6).toFixed(1)}px)`;
+        tv._bVis = true;
+      }
+      const op = headInTunnel && !isFollowed ? '0.62' : '1';
+      if (tv._bOp !== op) {
+        tv.badgeEl.style.opacity = op;
+        tv._bOp = op;
+      }
+      if (tv._bFol !== isFollowed) {
         tv.badgeEl.classList.toggle('is-followed', isFollowed);
-        tv.spdSpan.textContent =
-          tr.state === 'dwelling' ? '停站' :
-          tr.state === 'siding_wait' ? '会让' :
-          headInTunnel ? `隧 ${Math.round(tr.speedKmh)}km/h` :
-          `${Math.round(tr.speedKmh)}km/h`;
+        tv._bFol = isFollowed;
+      }
+      const qx = Math.round(scr.sx * 2) * 0.5;
+      const qy = Math.round((scr.sy - 6) * 2) * 0.5;
+      if (tv._bQx !== qx || tv._bQy !== qy) {
+        tv.badgeEl.style.transform = `translate(-50%, -100%) translate(${qx.toFixed(1)}px, ${qy.toFixed(1)}px)`;
+        tv._bQx = qx;
+        tv._bQy = qy;
+      }
+      const txt =
+        tr.state === 'dwelling' ? '停站' :
+        tr.state === 'siding_wait' ? '会让' :
+        headInTunnel ? `隧 ${Math.round(tr.speedKmh)}km/h` :
+        `${Math.round(tr.speedKmh)}km/h`;
+      if (tv._bTxt !== txt) {
+        tv.spdSpan.textContent = txt;
+        tv._bTxt = txt;
+      }
+    }
+
+    if (farInst) {
+      farInst.count = farCarCount;
+      farInst.visible = farCarCount > 0;
+      if (farCarCount > 0) {
+        farInst.instanceMatrix.needsUpdate = true;
+        if (farInst.instanceColor) farInst.instanceColor.needsUpdate = true;
+        if (this._farTrainStripeAttr) this._farTrainStripeAttr.needsUpdate = true;
       }
     }
 
     if (this.followedTrainId) {
-      const followed = this.trainVisuals.find(v => v.simTrain.id === this.followedTrainId)?.simTrain;
+      const followed = this._trainVisualById.get(this.followedTrainId)?.simTrain;
       if (followed) {
         this.desiredTarget.x = followed.headWorld.x;
         this.desiredTarget.y = followed.headWorld.y;
@@ -3997,7 +4484,6 @@ export class RailwayScene {
             this._rideDir.set(anchor.tx || 0, anchor.ty || 0, anchor.tz || 1).normalize();
             this._rideInited = true;
           } else {
-            // Lock cabin position 1:1 to train on the exact same frame (zero longitudinal jitter!)
             this._ridePos.set(anchor.x, anchor.y, anchor.z);
             const dirLerp = 1 - Math.exp(-12 * dt);
             this._rideDir.x += ((anchor.tx || 0) - this._rideDir.x) * dirLerp;
@@ -4010,50 +4496,64 @@ export class RailwayScene {
     }
   }
 
+  _hideLabelItem(item) {
+    if (item._vis) {
+      item.el.style.display = 'none';
+      item._vis = false;
+    }
+  }
+
   _updateLabels() {
     if (!this._labelsSorted) {
       this.labelElements.sort((a, b) => (b.priority || 0) - (a.priority || 0));
       this._labelsSorted = true;
     }
 
+    const camPos = this.camera.position;
     const placedBoxes = [];
 
-    for (const item of this.labelElements) {
+    for (let li = 0; li < this.labelElements.length; li++) {
+      const item = this.labelElements[li];
+
       if (item.type === 'line' && this.isConstructing) {
-        const idx = this.lines.findIndex(l => l.id === item.lineId);
+        const idx = this._lineIndexById.get(item.lineId) ?? -1;
         if (idx > this.activeBuildLineIdx) {
-          item.el.style.display = 'none';
+          this._hideLabelItem(item);
           continue;
         }
       }
 
-      const scr = this.worldToScreen3D(item.x, item.y || 0.2, item.z);
-      if (!scr.visible) {
-        item.el.style.display = 'none';
-        continue;
-      }
-
-      const d = scr.distUnits;
-      let allow = true;
+      // Cheap squared-distance reject BEFORE 4x4 matrix projection!
+      let maxD = Infinity;
       if (item.type === 'poi') {
-        allow = d <= 78;
+        maxD = 78;
       } else if (item.type === 'coastal_line') {
-        allow = d <= 580;
+        maxD = 580;
       } else if (item.type === 'ward') {
-        const maxD =
+        maxD =
           item.isTransfer ? 320 :
           item.wardTier === 'commuter_town' ? 340 :
           item.isCoastal ? 240 :
           item.wardTier === 'subcenter' ? 215 :
           item.wardTier === 'ward' ? 160 : 105;
-        allow = d <= maxD;
+      }
+      if (maxD < Infinity) {
+        const dx = camPos.x - item.x;
+        const dy = camPos.y - (item.y || 0.2);
+        const dz = camPos.z - item.z;
+        if (dx * dx + dy * dy + dz * dz > maxD * maxD) {
+          this._hideLabelItem(item);
+          continue;
+        }
       }
 
-      if (!allow) {
-        item.el.style.display = 'none';
+      const scr = this.worldToScreen3D(item.x, item.y || 0.2, item.z, this._scrOut);
+      if (!scr.visible) {
+        this._hideLabelItem(item);
         continue;
       }
 
+      const d = scr.distUnits;
       const closeStreetZoom = d <= 34;
       const yOff = item.type === 'poi' ? -3 : -8;
       const halfW = (item.approxW || 64) * 0.5;
@@ -4075,15 +4575,28 @@ export class RailwayScene {
       }
 
       if (collided) {
-        item.el.style.display = 'none';
+        this._hideLabelItem(item);
         continue;
       }
 
       placedBoxes.push({ x0, y0, x1, y1 });
-      item.el.style.display = '';
-      item.el.style.transform = `translate(-50%, -100%) translate(${scr.sx.toFixed(1)}px, ${y1.toFixed(1)}px)`;
+      if (!item._vis) {
+        item.el.style.display = '';
+        item._vis = true;
+      }
+      const qx = Math.round(scr.sx * 2) * 0.5;
+      const qy = Math.round(y1 * 2) * 0.5;
+      if (item._qx !== qx || item._qy !== qy) {
+        item.el.style.transform = `translate(-50%, -100%) translate(${qx.toFixed(1)}px, ${qy.toFixed(1)}px)`;
+        item._qx = qx;
+        item._qy = qy;
+      }
       if (item.type === 'line') {
-        item.el.classList.toggle('is-selected', item.lineId === this.selectedLineId);
+        const sel = item.lineId === this.selectedLineId;
+        if (item._sel !== sel) {
+          item.el.classList.toggle('is-selected', sel);
+          item._sel = sel;
+        }
       }
     }
   }
@@ -4121,7 +4634,6 @@ export class RailwayScene {
 
     if (fwd !== 0 || right !== 0) {
       if (this.followedTrainId) {
-        // Stay locked in tracking mode: WASD/Arrows orbit & tilt around the tracked train (never exit tracking)
         if (this.followMode === 'ride') {
           this.rideYawOffset = Math.max(-1.65, Math.min(1.65, this.rideYawOffset - right * rotSpeed));
           this.ridePitchOffset = Math.max(-0.55, Math.min(0.55, this.ridePitchOffset + fwd * tiltSpeed * 0.6));
@@ -4132,7 +4644,6 @@ export class RailwayScene {
       } else {
         const sinY = Math.sin(this.camYaw);
         const cosY = Math.cos(this.camYaw);
-        // Forward along camera heading is (-sinY, -cosY); right is (cosY, -sinY)
         const dx = (-sinY * fwd + cosY * right) * panSpeed;
         const dz = (-cosY * fwd - sinY * right) * panSpeed;
         const halfW = this._meshWUnits * 0.54;
@@ -4153,17 +4664,12 @@ export class RailwayScene {
     const dt = Math.min(0.05, this._clock.getDelta());
 
     this._stepKeyboardNavigation(dt);
-
-    // 1. Advance all trains FIRST so followed train's desiredTarget is current for THIS exact frame
     this._updateTrains(dt);
 
-    // Smoothly track local ground elevation under look-at pivot when not locked onto a train
     if (!this.followedTrainId && this.terrain) {
       this.desiredTarget.y = Math.max(0, this._sampleTerrainMeshY(this.desiredTarget.x, this.desiredTarget.z));
     }
 
-    // 2. Frame-rate-independent camera smoothing; lock 1:1 to followed train once fly-in completes
-    //    so variable dt NEVER causes forward-backward tracking jitter!
     const smoothAlpha = 1 - Math.exp(-14 * dt);
     if (this.followedTrainId && this.followMode === 'track') {
       if (this._followFlyIn) {
@@ -4193,21 +4699,26 @@ export class RailwayScene {
     this.camPitch += (this.desiredPitch - this.camPitch) * smoothAlpha;
     this.camYaw += (this.desiredYaw - this.camYaw) * smoothAlpha;
 
-    // 3. Sync camera AFTER train movement so train & camera move in lockstep on the same frame
     this._syncCameraTransform();
 
-    // Re-project followed train badge with the freshly synced camera matrix so the label never jitters
     if (this.followedTrainId && this.followMode === 'track') {
-      const ftv = this.trainVisuals.find(v => v.simTrain.id === this.followedTrainId);
-      if (ftv && ftv.badgeEl.style.display !== 'none') {
+      const ftv = this._trainVisualById.get(this.followedTrainId);
+      if (ftv && ftv._bVis) {
         const ftr = ftv.simTrain;
         const fScr = this.worldToScreen3D(
           ftr.headWorld.x,
           ftr.headWorld.y + (ftv._cachedCarW || 0.03) * 1.45,
-          ftr.headWorld.z
+          ftr.headWorld.z,
+          this._scrOut
         );
         if (fScr.visible) {
-          ftv.badgeEl.style.transform = `translate(-50%, -100%) translate(${fScr.sx.toFixed(1)}px, ${(fScr.sy - 6).toFixed(1)}px)`;
+          const qx = Math.round(fScr.sx * 2) * 0.5;
+          const qy = Math.round((fScr.sy - 6) * 2) * 0.5;
+          if (ftv._bQx !== qx || ftv._bQy !== qy) {
+            ftv.badgeEl.style.transform = `translate(-50%, -100%) translate(${qx.toFixed(1)}px, ${qy.toFixed(1)}px)`;
+            ftv._bQx = qx;
+            ftv._bQy = qy;
+          }
         }
       }
     }
@@ -4243,13 +4754,41 @@ export class RailwayScene {
     }
   }
 
+  /**
+   * Live rendering diagnostics (active draw calls, triangles, frustum-culled chunks & LOD distribution)
+   */
+  getPerfDiagnostics() {
+    const info = this.renderer?.info?.render || {};
+    let visibleChunks = 0;
+    let culledChunks = 0;
+    const lodCounts = [0, 0, 0];
+    for (let i = 0; i < this._worldChunks.length; i++) {
+      const ch = this._worldChunks[i];
+      if (!ch.root.visible) culledChunks++;
+      else {
+        visibleChunks++;
+        if (ch.currentLod >= 0 && ch.currentLod <= 2) lodCounts[ch.currentLod]++;
+      }
+    }
+    return {
+      drawCalls: info.calls ?? 0,
+      triangles: info.triangles ?? 0,
+      totalChunks: this._worldChunks.length,
+      visibleChunks,
+      culledChunks,
+      lod0Chunks: lodCounts[0],
+      lod1Chunks: lodCounts[1],
+      lod2Chunks: lodCounts[2],
+      farInstancedTrainCars: this._farTrainInstMesh?.count ?? 0
+    };
+  }
+
   _bindEvents() {
     const dom = this.renderer.domElement;
 
     window.addEventListener('resize', () => {
-      const w = this.container.clientWidth || window.innerWidth;
-      const h = Math.max(1, this.container.clientHeight || window.innerHeight);
-      this.renderer.setSize(w, h);
+      this._refreshViewportMetrics();
+      this.renderer.setSize(this._viewW, this._viewH);
       this._syncCameraTransform();
     });
 
@@ -4278,7 +4817,6 @@ export class RailwayScene {
       this._keysDown.clear();
     });
 
-    // Cursor-Anchored Google Earth Exponential 3D Wheel / Trackpad Zoom (or Cabin FOV in Ride Mode)
     dom.addEventListener(
       'wheel',
       e => {
@@ -4288,7 +4826,6 @@ export class RailwayScene {
           return;
         }
         if (e.ctrlKey) {
-          // Trackpad two-finger pinch zoom on macOS
           const factor = Math.exp(e.deltaY * 0.0085);
           this.zoomByFactor(factor, e.clientX, e.clientY);
         } else {
@@ -4299,7 +4836,6 @@ export class RailwayScene {
       { passive: false }
     );
 
-    // Double-Click Google Earth Smooth 3D Fly-To (never exits train tracking mode)
     dom.addEventListener('dblclick', e => {
       if (!this.terrain || this.interactionMode === 'add_station') return;
       if (this.followedTrainId) {
@@ -4319,6 +4855,7 @@ export class RailwayScene {
 
     dom.addEventListener('pointerdown', e => {
       if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
+      this._refreshViewportMetrics();
       this._dragStartClient = { x: e.clientX, y: e.clientY };
       this._dragPrevClient = { x: e.clientX, y: e.clientY };
 
@@ -4329,7 +4866,6 @@ export class RailwayScene {
         return;
       }
 
-      // While tracking a train, ANY mouse drag (left or right) orbits/tilts around the train instead of panning/exiting
       const isOrbitGesture = Boolean(this.followedTrainId) || e.button === 2 || e.button === 1 || e.altKey || e.ctrlKey || e.shiftKey;
       this._dragMode = isOrbitGesture ? 'orbit' : 'pan';
 
@@ -4355,7 +4891,6 @@ export class RailwayScene {
           this.rideYawOffset = Math.max(-1.65, Math.min(1.65, this.rideYawOffset - dxPx * 0.0045));
           this.ridePitchOffset = Math.max(-0.55, Math.min(0.55, this.ridePitchOffset - dyPx * 0.0038));
         } else if (this._dragMode === 'orbit') {
-          // Google Earth 3D Orbit & Tilt around current pivot (works even while following a train!)
           this.desiredYaw -= dxPx * 0.0062;
           this.desiredPitch = Math.max(
             this.minPitch,
@@ -4365,7 +4900,6 @@ export class RailwayScene {
             this.saved3DPitch = this.desiredPitch;
           }
         } else if (this._dragMode === 'pan' && !this.followedTrainId) {
-          // Exact 1:1 Ray-Plane Grab Pan so the grabbed terrain point stays locked under the cursor
           if (this._panAnchorWorld) {
             const curHit = this.screenToWorld3D(e.clientX, e.clientY, this._panPlaneY);
             const shiftX = this._panAnchorWorld.ux - curHit.ux;
@@ -4381,9 +4915,13 @@ export class RailwayScene {
             this._panAnchorWorld = this.screenToWorld3D(e.clientX, e.clientY, this._panPlaneY);
           }
         }
+        return;
       }
 
       if (this.terrain && this.callbacks.onHoverCoords) {
+        const now = performance.now();
+        if (now - this._lastHoverRaycastMs < 40) return;
+        this._lastHoverRaycastMs = now;
         const pt = this.screenToWorld3D(e.clientX, e.clientY);
         if (Math.abs(pt.wx) <= this.terrain.widthM * 0.5 && Math.abs(pt.wz) <= this.terrain.heightM * 0.5) {
           const elev = this.terrain.sampleElevationWorld(pt.wx, pt.wz);
@@ -4425,16 +4963,14 @@ export class RailwayScene {
         return;
       }
 
-      // Screen-space 3D picking for trains first, then railway corridors
-      const rect = dom.getBoundingClientRect();
-      const clickSx = e.clientX - rect.left;
-      const clickSy = e.clientY - rect.top;
+      const clickSx = e.clientX - this._canvasLeft;
+      const clickSy = e.clientY - this._canvasTop;
 
       let nearestTrain = null;
       let bestTrainPx = 18;
       for (const tv of this.trainVisuals) {
         const hw = tv.simTrain.headWorld;
-        const scr = this.worldToScreen3D(hw.x, hw.y, hw.z);
+        const scr = this.worldToScreen3D(hw.x, hw.y, hw.z, this._scrOut);
         if (!scr.visible) continue;
         const dPx = Math.hypot(scr.sx - clickSx, scr.sy - clickSy);
         if (dPx < bestTrainPx) {
@@ -4483,7 +5019,7 @@ export class RailwayScene {
 
   _disposeObject(obj) {
     for (const c of obj.children) this._disposeObject(c);
-    if (obj.userData?.sharedResources) return; // cached train geometry/material reused across rebuilds
+    if (obj.userData?.sharedResources) return;
     if (obj.geometry) obj.geometry.dispose();
     if (!obj.userData?.sharedMaterials && obj.material) {
       if (Array.isArray(obj.material)) obj.material.forEach(m => m.dispose());
