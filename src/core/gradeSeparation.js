@@ -236,10 +236,10 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
       }
     }
 
-    // Grade-smooth transitions (intercity viaduct ramp <= 24‰) while preserving flat station plateaus & water bridges
-    const maxSlope = Math.max(0.022, (line.trackSpec?.maxGradePermille || 18) / 1000 * 1.25);
+    // Taut, straight viaduct grade smoothing (28 passes) so elevated spans bridge cleanly across minor city dips
+    const maxSlope = Math.max(0.020, (line.trackSpec?.maxGradePermille || 18) / 1000 * 1.15);
     const y = new Float32Array(targetY);
-    for (let pass = 0; pass < 6; pass++) {
+    for (let pass = 0; pass < 28; pass++) {
       for (let i = 1; i < n - 1; i++) {
         if (origStruct[i] === 'tunnel' && stakes[i].terrainY - stakes[i].designY > 11.0) continue;
         const avg = y[i - 1] * 0.25 + y[i] * 0.5 + y[i + 1] * 0.25;
@@ -328,6 +328,46 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
         }
       }
     }
+
+    // Tension & straighten elevated urban loop viaducts across local terrain bumps (cyclic loop-aware smoothing)
+    if (code === 'urban_loop' && n >= 4) {
+      const isClosed = Boolean(ul.isLoop);
+      const minLoopY = new Float32Array(n);
+      const ly = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const s = stakes[i];
+        const rf = terrain.sampleRiverWorld(s.x, s.z);
+        const wc = s.terrainY < 0 ? 7.8 : rf > 0.34 ? s.terrainY + 6.5 : -Infinity;
+        minLoopY[i] = Math.max(wc, s.terrainY + 7.5);
+        ly[i] = s.designY;
+      }
+      const loopSlope = 0.022;
+      const tmpL = new Float32Array(n);
+      for (let pass = 0; pass < 32; pass++) {
+        for (let i = 0; i < n; i++) {
+          const prev = i > 0 ? i - 1 : (isClosed ? n - 2 : 0);
+          const next = i < n - 1 ? i + 1 : (isClosed ? 1 : n - 1);
+          tmpL[i] = Math.max(minLoopY[i], 0.25 * ly[prev] + 0.5 * ly[i] + 0.25 * ly[next]);
+        }
+        ly.set(tmpL);
+        for (let i = 1; i < n; i++) {
+          const ds = Math.max(1, stakes[i].distM - stakes[i - 1].distM);
+          if (ly[i] < ly[i - 1] - loopSlope * ds) ly[i] = ly[i - 1] - loopSlope * ds;
+        }
+        for (let i = n - 2; i >= 0; i--) {
+          const ds = Math.max(1, stakes[i + 1].distM - stakes[i].distM);
+          if (ly[i] < ly[i + 1] - loopSlope * ds) ly[i] = ly[i + 1] - loopSlope * ds;
+        }
+        if (isClosed) {
+          const seamY = Math.max(ly[0], ly[n - 1]);
+          ly[0] = seamY;
+          ly[n - 1] = seamY;
+        }
+      }
+      for (let i = 0; i < n; i++) {
+        stakes[i].designY = ly[i];
+      }
+    }
   }
 
   // =========================================================================
@@ -359,8 +399,8 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
       parentLineId: null,
       fromId: line.fromStation?.id || null,
       toId: line.toStation?.id || null,
-      maxRampSlope: 0.028,
-      rampHalfM: 320,
+      maxRampSlope: 0.024,
+      rampHalfM: 420,
       plateauHalfM: 90,
       stakes: line.stakes,
       bbox: computeBBox(line.stakes),
@@ -431,8 +471,8 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
       junctionZ: jz ?? ul.stakes[0]?.z ?? 0,
       fromId: null,
       toId: null,
-      maxRampSlope: 0.045,
-      rampHalfM: 220,
+      maxRampSlope: 0.032,
+      rampHalfM: 320,
       plateauHalfM: 100,
       stakes: ul.stakes,
       bbox: computeBBox(ul.stakes),
@@ -1177,7 +1217,7 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
         };
 
         enforceLiftRampGrades();
-        for (let pass = 0; pass < 3; pass++) {
+        for (let pass = 0; pass < 8; pass++) {
           for (let i = 1; i < nHi - 1; i++) {
             const avg = lift[i - 1] * 0.25 + lift[i] * 0.5 + lift[i + 1] * 0.25;
             lift[i] = Math.max(reqLift[i], avg);

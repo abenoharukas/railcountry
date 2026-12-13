@@ -632,6 +632,8 @@ export class TrainSimulator {
           speedKmh: cls.maxSpeedKmh * 0.65,
           targetSpeedKmh: cls.maxSpeedKmh,
           state: 'cruising',
+          inTunnel: code === 'metro_subway',
+          onBridge: isLoop,
           dwellTimer: 0,
           dwellIsTerminal: false,
           dwellStationName: '',
@@ -1166,7 +1168,8 @@ export class TrainSimulator {
         tr.state = 'braking';
         const allowedMps = Math.sqrt(Math.max(0, 2 * brakeMps2 * Math.max(0, remDistM)));
         const allowedKmh = allowedMps * 3.6;
-        signalTargetKmh = Math.min(signalTargetKmh, Math.max(6, allowedKmh));
+        const creepFloorKmh = remDistM < 22 ? (1.3 + (6.0 - 1.3) * Math.max(0, remDistM / 22)) : 6.0;
+        signalTargetKmh = Math.min(signalTargetKmh, Math.max(creepFloorKmh, allowedKmh));
         statusOverride = `${stopSt.name} ${isTerminalStop ? '终到进站' : '进站制动'}`;
       } else {
         tr.state = signalTargetKmh < 5 ? 'siding_wait' : 'cruising';
@@ -1377,7 +1380,8 @@ export class TrainSimulator {
     if (remDistM <= neededBrakeDistM) {
       tr.state = 'braking';
       const allowedMps = Math.sqrt(Math.max(0, 2 * brakeMps2 * Math.max(0, remDistM)));
-      targetKmh = Math.min(targetKmh, Math.max(5, allowedMps * 3.6));
+      const creepFloorKmh = remDistM < 18 ? (1.2 + (5.0 - 1.2) * Math.max(0, remDistM / 18)) : 5.0;
+      targetKmh = Math.min(targetKmh, Math.max(creepFloorKmh, allowedMps * 3.6));
       tr.statusText = `进站 ${targetStop.name}`;
     } else if (headwayWait) {
       tr.state = 'siding_wait';
@@ -1387,6 +1391,7 @@ export class TrainSimulator {
       tr.statusText = `开往 ${targetStop.name}`;
     }
 
+    tr.targetSpeedKmh = targetKmh;
     if (tr.speedKmh < targetKmh) {
       tr.speedKmh = Math.min(targetKmh, tr.speedKmh + tr.cls.accelKmhPerSec * simDt);
     } else if (tr.speedKmh > targetKmh) {
@@ -1398,7 +1403,11 @@ export class TrainSimulator {
       tr.centerS = targetStop.distM;
       tr.posM = tr.centerS;
       tr.speedKmh = 0;
+      tr.targetSpeedKmh = 0;
       tr.state = 'dwelling';
+      const stSample = this.sampleStake(uLine.stakes, tr.centerS);
+      tr.inTunnel = stSample.struct === 'tunnel';
+      tr.onBridge = Boolean(tr.isLoop || stSample.struct === 'bridge');
       tr.dwellStationName = targetStop.name;
       tr.dwellIsTerminal = !tr.isLoop && (tr.nextStopIdx === 0 || tr.nextStopIdx === stops.length - 1);
       tr.dwellTimer = tr.dwellIsTerminal ? 32 : 18;
@@ -1418,6 +1427,9 @@ export class TrainSimulator {
       tr.centerS = Math.max(0, Math.min(totalM, tr.centerS));
     }
     tr.posM = tr.centerS;
+    const uStake = this.sampleStake(uLine.stakes, tr.centerS);
+    tr.inTunnel = uStake.struct === 'tunnel';
+    tr.onBridge = Boolean(tr.isLoop || uStake.struct === 'bridge');
     tr.nextStationName = targetStop.name;
     tr.nextStationDistM = calcUrbanStopDist(tr.centerS, targetStop, tr.routeDir);
   }

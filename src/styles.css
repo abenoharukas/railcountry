@@ -1234,6 +1234,32 @@ input[type="range"] {
   border-color: rgba(217, 56, 41, 0.65);
 }
 
+.hud-actions .hud-sound-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: rgba(255, 255, 255, 0.11);
+  color: #e9e4d8;
+  border-color: rgba(255, 255, 255, 0.24);
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-actions .hud-sound-btn.active {
+  background: rgba(46, 125, 91, 0.42);
+  border-color: rgba(110, 220, 168, 0.65);
+  color: #eafff3;
+}
+
+.hud-seat-group .hud-depart-btn {
+  background: rgba(242, 183, 5, 0.22);
+  border-color: rgba(255, 209, 92, 0.6);
+  color: #ffe38f;
+}
+
+.hud-seat-group .hud-depart-btn:hover {
+  background: rgba(242, 183, 5, 0.38);
+}
+
 .train-card-actions {
   display: inline-flex;
   align-items: center;

@@ -269,6 +269,18 @@ class RailCountryApp {
     document.getElementById('btn-hud-reset-look')?.addEventListener('click', () => {
       this.scene.resetRideLook();
     });
+    document.getElementById('btn-hud-depart')?.addEventListener('click', () => {
+      this.scene.triggerFollowedTrainDeparture();
+    });
+    const btnSound = document.getElementById('btn-hud-sound');
+    if (btnSound) {
+      btnSound.addEventListener('click', () => {
+        const on = this.scene.soundEngine?.toggleEnabled() ?? false;
+        btnSound.classList.toggle('active', on);
+        const lbl = document.getElementById('hud-sound-label');
+        if (lbl) lbl.textContent = on ? '阿尔斯通牵引音' : '静音';
+      });
+    }
 
     // Right Panel Tabs (Lines vs Live Trains)
     const tabToggle = document.getElementById('right-tab-toggle');
@@ -571,6 +583,14 @@ class RailCountryApp {
     }
     const sel = document.getElementById('hud-train-select');
     if (sel && sel.value !== tr.id) sel.value = tr.id;
+
+    const se = this.scene.soundEngine;
+    const soundLbl = document.getElementById('hud-sound-label');
+    const soundBtn = document.getElementById('btn-hud-sound');
+    if (se && soundLbl && soundBtn) {
+      soundBtn.classList.toggle('active', se.enabled);
+      soundLbl.textContent = se.enabled ? (se.currentStageLabel || '阿尔斯通牵引音') : '静音';
+    }
   }
 
   _refreshLiveTrainTelemetry() {

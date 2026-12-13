@@ -33,6 +33,7 @@ import {
 } from './tunnelModels.js';
 import { WeatherSky, WEATHER_PRESETS } from './weatherSky.js';
 import { createCanopyMaterials, buildPlatformCanopyGroup } from './stationCanopies.js';
+import { TrainSoundEngine } from '../audio/TrainSoundEngine.js';
 import {
   TrainSimulator,
   THROAT_XOVER_START_M,
@@ -305,8 +306,9 @@ export class RailwayScene {
     this.isConstructing = false;
     this.activeBuildLineIdx = -1;
 
-    // Physics-based train simulator & Far-LOD Fleet InstancedMesh
+    // Physics-based train simulator, Onboard Alstom VVVF Sound Engine & Far-LOD Fleet InstancedMesh
     this.trainSim = new TrainSimulator();
+    this.soundEngine = new TrainSoundEngine();
     this.trainVisuals = [];
     this._trainVisualById = new Map();
     this._farTrainInstMesh = null;
@@ -1124,6 +1126,9 @@ export class RailwayScene {
       this.trainTrailGroup.visible = false;
     }
 
+    if (found) {
+      this.soundEngine?.unlock();
+    }
     this._syncFollowedTrainDetail();
 
     if (this.callbacks.onSelectTrain) {
@@ -1216,6 +1221,7 @@ export class RailwayScene {
     if (!found) return;
 
     if (mode === 'ride') {
+      this.soundEngine?.unlock();
       this._seedRideCameraFromTrain(found);
       this.rideYawOffset = 0;
       this.ridePitchOffset = -0.03;
@@ -1256,6 +1262,27 @@ export class RailwayScene {
     this.rideYawOffset = 0;
     this.ridePitchOffset = this.rideSeat === 'front' ? -0.03 : -0.04;
     this.rideFovDeg = 52;
+  }
+
+  /**
+   * Initiates a realistic standstill pneumatic brake-release & Alstom ONIX IGBT-VVVF traction departure
+   * on the currently followed train so the rider can experience the full 0 -> cruise inverter scale anytime.
+   */
+  triggerFollowedTrainDeparture() {
+    if (!this.followedTrainId) return false;
+    const tr = this._trainVisualById.get(this.followedTrainId)?.simTrain;
+    if (!tr) return false;
+    this.soundEngine?.unlock();
+    if (tr.state === 'dwelling') {
+      tr.dwellTimer = 0.05;
+    } else {
+      tr.speedKmh = 0.35;
+      if (tr.state === 'braking' && (tr.nextStationDistM || 999) > 160) {
+        tr.state = 'cruising';
+      }
+    }
+    this.soundEngine?.triggerPneumaticRelease();
+    return true;
   }
 
   _seedRideCameraFromTrain(simTrain) {
@@ -1540,7 +1567,7 @@ export class RailwayScene {
       const terrY = this._sampleTerrainMeshY(cx, cz);
       const rawDesignY = Number.isFinite(s.designY) ? this.elevToY(s.designY) : terrY + 0.018;
       if (elevMode === 'viaduct' || s.struct === 'bridge') {
-        ys[i] = Math.max(rawDesignY, Math.max(0, terrY) + 0.068);
+        ys[i] = Math.max(rawDesignY, Math.max(0, terrY) + 0.048);
       } else if (s.struct === 'tunnel') {
         ys[i] = Math.min(rawDesignY, terrY - 0.035);
       } else {
@@ -1578,13 +1605,14 @@ export class RailwayScene {
     }
 
     const tmp = new Float32Array(n);
-    for (let pass = 0; pass < 8; pass++) {
+    for (let pass = 0; pass < 10; pass++) {
       tmp[0] = ys[0];
       tmp[n - 1] = ys[n - 1];
       for (let i = 1; i < n - 1; i++) {
+        const isViaductStake = elevMode === 'viaduct' || stakes[i].struct === 'bridge';
         if (isFlatZone[i]) {
           tmp[i] = ys[i];
-        } else if (pass < 3 || isPortalZone[i]) {
+        } else if (pass < 4 || isViaductStake || isPortalZone[i]) {
           tmp[i] = 0.25 * ys[i - 1] + 0.5 * ys[i] + 0.25 * ys[i + 1];
         } else {
           tmp[i] = ys[i];
@@ -2653,47 +2681,194 @@ export class RailwayScene {
     return kept;
   }
 
+  /**
+   * Hard-edged Japanese PC box-girder viaduct & vertical parapet side-wall builder.
+   * Every planar face owns unshared vertices with exact orthogonal flat normals
+   * (vertical side walls have ny === 0; horizontal decks/copings/soffits have nx === nz === 0),
+   * completely eliminating smooth cylinder-like shading across viaduct side walls.
+   */
   _build3DViaductGirderMesh(stakes, i0, i1, halfDeckW, deckThick, elevMode = 'viaduct', colorHex = 0xd6dce2, yLift = 0.0195, groundEmbed = false) {
     const positions = [];
     const normals = [];
     const indices = [];
 
-    for (let i = i0; i <= i1; i++) {
-      const s = stakes[i];
-      const cx = s.x * WORLD_SCALE;
-      const cz = s.z * WORLD_SCALE;
-      const topY = this._stake3DY(s, yLift, elevMode);
-      let botY = topY - deckThick;
-      if (groundEmbed) {
-        const terrL = this._sampleTerrainMeshY(cx - (-s.tz) * halfDeckW, cz - s.tx * halfDeckW);
-        const terrR = this._sampleTerrainMeshY(cx + (-s.tz) * halfDeckW, cz + s.tx * halfDeckW);
+    const pushV = (px, py, pz, vx, vy, vz) => {
+      const idx = positions.length / 3;
+      positions.push(px, py, pz);
+      normals.push(vx, vy, vz);
+      return idx;
+    };
+
+    if (groundEmbed) {
+      // Crisp hard-edged rectangular prism for ground-embedded station platforms & throat embankments (6 unshared verts/ring)
+      let prevBase = -1;
+      for (let i = i0; i <= i1; i++) {
+        const s = stakes[i];
+        const cx = s.x * WORLD_SCALE;
+        const cz = s.z * WORLD_SCALE;
+        const tLen = Math.hypot(s.tx, s.tz) || 1;
+        const tx = s.tx / tLen;
+        const tz = s.tz / tLen;
+        const nx = -tz;
+        const nz = tx;
+
+        const topY = this._stake3DY(s, yLift, elevMode);
+        const terrL = this._sampleTerrainMeshY(cx - nx * halfDeckW, cz - nz * halfDeckW);
+        const terrR = this._sampleTerrainMeshY(cx + nx * halfDeckW, cz + nz * halfDeckW);
         const terrC = this._sampleTerrainMeshY(cx, cz);
-        botY = Math.min(botY, Math.min(terrL, terrR, terrC) - 0.025);
+        const botY = Math.min(topY - deckThick, Math.min(terrL, terrR, terrC) - 0.025);
+
+        const lx = cx - nx * halfDeckW;
+        const lz = cz - nz * halfDeckW;
+        const rx = cx + nx * halfDeckW;
+        const rz = cz + nz * halfDeckW;
+
+        const ringBase = positions.length / 3;
+        // 0,1: Top flat deck (+Up)
+        pushV(lx, topY, lz, 0, 1, 0);
+        pushV(rx, topY, rz, 0, 1, 0);
+        // 2,3: Left plumb side wall (-N)
+        pushV(lx, topY, lz, -nx, 0, -nz);
+        pushV(lx, botY, lz, -nx, 0, -nz);
+        // 4,5: Right plumb side wall (+N)
+        pushV(rx, topY, rz, nx, 0, nz);
+        pushV(rx, botY, rz, nx, 0, nz);
+
+        if (prevBase >= 0) {
+          const b = prevBase;
+          const nb = ringBase;
+          // Top deck (+Up)
+          indices.push(b + 0, b + 1, nb + 1, b + 0, nb + 1, nb + 0);
+          // Left wall (-N)
+          indices.push(b + 2, nb + 2, nb + 3, b + 2, nb + 3, b + 3);
+          // Right wall (+N)
+          indices.push(b + 4, b + 5, nb + 5, b + 4, nb + 5, nb + 4);
+        }
+        prevBase = ringBase;
+
+        if (i === i0 || i === i1) {
+          const sign = i === i0 ? -1 : 1;
+          const c0 = pushV(lx, topY, lz, tx * sign, 0, tz * sign);
+          const c1 = pushV(rx, topY, rz, tx * sign, 0, tz * sign);
+          const c2 = pushV(lx, botY, lz, tx * sign, 0, tz * sign);
+          const c3 = pushV(rx, botY, rz, tx * sign, 0, tz * sign);
+          if (sign < 0) indices.push(c0, c2, c3, c0, c3, c1);
+          else indices.push(c0, c1, c3, c0, c3, c2);
+        }
       }
-      const nx = -s.tz;
-      const nz = s.tx;
+    } else {
+      // Authentic Japanese Elevated Railway Viaduct: razor-straight vertical side parapet walls,
+      // flat parapet coping tops, flat inner track deck, cantilever slab overhang & recessed box-girder web.
+      const outerW = halfDeckW;
+      const wallThick = Math.min(0.0072, halfDeckW * 0.125);
+      const innerW = Math.max(halfDeckW * 0.76, halfDeckW - wallThick);
+      const webW = halfDeckW * 0.70;
+      const parapetH = Math.min(0.0108, deckThick * 0.31);
+      const fasciaDrop = deckThick * 0.52;
+      const STRIDE = 20;
+      let ringBase = 0;
+      let prevBase = -1;
 
-      const lx = cx - nx * halfDeckW;
-      const lz = cz - nz * halfDeckW;
-      const rx = cx + nx * halfDeckW;
-      const rz = cz + nz * halfDeckW;
+      for (let i = i0; i <= i1; i++) {
+        const s = stakes[i];
+        const cx = s.x * WORLD_SCALE;
+        const cz = s.z * WORLD_SCALE;
+        const tLen = Math.hypot(s.tx, s.tz) || 1;
+        const tx = s.tx / tLen;
+        const tz = s.tz / tLen;
+        const nx = -tz;
+        const nz = tx;
 
-      positions.push(lx, topY, lz, rx, topY, rz, lx, botY, lz, rx, botY, rz);
-      normals.push(
-        -nx * 0.35, 0.94, -nz * 0.35,
-        nx * 0.35, 0.94, nz * 0.35,
-        -nx * 0.85, -0.52, -nz * 0.85,
-        nx * 0.85, -0.52, nz * 0.85
-      );
+        const topY = this._stake3DY(s, yLift, elevMode);
+        const parY = topY + parapetH;
+        const fasY = topY - fasciaDrop;
+        const botY = topY - deckThick;
 
-      if (i < i1) {
-        const b = (i - i0) * 4;
-        const n = b + 4;
-        indices.push(b, b + 1, n, b + 1, n + 1, n);
-        indices.push(b, n, b + 2, n, n + 2, b + 2);
-        indices.push(b + 1, b + 3, n + 1, b + 3, n + 3, n + 1);
-        indices.push(b + 2, n + 2, b + 3, b + 3, n + 2, n + 3);
+        const olx = cx - nx * outerW, olz = cz - nz * outerW;
+        const ilx = cx - nx * innerW, ilz = cz - nz * innerW;
+        const wlx = cx - nx * webW,   wlz = cz - nz * webW;
+        const wrx = cx + nx * webW,   wrz = cz + nz * webW;
+        const irx = cx + nx * innerW, irz = cz + nz * innerW;
+        const orx = cx + nx * outerW, orz = cz + nz * outerW;
+
+        ringBase = positions.length / 3;
+        // 0,1: Outer Left Vertical Parapet & Fascia Side Wall (-N)
+        pushV(olx, parY, olz, -nx, 0, -nz);
+        pushV(olx, fasY, olz, -nx, 0, -nz);
+        // 2,3: Outer Right Vertical Parapet & Fascia Side Wall (+N)
+        pushV(orx, parY, orz, nx, 0, nz);
+        pushV(orx, fasY, orz, nx, 0, nz);
+        // 4,5: Left Parapet Flat Coping Top (+Up)
+        pushV(olx, parY, olz, 0, 1, 0);
+        pushV(ilx, parY, ilz, 0, 1, 0);
+        // 6,7: Right Parapet Flat Coping Top (+Up)
+        pushV(irx, parY, irz, 0, 1, 0);
+        pushV(orx, parY, orz, 0, 1, 0);
+        // 8,9: Left Inner Parapet Wall (+N)
+        pushV(ilx, parY, ilz, nx, 0, nz);
+        pushV(ilx, topY, ilz, nx, 0, nz);
+        // 10,11: Right Inner Parapet Wall (-N)
+        pushV(irx, parY, irz, -nx, 0, -nz);
+        pushV(irx, topY, irz, -nx, 0, -nz);
+        // 12,13: Flat Trackbed Slab Top (+Up)
+        pushV(ilx, topY, ilz, 0, 1, 0);
+        pushV(irx, topY, irz, 0, 1, 0);
+        // 14,15: Left & Right Cantilever Overhang Undersides + Girder Bottom Soffit (-Up)
+        pushV(olx, fasY, olz, 0, -1, 0);
+        pushV(wlx, fasY, wlz, 0, -1, 0);
+        // 16,17: Right Cantilever Overhang Underside (-Up)
+        pushV(wrx, fasY, wrz, 0, -1, 0);
+        pushV(orx, fasY, orz, 0, -1, 0);
+        // 18,19: Recessed Box-Girder Webs (-N on left, +N on right) & Bottom Soffit (-Up) -> 4 more verts -> STRIDE=24
+        pushV(wlx, fasY, wlz, -nx, 0, -nz);
+        pushV(wlx, botY, wlz, -nx, 0, -nz);
+        pushV(wrx, fasY, wrz, nx, 0, nz);
+        pushV(wrx, botY, wrz, nx, 0, nz);
+        pushV(wlx, botY, wlz, 0, -1, 0);
+        pushV(wrx, botY, wrz, 0, -1, 0);
+
+        if (prevBase >= 0) {
+          const b = prevBase;
+          const nb = ringBase;
+          // -N faces (Outer Left Wall [0,1], Right Inner Parapet [10,11], Left Girder Web [18,19])
+          indices.push(b + 0, nb + 0, nb + 1, b + 0, nb + 1, b + 1);
+          indices.push(b + 10, nb + 10, nb + 11, b + 10, nb + 11, b + 11);
+          indices.push(b + 18, nb + 18, nb + 19, b + 18, nb + 19, b + 19);
+          // +N faces (Outer Right Wall [2,3], Left Inner Parapet [8,9], Right Girder Web [20,21])
+          indices.push(b + 2, b + 3, nb + 3, b + 2, nb + 3, nb + 2);
+          indices.push(b + 8, b + 9, nb + 9, b + 8, nb + 9, nb + 8);
+          indices.push(b + 20, b + 21, nb + 21, b + 20, nb + 21, nb + 20);
+          // +Up faces (Left Coping [4,5], Right Coping [6,7], Track Deck [12,13])
+          indices.push(b + 4, b + 5, nb + 5, b + 4, nb + 5, nb + 4);
+          indices.push(b + 6, b + 7, nb + 7, b + 6, nb + 7, nb + 6);
+          indices.push(b + 12, b + 13, nb + 13, b + 12, nb + 13, nb + 12);
+          // -Up faces (Left Overhang [14,15], Right Overhang [16,17], Bottom Soffit [22,23])
+          indices.push(b + 14, nb + 14, nb + 15, b + 14, nb + 15, b + 15);
+          indices.push(b + 16, nb + 16, nb + 17, b + 16, nb + 17, b + 17);
+          indices.push(b + 22, nb + 22, nb + 23, b + 22, nb + 23, b + 23);
+        }
+        prevBase = ringBase;
+
+        if ((i === i0 || i === i1) && !(i0 === 0 && i1 === stakes.length - 1 && Math.hypot(stakes[i0].x - stakes[i1].x, stakes[i0].z - stakes[i1].z) < 2.0)) {
+          const sign = i === i0 ? -1 : 1;
+          const enx = tx * sign;
+          const enz = tz * sign;
+          const e0 = pushV(olx, topY, olz, enx, 0, enz);
+          const e1 = pushV(orx, topY, orz, enx, 0, enz);
+          const e2 = pushV(olx, fasY, olz, enx, 0, enz);
+          const e3 = pushV(orx, fasY, orz, enx, 0, enz);
+          const e4 = pushV(wlx, fasY, wlz, enx, 0, enz);
+          const e5 = pushV(wrx, fasY, wrz, enx, 0, enz);
+          const e6 = pushV(wlx, botY, wlz, enx, 0, enz);
+          const e7 = pushV(wrx, botY, wrz, enx, 0, enz);
+          if (sign < 0) {
+            indices.push(e0, e2, e3, e0, e3, e1, e4, e6, e7, e4, e7, e5);
+          } else {
+            indices.push(e0, e1, e3, e0, e3, e2, e4, e5, e7, e4, e7, e6);
+          }
+        }
       }
+      void STRIDE;
     }
 
     const geo = new THREE.BufferGeometry();
@@ -3994,7 +4169,7 @@ export class RailwayScene {
       const maxL = lanes[lanes.length - 1];
 
       if (isLoop) {
-        const girder = this._build3DViaductGirderMesh(stakes, 0, stakes.length - 1, 0.050, 0.026, 'viaduct', 0xd3dae0, 0.0172);
+        const girder = this._build3DViaductGirderMesh(stakes, 0, stakes.length - 1, 0.054, 0.028, 'viaduct', 0xd3dae0, 0.0172);
         this.structureGroup.add(girder.mesh);
 
         let lastLoopPierM = -Infinity;
@@ -4004,7 +4179,7 @@ export class RailwayScene {
           lastLoopPierM = ps.distM;
           const ux = ps.x * WORLD_SCALE;
           const uz = ps.z * WORLD_SCALE;
-          const yTop = this._stake3DY(ps, 0.0172, 'viaduct') - 0.022;
+          const yTop = this._stake3DY(ps, 0.0172, 'viaduct') - 0.024;
           const yBot = this._sampleTerrainMeshY(ux, uz) - 0.04;
           if (yTop - yBot > 0.03) {
             allPiers.push({
@@ -4020,7 +4195,7 @@ export class RailwayScene {
           }
         }
       } else {
-        const uDeckHalfW = uLine.trackCount >= 2 ? 0.048 : 0.032;
+        const uDeckHalfW = uLine.trackCount >= 2 ? 0.054 : 0.036;
         let spanStart = -1;
         for (let si = 0; si <= stakes.length; si++) {
           const isBr = si < stakes.length && stakes[si].struct === 'bridge';
@@ -4030,7 +4205,7 @@ export class RailwayScene {
             const i0 = Math.max(0, spanStart - 1);
             const i1 = Math.min(stakes.length - 1, si);
             if (i1 > i0) {
-              const girder = this._build3DViaductGirderMesh(stakes, i0, i1, uDeckHalfW, 0.024, 'auto', 0xd5dce2, 0.0172);
+              const girder = this._build3DViaductGirderMesh(stakes, i0, i1, uDeckHalfW, 0.026, 'auto', 0xd5dce2, 0.0172);
               this.structureGroup.add(girder.mesh);
             }
             let lastBrPierM = -Infinity;
@@ -4669,6 +4844,9 @@ export class RailwayScene {
           }
         }
       }
+      this.soundEngine?.update(dt, followed || null, this.followMode, this.trainSim.simTimeMultiplier);
+    } else {
+      this.soundEngine?.update(dt, null, this.followMode, this.trainSim.simTimeMultiplier);
     }
   }
 
