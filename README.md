@@ -1,51 +1,110 @@
-# RailCountry
+# RailCountry · 铁道国土沙盘
 
-3D procedural Japanese-style railway & urban auto-planning sandbox with Google Earth navigation, built with Vite and Three.js. Generates bay, strait, and mountain-valley 3D terrains, solves civil-engineering intercity alignments and intra-city/coastal transit networks, builds polycentric 1km 3-ring 3D TOD cities, and simulates live 3D multi-corridor trains across viaducts and mountain tunnels.
+**一个自动程序化生成城市与铁道规划的三维沙盘：给定一颗随机种子，程序自己长出海湾、山脉、河流、城镇群、城际铁路、市内地铁/电车、公路网和成片街区——先有铁道，再围绕车站长出城市。**
 
-![RailCountry screenshot](docs/screenshot.png)
+基于 Vite（前端构建工具）和 Three.js（浏览器三维渲染库），全部地形、路网、城市与列车都在浏览器里实时计算和绘制，没有手工摆放的模型或预先画好的地图。
 
-## Quick Start
+![RailCountry 广域规划总览](docs/network-overview.png)
+
+*图 1：同一颗种子自动生成的广域城镇群、铁道干线/支线、海岸观光线与街区路网。彩色线是不同等级的铁路，细密灰线是由路网分割出的街道，成片建筑围绕车站密集生长。*
+
+## 核心：自动规划出来的不只是铁路
+
+这个项目想展示的是一条完整的“**地形 → 城镇 → 铁道 → 城市**”自动生成链，而不是一条孤立的铁路模型：
+
+1. **程序化地形**：自动生成海湾、海峡、山地河谷、海岸线、河网与可建地坡度，决定哪些地方能建城、哪里必须架桥或打隧道。
+2. **程序化城镇与客流**：按地形自动放置城镇；城镇人口产生起点—终点出行需求（OD，Origin-Destination，也就是“谁要从哪里去哪里”的客流矩阵）。
+3. **自动铁道选线**：先按最小生成树（MST，Minimum Spanning Tree，用最少里程把所有城镇连成一张网）确定骨架，再给主干加捷径直通线；随后用带代价估计的寻路算法（A*）避开高山、陡坡、海湾和既有街区，自动算出平面线形、纵断面、桥隧方案和单线/复线/复复线（复复线＝双向四线）等级。
+4. **自动市内轨道**：在每个城市里自动规划环状本线、地铁本线、横贯本线、海岸观光本线和有轨电车/电铁；线路在这些城市之间相交时自动生成换乘枢纽（◎）和 2–5 站的短支线。
+5. **铁道驱动的城市发展**：车站周围自动生成约 1 公里半径、三圈层结构的公共交通导向开发区（TOD，Transit-Oriented Development，就是“围着车站高密度开发”）：核心圈是高层商业/办公楼，中圈是公寓板楼，外圈是独栋住宅；越靠近车站、线路等级越高，建筑越密。
+6. **道路、铁路与建筑互相让位**：统一占用网格先保证站前广场、铁道、高架桥和山体隧道，再自动切分街道、巷子、高速公路和街角地块；道路与铁路相交时自动做立体交叉或垂直踏切（平交道口），建筑自动避开轨道、道路、河道与公园。
+7. **实时运行与观察**：城际特快、城际普通、市内环线/地铁/电车、海岸观光列车和货运列车按真实比例车长在线路上运行；可以在地图上自由飞行，也可以切到“空中追踪”或坐进车厢看城市从窗外掠过。
+
+![城市近景与高架铁路](docs/screenshot.png)
+
+*图 2：程序自动生成的三维街区、高架桥、河网与运行中的列车。建筑不是贴图，而是按地块和 TOD 圈层生成的实体体量；轨道有真实高架梁、隧道洞口和接触网。*
+
+## 截图：追踪视角与车内视角
+
+| 空中追踪：镜头跟着列车穿过高层 TOD 核心 | 车内游览：从左窗回望车厢纵深与驾驶室方向 |
+| --- | --- |
+| ![空中追踪列车](docs/aerial-tracking.png) | ![车内游览视角](docs/cabin.png) |
+
+- **图 3（左）**：点击“追踪列车”后进入空中追踪视角，镜头持续跟随选中的列车，屏幕上的信息叠加层（HUD，Heads-Up Display，画面上方的半透明信息条）实时显示车次、编组、速度、下一站和剩余里程。图中是一列正在环状高架线上穿过城市高层核心的市内电车。
+- **图 4（右）**：切到“车内游览”并选左窗/右窗后，镜头会转向驾驶室方向，能看到座椅、过道、扶手、车窗框、车顶灯带和前方车厢纵深；窗外是正在掠过的城市街道、独栋住宅与远处天际线。
+
+## 快速开始
 
 ```bash
 npm install
-npm run dev      # Start Vite dev server
-npm run build    # Production bundle in dist/
+npm run dev      # 启动 Vite 开发服务器
+npm run build    # 生成生产包到 dist/
 ```
 
-## Architecture
+打开开发服务器地址后，左侧“世界参数”可以改：
 
-| Module | Responsibility |
+- 区域幅面与构造地貌（海湾山地 / 海峡盆地 / 半岛山脉）
+- 随机种子（同一颗种子生成同一个世界）
+- 城镇数量、山地起伏强度
+- 铁道等级策略（自动分级 / 单线 / 复线 / 复复线）
+- 路网连通密度、桥隧偏好
+- 点击地图手动加一座城，程序会重新自动选线并重排街区
+
+## 自动规划与渲染规则
+
+### 城际铁路（`src/core/planner.js`）
+
+- **复复线（双向四线）**：最大坡度 14‰，最小曲线半径 1400 m，运营速度 200 km/h；内线为特快递线。
+- **复线（双向双线）**：最大坡度 18‰，最小曲线半径 950 m，运营速度 160 km/h。
+- **单线**：最大坡度 25‰，最小曲线半径 520 m，运营速度 100 km/h，带会让侧线。
+- 自动决定高架桥、山体隧道和路堑；平面线形会自动做曲率松弛，避免生硬的折线。
+
+### 市内、海岸与支线轨道（`src/core/metro.js`）
+
+- 环状本线、地铁本线、横贯本线、海岸观光本线和电铁本线保证 15–22 个站；中间换乘站（◎）自动长出 2–5 站的短支线。
+- 市内与市内、市内与城际的交叉点在可建地自动合并为换乘枢纽。
+- 市内地铁在核心区转入地下并生成地下站厅/出入口；高架段使用梁式高架桥。
+
+### 街区、道路与 TOD（`src/core/urban.js`、`src/core/gradeSeparation.js`、`src/core/roadGraph.js`）
+
+- 全局占位网格统一管理车站、站前广场、铁道、公路、街道、巷子、建筑、公园和行道树，避免互相穿插。
+- 车站周边 1 km 三圈层 TOD：高层商业/办公核心 → 公寓板楼 → 独栋住宅；城区密度随人口和站点等级变化。
+- 道路与铁路自动立体分离或生成垂直踏切；公路网连接城镇并自动避让地形与轨道。
+- 所有露天轨道、街道、河流和建筑都按地形三角面精确贴合，减少“穿地/悬空”。
+
+### 三维渲染与仿真（`src/scene/`、`src/core/trains.js`）
+
+- 车辆为程序化建模的真实比例车体：城际特快 8 节、城际普通 6 节、单线 4 节、市内 5–6 节、货车 10 节等，车长与站台/侧线长度匹配。
+- 城际列车有越行待避、会让、进站制动与折返；市内与海岸线路有独立编组和闭塞。
+- 24 小时昼夜循环与天气系统、夜间城市灯光与窗户灯光、雨雪雾、三维渐变天空。
+- 高架桥为带箱梁侧壁的三维结构，隧道有洞口门架与地下导轨；接触网、站台雨棚、树木和建筑使用实例化渲染。
+- 支持类似 Google Earth 的球面地面枢轴相机：左键拖拽平移，右键/中键或 `Option`/`Shift`/`Ctrl` + 拖拽旋转俯仰，滚轮缩放，双击飞行，键盘 `WASD`/方向键飞行，`Q`/`E` 旋转，`R`/`F` 俯仰，`Esc` 退出追踪。
+
+## 模块结构
+
+| 模块 | 负责什么 |
 | --- | --- |
-| `src/core/terrain.js` | Procedural 3D heightfield (`bay_mountain`, `strait_basin`, `peninsula_range`), river network, coastlines, and fictional Japanese-style settlement placement. |
-| `src/core/planner.js` | Gravity-model OD demand, MST + trunk shortcut topology, 16-direction cost-minimizing A*, biharmonic curvature relaxation, and vertical bridge/tunnel profiles. |
-| `src/core/metro.js` | Elevated urban loops, subways, crosstown lines, streetcars, and shoreline-hugging coastal scenic lines (`15–22` trunk stops + `2–5` stop short branches), geometric crossing transfer hubs (`◎`), and `2.4 km` suburban commuter towns. |
-| `src/core/urban.js` | Unified world occupancy grid, station forecourts, intercity highways, perpendicular `>= 52°` rail level crossings (`踏切`), street/alley subdivision, and 1km 3-ring 3D TOD volumes (high-rise commercial/office core → apartment slabs → detached houses). |
-| `src/core/trains.js` | Through-running `G`/`D`/`H`/`S` intercity trains (express overtaking at `2.4 km` towns), `Y`/`M`/`T` urban fleets, and `C` coastal scenic consists with 3D grade pitch. |
-| `src/scene/RailwayScene.js` | 3D Three.js renderer with Google Earth spherical ground-pivot camera, barycentric terrain draping, instanced 3D buildings/trees/piers/tunnel portals, box-girder viaducts, per-vertex perspective zoom-adaptive rails, and 3D train chase cam. |
-| `src/ui/ElevationChart.js` | Longitudinal elevation & grade profile chart for selected intercity corridors. |
+| `src/core/terrain.js` | 程序化三维地形（海湾山地、海峡盆地、半岛山脉）、河流、海岸线与虚构日式城镇选址。 |
+| `src/core/planner.js` | 客流需求（OD）、最小生成树（MST）骨架与干线捷径、16 方向代价寻路（A*）、曲率松弛、桥隧纵断面。 |
+| `src/core/metro.js` | 市内高架环线、地下铁、横贯线、有轨电车与海岸观光线的自动布线、换乘枢纽和支线。 |
+| `src/core/urban.js` | 占位网格、站前广场、高速公路、踏切、街巷切分与 1 km 三圈层 TOD 建筑体量。 |
+| `src/core/gradeSeparation.js` | 城市轨交与城际铁路、道路的立体交叉/高架/地下处理。 |
+| `src/core/roadGraph.js` | 公路网拓扑与街区道路连接。 |
+| `src/core/trains.js` | 列车时刻、区间闭塞、进站制动、越行会让、车辆运动与视角锚点。 |
+| `src/core/vegetation.js` | 森林、行道树和城区公园树木分布。 |
+| `src/scene/RailwayScene.js` | 三维场景、相机、地形贴合、轨道/桥梁/隧道/建筑渲染、列车追踪与车内游览镜头。 |
+| `src/scene/weatherSky.js` | 昼夜光照、天空盒、天气与雾效。 |
+| `src/scene/trainModels.js` | 各车型的程序化车体、涂装、受电弓和编组。 |
+| `src/ui/ElevationChart.js` | 选定城际线路的纵断面与坡度图。 |
 
-## Navigation & Controls (Google Earth Style)
+## 验证脚本
 
-- **Left-drag**: 1:1 ray-ground grab pan across terrain and cities.
-- **Right-drag / Middle-drag / `Option`/`Shift`/`Ctrl` + Left-drag**: 3D orbit heading (`yaw`) and tilt (`pitch`, `11.5°` horizon to `89°` top-down).
-- **Scroll wheel / Trackpad pinch**: Cursor-anchored exponential 3D zoom (`115 m` street closeup to `120 km` aerial overview).
-- **Double-click**: Smooth 3D fly-to zoom toward any mountain, bay, or neighborhood.
-- **Keyboard**: `WASD` / Arrow keys to fly horizontally, `Q`/`E` to orbit heading, `R`/`F` to tilt pitch, `Esc` to exit train chase cam.
-- **On-screen Gimbal**: Live rotating North compass (`N` reset), `3D / 2D` view mode toggle, and orbit/tilt buttons.
+```bash
+node scripts/verify-railways.mjs
+```
 
-## Engineering & Rendering Rules
+用多颗种子和多张地图检查：车站端点高程与位置连续性、线路坡度/曲线半径限制、桥隧与街区占位冲突、列车运行与折返等。
 
-- **Intercity Track Hierarchy (`src/core/planner.js`)**:
-  - **Quad (`复复线`, 4 tracks)**: max grade `14‰`, min radius `1400m`, `200 km/h`, `#7a2048` (inner express `#d93829`).
-  - **Double (`复线`, 2 tracks)**: max grade `18‰`, min radius `950m`, `160 km/h`, `#b83a28`.
-  - **Single (`单线`, 1 track + passing sidings)**: max grade `25‰`, min radius `520m`, `100 km/h`, solid `#2b5b6c`.
-- **Intra-City, Coastal & Trunk-Branch Transit (`src/core/metro.js`)**:
-  - Main trunk lines (`环状本线`, `地铁本线`, `横贯本线`, `海岸观光本线`, `电铁本线`) guarantee `15–22` stations; intermediate `◎` transfer junctions spawn `2–5` station short branch lines (`支线`).
-  - Every Urban/Coastal × Urban/Coastal and Urban/Coastal × Intercity crossing on buildable land resolves into a shared `◎` transfer hub.
-- **3D Surface Fidelity & Non-Overlapping Roads (`src/scene/RailwayScene.js`, `src/core/urban.js`)**:
-  - All open-air tracks render as solid colored 3D ribbons; mountain tunnels bore beneath the 3D terrain with concrete portal arches and subtle subsurface dashed guides.
-  - Exact mesh-triangle barycentric sampling eliminates terrain pokethrough for draped streets, rivers, buildings, and surface tracks.
+## 制作说明
 
-## Credits
-
-Train models and tree style are adapted from the MIT-licensed [ownerofglory/transport-simulator](https://github.com/ownerofglory/transport-simulator) — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Open `/train-gallery.html` on the dev server to inspect every rolling-stock model up close.
+列车模型与树木风格改编自 MIT 许可的 [ownerofglory/transport-simulator](https://github.com/ownerofglory/transport-simulator)，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。开发服务器上打开 `/train-gallery.html` 可以近距离查看所有车型。
