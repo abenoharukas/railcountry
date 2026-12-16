@@ -1023,5 +1023,32 @@ class RailCountryApp {
 }
 
 window.addEventListener('DOMContentLoaded', () => {
-  window.__RAILCOUNTRY_APP__ = new RailCountryApp();
+  const app = new RailCountryApp();
+  window.__RAILCOUNTRY_APP__ = app;
+
+  const applyCameraHash = () => {
+    const m = window.location.hash.match(/^#cam=([-\d.]+),([-\d.]+),([-\d.]+)(?:,([-\d.]+))?(?:,([-\d.]+))?/);
+    if (!m || !app.scene) return;
+    const [, wx, wz, dist, pitchDeg, yawDeg] = m;
+    if (app.scene.isConstructing) app.scene.finishConstructionImmediately();
+    app.scene.followTrain(null);
+    const ux = Number(wx) * 0.01;
+    const uz = Number(wz) * 0.01;
+    const uy = Math.max(0, app.scene._sampleTerrainMeshY(ux, uz));
+    app.scene.desiredTarget = { x: ux, y: uy, z: uz };
+    app.scene.camTarget = { x: ux, y: uy, z: uz };
+    app.scene.desiredDistance = app.scene.camDistance = Math.max(0.14, Number(dist));
+    if (pitchDeg !== undefined) {
+      app.scene.desiredPitch = app.scene.camPitch = (Number(pitchDeg) * Math.PI) / 180;
+    }
+    if (yawDeg !== undefined) {
+      app.scene.desiredYaw = app.scene.camYaw = (Number(yawDeg) * Math.PI) / 180;
+    }
+    app.scene._syncCameraTransform();
+  };
+
+  window.addEventListener('hashchange', applyCameraHash);
+  if (window.location.hash.startsWith('#cam=')) {
+    requestAnimationFrame(applyCameraHash);
+  }
 });
