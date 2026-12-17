@@ -290,20 +290,24 @@ export function build3DTrackBedGeometry(trackPaths) {
         continue;
       }
 
-      const isSlab = a.mode === 'slab' || b.mode === 'slab';
+      const isTunnelBed = a.mode === 'tunnel_bed' || b.mode === 'tunnel_bed';
+      const isSlab = isTunnelBed || a.mode === 'slab' || b.mode === 'slab';
       const isTramPaved = isTram && !isSlab;
       const kindVal = isSlab ? 1.0 : isTramPaved ? 2.0 : 0.0;
 
       const hToe = isSlab ? halfToeSlab : halfToeBallast;
-      const cTop = isSlab ? colSlabCrown : isTramPaved ? colTramBed : colBallastCrown;
-      const cSide = isSlab ? colSlabSide : isTramPaved ? colTramBed : colBallastSlope;
+      const cTop = isTunnelBed ? colBallastCrown : isSlab ? colSlabCrown : isTramPaved ? colTramBed : colBallastCrown;
+      const cSide = isTunnelBed ? colBallastSlope : isSlab ? colSlabSide : isTramPaved ? colTramBed : colBallastSlope;
 
       const microTurnoutLift = isTurnout ? 0.00012 : 0.0;
       const yTopA = a.uy + railYOff - 0.00158 + microTurnoutLift;
       const yTopB = b.uy + railYOff - 0.00158 + microTurnoutLift;
 
       let yBotA, yBotB;
-      if (isSlab) {
+      if (isTunnelBed) {
+        yBotA = yTopA - 0.0052;
+        yBotB = yTopB - 0.0052;
+      } else if (isSlab) {
         yBotA = Math.min(yTopA - 0.0008, a.uy + deckYOff - 0.0001);
         yBotB = Math.min(yTopB - 0.0008, b.uy + deckYOff - 0.0001);
       } else {
@@ -524,8 +528,7 @@ export function buildWarrenTrussBridgeGeometry({
   const minLane = laneIndices[0];
   const maxLane = laneIndices[laneIndices.length - 1];
   const outerTrackEdgeU = Math.max(Math.abs(minLane), Math.abs(maxLane)) * physSpacing;
-  const trussHalfW = outerTrackEdgeU + 0.0215; // Clear of train bodies + pantographs
-  const hasCenterTruss = laneIndices.length >= 4; // Twin parallel double-track cages for 4-track bridges!
+  const trussHalfW = outerTrackEdgeU + 0.034; // Generous kinematic structure gauge even on curved river spans
 
   const yBotOff = railYOffset - 0.0085;
   const yFloorOff = railYOffset - 0.0042;
@@ -533,13 +536,13 @@ export function buildWarrenTrussBridgeGeometry({
   const yTieTopOff = railYOffset - 0.0009;
   const yTopOff = railYOffset + 0.0685; // 6.85m above rail head (clears 5.0m catenary contact wire!)
 
-  const chordW = 0.0044;
+  const chordW = 0.0042;
   const chordH = 0.0046;
   const diagW = 0.0030;
   const diagH = 0.0032;
 
-  // Subdivide into realistic ~74m modular Warren Through-Truss spans
-  const bayCount = Math.max(1, Math.round(totalSpanM / 74));
+  // Subdivide into realistic ~68m modular Warren Through-Truss spans
+  const bayCount = Math.max(1, Math.round(totalSpanM / 68));
   const bayLenM = totalSpanM / bayCount;
 
   // 1. Landward Concrete Bridge Abutments (コンクリート橋台) at both ends
@@ -553,30 +556,32 @@ export function buildWarrenTrussBridgeGeometry({
     const ySeat = f.uy + yBotOff;
     const yRail = f.uy + railYOffset;
     const yBase = Math.min(ySeat - 0.028, terrY - 0.045);
-    const abutW = trussHalfW + 0.0065;
+    const abutW = trussHalfW + 0.0075;
     const dFront = endInfo.sign * 0.003;
     const dBack = endInfo.sign * 0.032;
     const d0 = Math.min(dFront, dBack);
     const d1 = Math.max(dFront, dBack);
 
-    // Main concrete abutment pier block + ballast headwall + flared side wing-walls
+    // Main concrete abutment pier block + ballast headwall + flared side wing-walls (kept strictly outside trussHalfW!)
     pushLocalBox(pos, norm, col, f.ux, f.uz, f.tx, f.tz, f.nx, f.nz, d0, d1, -abutW, +abutW, yBase, ySeat + 0.002, colAbutment, true);
     const hw0 = Math.min(endInfo.sign * 0.012, dBack);
     const hw1 = Math.max(endInfo.sign * 0.012, dBack);
-    pushLocalBox(pos, norm, col, f.ux, f.uz, f.tx, f.tz, f.nx, f.nz, hw0, hw1, -abutW * 0.96, +abutW * 0.96, ySeat, yRail - 0.001, colAbutCoping, true);
+    pushLocalBox(pos, norm, col, f.ux, f.uz, f.tx, f.tz, f.nx, f.nz, hw0, hw1, -abutW * 0.96, +abutW * 0.96, ySeat, yRail - 0.0016, colAbutCoping, true);
     for (const s of [-1, 1]) {
+      const wingIn = trussHalfW + 0.0025;
+      const wingOut = abutW + 0.0035;
       pushLocalBox(
         pos, norm, col, f.ux, f.uz, f.tx, f.tz, f.nx, f.nz,
         d0, d1,
-        Math.min(s * (abutW - 0.005), s * (abutW + 0.003)),
-        Math.max(s * (abutW - 0.005), s * (abutW + 0.003)),
-        ySeat, yRail + 0.007, colAbutCoping, true
+        Math.min(s * wingIn, s * wingOut),
+        Math.max(s * wingIn, s * wingOut),
+        ySeat, yRail + 0.0065, colAbutCoping, true
       );
     }
   }
 
-  // 2. Build each Modular Warren Through-Truss Span
-  const trussWalls = hasCenterTruss ? [-trussHalfW, 0.0, +trussHalfW] : [-trussHalfW, +trussHalfW];
+  // 2. Build each Modular Warren Through-Truss Span (open multi-track cage, zero inner center wall)
+  const trussWalls = [-trussHalfW, +trussHalfW];
   const railGauge = physSpacing <= 0.036 ? 0.0060 : physSpacing <= 0.043 ? 0.0069 : 0.00735;
 
   for (let bi = 0; bi < bayCount; bi++) {
@@ -603,8 +608,8 @@ export function buildWarrenTrussBridgeGeometry({
       }
     }
 
-    // Even number of panels >= 6 so inclined end-posts (/ and \) are symmetric at both ends!
-    const panelCount = Math.max(6, Math.round(bayLenM / 18) * 2);
+    // Even number of panels >= 6 (~11.5m panel pitch minimizes chord sagitta on curved river crossings!)
+    const panelCount = Math.max(6, Math.round(bayLenM / 11.5) * 2);
     const frames = [];
     searchIdx = i0;
     for (let k = 0; k <= panelCount; k++) {
@@ -918,6 +923,7 @@ export class TrackDetailChunkSystem {
   constructor({ worldScale = 0.01, nightFactorUniform = null } = {}) {
     this.worldScale = worldScale;
     this.chunks = new Map();
+    this.isClearOfTracksFn = null;
 
     // Shared 1-compile materials across all 8x8 km detail chunks
     this.railMaterial = new THREE.MeshStandardMaterial({
@@ -1057,7 +1063,7 @@ export class TrackDetailChunkSystem {
       for (let i = 0; i < pts.length - 1; i++) {
         const a = pts[i];
         const b = pts[i + 1];
-        if (a.mode === 'tunnel' || b.mode === 'tunnel') continue;
+        if (a.mode === 'tunnel' || b.mode === 'tunnel' || a.mode === 'tunnel_bed' || b.mode === 'tunnel_bed') continue;
 
         const segLenM = Math.max(0.5, Math.abs((b.distM ?? 0) - (a.distM ?? 0)));
         const subs = Math.max(1, Math.min(6, Math.ceil(segLenM / 15)));
@@ -1077,9 +1083,15 @@ export class TrackDetailChunkSystem {
           const y1 = a.uy + (b.uy - a.uy) * t1 + railYOff;
           const d1 = (a.distM ?? 0) + ((b.distM ?? 0) - (a.distM ?? 0)) * t1;
 
-          // Taut Contact Wire
+          // Taut Contact Wire (skip subsegment if an adjacent elevated/branching track gauge intersects it)
           const cy0 = y0 + contactH;
           const cy1 = y1 + contactH;
+          if (
+            this.isClearOfTracksFn &&
+            !this.isClearOfTracksFn((x0 + x1) * 0.5, (z0 + z1) * 0.5, 0.004, Math.min(cy0, cy1) - 0.002, Math.max(cy0, cy1) + 0.010)
+          ) {
+            continue;
+          }
           wv.push(x0, cy0, z0, x1, cy1, z1);
 
           // Parabolic Messenger Wire (simple trolley on trams, compound catenary on heavy/urban rail)
@@ -1177,35 +1189,43 @@ export class TrackDetailChunkSystem {
       );
     }
 
-    // 2. Electric Switch Point Machine (電気転轍機) beside switch toe
+    // 2. Electric Switch Point Machine (電気転轍機) placed on the outer field side clear of train bodies
     const wStraight = laneStart * physSpacing;
-    const motorCenterW = wStraight + branchSide * (gaugeOff + 0.0115);
-    const yBase = fToe.uy + railYOffset - 0.0014;
-    pushLocalBox(
-      ch.infraPos, ch.infraNorm, ch.infraCol,
-      fToe.ux, fToe.uz, fToe.tx, fToe.tz, fToe.nx, fToe.nz,
-      -0.0058, +0.0058, motorCenterW - 0.0036, motorCenterW + 0.0036,
-      yBase, yBase + 0.0038,
-      colMotor, true
+    const outerSide = Math.abs(laneStart) > 0.12 ? Math.sign(laneStart) : -branchSide;
+    const motorCenterW = wStraight + outerSide * (gaugeOff + 0.0185);
+    const yBase = fToe.uy + railYOffset - 0.0026;
+    const mUx = fToe.ux + fToe.nx * motorCenterW;
+    const mUz = fToe.uz + fToe.nz * motorCenterW;
+    const motorClear = !this.isClearOfTracksFn || (
+      this.isClearOfTracksFn(mUx, mUz, 0.0102, yBase - 0.002, yBase + 0.0065) &&
+      this.isClearOfTracksFn(mUx - fToe.tx * 0.005, mUz - fToe.tz * 0.005, 0.0090, yBase - 0.002, yBase + 0.0065) &&
+      this.isClearOfTracksFn(mUx + fToe.tx * 0.005, mUz + fToe.tz * 0.005, 0.0090, yBase - 0.002, yBase + 0.0065)
     );
-    // Operating switch rods reaching under the switch blades
-    const rodW0 = Math.min(wStraight - gaugeOff, motorCenterW);
-    const rodW1 = Math.max(wStraight + gaugeOff, motorCenterW);
-    pushLocalBox(
-      ch.infraPos, ch.infraNorm, ch.infraCol,
-      fToe.ux, fToe.uz, fToe.tx, fToe.tz, fToe.nx, fToe.nz,
-      -0.0012, +0.0012, rodW0, rodW1,
-      yBase + 0.0004, yBase + 0.0013,
-      colRod, true
-    );
-    // Switch target indicator flag
-    pushLocalBox(
-      ch.infraPos, ch.infraNorm, ch.infraCol,
-      fToe.ux, fToe.uz, fToe.tx, fToe.tz, fToe.nx, fToe.nz,
-      -0.0018, +0.0018, motorCenterW + branchSide * 0.0022, motorCenterW + branchSide * 0.0044,
-      yBase + 0.0038, yBase + 0.0074,
-      colTarget, true
-    );
+    if (motorClear) {
+      pushLocalBox(
+        ch.infraPos, ch.infraNorm, ch.infraCol,
+        fToe.ux, fToe.uz, fToe.tx, fToe.tz, fToe.nx, fToe.nz,
+        -0.0046, +0.0046, motorCenterW - 0.0028, motorCenterW + 0.0028,
+        yBase, yBase + 0.0024,
+        colMotor, true
+      );
+      const rodW0 = Math.min(wStraight - gaugeOff, motorCenterW);
+      const rodW1 = Math.max(wStraight + gaugeOff, motorCenterW);
+      pushLocalBox(
+        ch.infraPos, ch.infraNorm, ch.infraCol,
+        fToe.ux, fToe.uz, fToe.tx, fToe.tz, fToe.nx, fToe.nz,
+        -0.0010, +0.0010, rodW0, rodW1,
+        yBase + 0.0002, yBase + 0.0008,
+        colRod, true
+      );
+      pushLocalBox(
+        ch.infraPos, ch.infraNorm, ch.infraCol,
+        fToe.ux, fToe.uz, fToe.tx, fToe.tz, fToe.nx, fToe.nz,
+        -0.0013, +0.0013, motorCenterW + outerSide * 0.0016, motorCenterW + outerSide * 0.0032,
+        yBase + 0.0024, yBase + 0.0032,
+        colTarget, true
+      );
+    }
 
     // 3. 3D Steel Check/Guard Rails (護輪軌) & Frog Wing Rails (翼軌) at uFrog!
     const dFrog = dStart + (dEnd - dStart) * uFrog;
@@ -1264,9 +1284,33 @@ export class TrackDetailChunkSystem {
     if (isSingleCantilever) {
       // === Japanese Single-Track Cantilever Mast (片持ち架線柱) ===
       const laneW = minLane * physSpacing;
-      const wMast = laneW + poleSide * (isTram ? 0.0175 : 0.0218);
+      const baseOff = Math.max(extraMastClearU, isTram ? 0.0195 : 0.0245);
       const yMastTop = yRail + (isTram ? 0.055 : 0.066);
       const mastR = isTram ? 0.0014 : 0.0018;
+      let chosenSide = poleSide;
+      let wMast = laneW + chosenSide * baseOff;
+      if (this.isClearOfTracksFn) {
+        const yArmLo = yRail + contactH + 0.0004;
+        const yArmHi = yRail + (isTram ? 0.053 : 0.061);
+        const tryPos = (s, extra) => {
+          const wm = laneW + s * (baseOff + extra);
+          if (!this.isClearOfTracksFn(fc.ux + fc.nx * wm, fc.uz + fc.nz * wm, mastR + 0.0042, yMastBot, yMastTop)) {
+            return null;
+          }
+          const wt = laneW - s * 0.0045;
+          for (const t of [0.25, 0.5, 0.75, 1.0]) {
+            const wa = wm + (wt - wm) * t;
+            if (!this.isClearOfTracksFn(fc.ux + fc.nx * wa, fc.uz + fc.nz * wa, 0.0045, yArmLo, yArmHi)) {
+              return null;
+            }
+          }
+          return wm;
+        };
+        const cand = tryPos(poleSide, 0) ?? tryPos(-poleSide, 0) ?? tryPos(poleSide, 0.014) ?? tryPos(-poleSide, 0.014);
+        if (cand === null) return;
+        wMast = cand;
+        chosenSide = wMast >= laneW ? 1 : -1;
+      }
 
       // Vertical tapered steel/concrete mast
       pushLocalBox(
@@ -1279,7 +1323,7 @@ export class TrackDetailChunkSystem {
       // Horizontal registration arm & upper diagonal stay bracket reaching over track centerline
       const pArmMast = [fc.ux + fc.nx * wMast, yRail + contactH + 0.0022, fc.uz + fc.nz * wMast];
       const pTopMast = [fc.ux + fc.nx * wMast, yRail + (isTram ? 0.052 : 0.060), fc.uz + fc.nz * wMast];
-      const wTip = laneW - poleSide * 0.0045;
+      const wTip = laneW - chosenSide * 0.0045;
       const pTip = [fc.ux + fc.nx * wTip, yRail + contactH + 0.0016, fc.uz + fc.nz * wTip];
       const pMsg = [fc.ux + fc.nx * laneW, yRail + (isTram ? 0.050 : 0.0574), fc.uz + fc.nz * laneW];
 
@@ -1288,12 +1332,65 @@ export class TrackDetailChunkSystem {
       pushStrut3D(ch.infraPos, ch.infraNorm, ch.infraCol, pMsg, pTip, fc.tx, fc.tz, 0.00065, 0.00065, colInsulator);
     } else {
       // === A-Train 9 Multi-Track Open-Web Steel Lattice Portal Gantry (トラス固定ビーム架線柱) ===
-      const wL = minLane * physSpacing - extraMastClearU;
-      const wR = maxLane * physSpacing + extraMastClearU;
-      const yBeamLo = yRail + 0.0578;
-      const yBeamHi = yRail + 0.0642;
-      const yMastTop = yBeamHi + 0.0032;
+      const clearOff = Math.max(extraMastClearU, isTram ? 0.0195 : 0.0245);
+      const baseWL = minLane * physSpacing - clearOff;
+      const baseWR = maxLane * physSpacing + clearOff;
+      let wL = baseWL;
+      let wR = baseWR;
+      let yBeamLo = yRail + 0.0578;
+      let yBeamHi = yRail + 0.0642;
+      let yMastTop = yBeamHi + 0.0032;
       const mastHalf = 0.0021;
+
+      if (this.isClearOfTracksFn) {
+        let placed = false;
+        for (let liftStep = 0; liftStep <= 4; liftStep++) {
+          const candBeamLo = yRail + 0.0578 + liftStep * 0.012;
+          const candBeamHi = candBeamLo + 0.0064;
+          const candMastTop = candBeamHi + 0.0032;
+
+          let candWL = null;
+          for (let step = 0; step <= 3; step++) {
+            const cL = baseWL - step * 0.024;
+            if (this.isClearOfTracksFn(fc.ux + fc.nx * cL, fc.uz + fc.nz * cL, mastHalf + 0.0042, yMastBot, candMastTop)) {
+              candWL = cL;
+              break;
+            }
+          }
+          if (candWL === null) continue;
+
+          let candWR = null;
+          for (let step = 0; step <= 3; step++) {
+            const cR = baseWR + step * 0.024;
+            if (this.isClearOfTracksFn(fc.ux + fc.nx * cR, fc.uz + fc.nz * cR, mastHalf + 0.0042, yMastBot, candMastTop)) {
+              candWR = cR;
+              break;
+            }
+          }
+          if (candWR === null) continue;
+
+          // Verify horizontal lattice cross-beam clears all adjacent or slightly higher tracks across [candWL .. candWR]
+          const beamSamples = Math.max(6, Math.ceil((candWR - candWL) / 0.014));
+          let beamClear = true;
+          for (let bs = 0; bs <= beamSamples; bs++) {
+            const wb = candWL + ((candWR - candWL) * bs) / beamSamples;
+            if (!this.isClearOfTracksFn(fc.ux + fc.nx * wb, fc.uz + fc.nz * wb, 0.0055, candBeamLo - 0.002, candBeamHi + 0.002)) {
+              beamClear = false;
+              break;
+            }
+          }
+          if (beamClear) {
+            wL = candWL;
+            wR = candWR;
+            yBeamLo = candBeamLo;
+            yBeamHi = candBeamHi;
+            yMastTop = candMastTop;
+            placed = true;
+            break;
+          }
+        }
+        if (!placed) return;
+      }
 
       // Left & Right Vertical Steel H-Masts
       for (const wM of [wL, wR]) {
@@ -1339,11 +1436,18 @@ export class TrackDetailChunkSystem {
       for (let li = 0; li < lanes.length; li++) {
         const lw = lanes[li] * physSpacing;
         if (lw < wL + 0.008 || lw > wR - 0.008) continue;
+        const yDropBot = yRail + contactH + 0.0004;
+        if (
+          this.isClearOfTracksFn &&
+          !this.isClearOfTracksFn(fc.ux + fc.nx * lw, fc.uz + fc.nz * lw, 0.004, yDropBot, yBeamLo)
+        ) {
+          continue;
+        }
         pushLocalBox(
           ch.infraPos, ch.infraNorm, ch.infraCol,
           fc.ux, fc.uz, fc.tx, fc.tz, fc.nx, fc.nz,
           -0.0009, +0.0009, lw - 0.0010, lw + 0.0010,
-          yRail + contactH + 0.0004, yBeamLo,
+          yDropBot, yBeamLo,
           colInsulator, true
         );
       }
@@ -1376,9 +1480,26 @@ export class TrackDetailChunkSystem {
     const fnz = ftx;
 
     const trackW = trackLane * physSpacing * travelDir;
-    const sigW = trackW + signalSideOffsetU; // Left shoulder in travel direction (-N in local forward frame)
+    let sigW = trackW + signalSideOffsetU; // Left shoulder in travel direction (-N in local forward frame)
     const yRail = fc.uy + railYOffset;
     const yBot = fc.mode === 'slab' ? yRail - 0.004 : Math.min(yRail - 0.006, (fc.terrY ?? yRail) - 0.004);
+    if (this.isClearOfTracksFn) {
+      let clearSig = false;
+      for (let step = 0; step <= 4; step++) {
+        const candW = sigW + Math.sign(signalSideOffsetU || -1) * step * 0.012;
+        const sx = fc.ux + fnx * candW;
+        const sz = fc.uz + fnz * candW;
+        if (
+          this.isClearOfTracksFn(sx, sz, 0.0118, yBot, yRail + 0.049) &&
+          this.isClearOfTracksFn(sx - ftx * 0.004, sz - ftz * 0.004, 0.0118, yBot, yRail + 0.049)
+        ) {
+          sigW = candW;
+          clearSig = true;
+          break;
+        }
+      }
+      if (!clearSig) return;
+    }
 
     const colPost = new THREE.Color(0x9aa3ac);
     const colHood = new THREE.Color(0x1b2026);
@@ -1447,12 +1568,12 @@ export class TrackDetailChunkSystem {
       );
     }
 
-    // 4. White ATS Track Transponder (ATS地上子) mounted on sleepers between the two rails!
+    // 4. White ATS Track Transponder (ATS地上子) mounted on sleepers between the two rails right at the signal frame!
     pushLocalBox(
       ch.infraPos, ch.infraNorm, ch.infraCol,
       fc.ux, fc.uz, ftx, ftz, fnx, fnz,
-      -0.085, -0.076, trackW - 0.0024, trackW + 0.0024,
-      yRail - 0.0014, yRail - 0.0003,
+      -0.011, -0.003, trackW - 0.0024, trackW + 0.0024,
+      yRail - 0.0015, yRail - 0.0005,
       colBalise, true
     );
   }
@@ -1512,6 +1633,13 @@ export class TrackDetailChunkSystem {
 
     // 2. Support legs & enclosed covered staircase wings descending onto Left & Right platforms
     for (const wPlat of [leftPlatW, rightPlatW]) {
+      if (
+        this.isClearOfTracksFn &&
+        (!this.isClearOfTracksFn(fc.ux + fc.nx * wPlat, fc.uz + fc.nz * wPlat, 0.014, yPlat, yBridgeBot) ||
+         !this.isClearOfTracksFn(fc.ux + fc.tx * 0.09 + fc.nx * wPlat, fc.uz + fc.tz * 0.09 + fc.nx * wPlat, 0.014, yPlat, yBridgeBot))
+      ) {
+        continue;
+      }
       // Main support tower on platform
       pushLocalBox(
         ch.infraPos, ch.infraNorm, ch.infraCol,

@@ -229,13 +229,13 @@ function buildStationDistrictPolygon(nd, railRaysInput, terrain, rng) {
   if (rays.length === 1) rays.push(normAng(rays[0] + Math.PI));
 
   const targetM =
-    nd.nodeType === 'main_city' ? (rng() < 0.45 ? 7 : 8) :
-    nd.nodeType === 'subcenter' ? (rng() < 0.55 ? 7 : 8) :
-    nd.nodeType === 'tram_stop' ? 6 :
-    (rng() < 0.56 ? 6 : 7);
+    nd.nodeType === 'main_city' ? (rng() < 0.45 ? 13 : 14) :
+    nd.nodeType === 'subcenter' ? (rng() < 0.55 ? 11 : 12) :
+    nd.nodeType === 'tram_stop' ? 10 :
+    (rng() < 0.56 ? 10 : 11);
 
-  // 2. Allocate polygon corner angles across rail-bounded sectors so EVERY rail arm is
-  //    straddled symmetrically (crossing tracks at ~80-90°) and acute transfer wedges get a central vertex!
+  // 2. Allocate polygon corner angles across rail-bounded sectors so ring avenues bend organically (~25-32°)
+  //    and meet radial spokes at clean ~75-95° intersections without acute splinters!
   const cornerAngles = [];
   const S = rays.length;
   for (let i = 0; i < S; i++) {
@@ -247,23 +247,16 @@ function buildStationDistrictPolygon(nd, railRaysInput, terrain, rng) {
     if (span < 0.40) {
       continue;
     }
-    if (span <= 1.26) {
-      // Acute / right-angle rail-to-rail crossing wedge (e.g. 39° North/South wedges at 霞苑口):
-      // place a dedicated polygon vertex right down the wedge bisector!
-      const jitter = (rng() - 0.5) * Math.min(0.06, span * 0.08);
+    if (span <= 0.95) {
+      const jitter = (rng() - 0.5) * Math.min(0.05, span * 0.07);
       cornerAngles.push(normAng(a0 + span * 0.5 + jitter));
     } else {
-      let kSec = Math.max(2, Math.min(4, Math.round((span / TWO_PI) * targetM)));
-      if (S === 2 && targetM === 7) {
-        kSec = i === 0 ? 4 : 3;
-      } else if (S === 2 && targetM === 6) {
-        kSec = 3;
-      }
-      const railMargin = Math.min(0.42, span * 0.19);
+      const kSec = Math.max(2, Math.min(7, Math.round((span / TWO_PI) * targetM)));
+      const railMargin = Math.min(0.32, span * 0.14);
       const usable = Math.max(0.2, span - 2 * railMargin);
       for (let j = 0; j < kSec; j++) {
         const baseFrac = kSec === 1 ? 0.5 : (j + 0.5) / kSec;
-        const maxJit = (usable / kSec) * 0.22;
+        const maxJit = (usable / kSec) * 0.16;
         const off = railMargin + usable * baseFrac + (rng() - 0.5) * maxJit;
         cornerAngles.push(normAng(a0 + off));
       }
@@ -271,21 +264,20 @@ function buildStationDistrictPolygon(nd, railRaysInput, terrain, rng) {
   }
 
   cornerAngles.sort((a, b) => a - b);
-  if (cornerAngles.length < 5) {
+  if (cornerAngles.length < 8) {
     cornerAngles.length = 0;
-    const mFallback = 6;
-    const base = normAng(nd.angle + 0.42);
+    const mFallback = 10;
+    const base = normAng(nd.angle + 0.31);
     for (let k = 0; k < mFallback; k++) {
       cornerAngles.push(normAng(base + (k / mFallback) * TWO_PI));
     }
     cornerAngles.sort((a, b) => a - b);
   }
 
-  // 3. Sample corners on a strictly convex, strongly non-circular off-center rotated ellipse
-  //    (aspect ratio ~1.55:1 to 1.80:1 + forecourt shift -> 100% strictly convex, zero dropped corners, never circular!)
+  // 3. Sample corners on a gently asymmetric organic ellipse (smooth natural bends, zero razor-sharp wedges)
   const corridorAng = nd.angle + (rng() - 0.5) * 0.34;
-  const aAxis = 1.22 + rng() * 0.14;
-  const bAxis = 0.74 + rng() * 0.11;
+  const aAxis = 1.09 + rng() * 0.08;
+  const bAxis = 0.88 + rng() * 0.06;
 
   const sidePosX = nd.x + (nd.nx || 1) * 135;
   const sidePosZ = nd.z + (nd.nz || 0) * 135;
@@ -297,7 +289,7 @@ function buildStationDistrictPolygon(nd, railRaysInput, terrain, rng) {
   const scoreNeg = (hNeg > 1.5 && hNeg < nd.elevation + 55 ? 1 : -1) - terrain.sampleRiverWorld(sideNegX, sideNegZ);
   const prefSide = scorePos >= scoreNeg ? 1 : -1;
   const foreAng = Math.atan2((nd.nx || 1) * prefSide, (nd.nz || 0) * prefSide) + (rng() - 0.5) * 0.65;
-  const shiftMag = 0.09 + rng() * 0.07;
+  const shiftMag = 0.04 + rng() * 0.04;
   const ox = Math.sin(foreAng) * shiftMag;
   const oz = Math.cos(foreAng) * shiftMag;
 
@@ -480,8 +472,24 @@ export class UrbanWorldGenerator {
 
     // 3. Reserve ALL Intercity Railways (non-tunnel) & ALL Urban Railways (loop, metro, coastal, tram)
     // Enforce generous >= 5-6m physical clearance beyond outer rails on every track so buildings never clip trains
+    const stThroat = new Map();
+    for (const st of stations) {
+      stThroat.set(st.id, { st, posMaxTc: 0, negMaxTc: 0, maxTc: 2 });
+    }
     for (const line of railwayLines) {
       const tc = line.trackSpec.trackCount;
+      if (line.fromStation && stThroat.has(line.fromStation.id)) {
+        const info = stThroat.get(line.fromStation.id);
+        if ((line.throatSignA ?? 1) >= 0) info.posMaxTc = Math.max(info.posMaxTc, tc);
+        else info.negMaxTc = Math.max(info.negMaxTc, tc);
+        info.maxTc = Math.max(info.maxTc, tc);
+      }
+      if (line.toStation && stThroat.has(line.toStation.id)) {
+        const info = stThroat.get(line.toStation.id);
+        if ((line.throatSignB ?? -1) >= 0) info.posMaxTc = Math.max(info.posMaxTc, tc);
+        else info.negMaxTc = Math.max(info.negMaxTc, tc);
+        info.maxTc = Math.max(info.maxTc, tc);
+      }
       const coarseHalfM = tc === 4 ? 34 : tc === 2 ? 25 : 19;
       const baseExactHalfM = tc === 4 ? 18.0 : tc === 2 ? 13.0 : 10.5;
       const passingZones = tc === 2 ? computeLinePassingZones(line, railwayLines) : [];
@@ -496,6 +504,23 @@ export class UrbanWorldGenerator {
           registerRailSeg(a.x, a.z, b.x, b.z, exactHalfM, line.id || 'intercity');
         }
       }
+    }
+
+    // Reserve dead-end terminal platform stubs opposite single-sided primary stations so no buildings spawn on stub tracks
+    for (const info of stThroat.values()) {
+      const hasPos = info.posMaxTc > 0;
+      const hasNeg = info.negMaxTc > 0;
+      if (hasPos === hasNeg) continue;
+      const st = info.st;
+      const stubSign = hasPos ? -1 : 1;
+      const dx = (st.axisDirX ?? 0) * stubSign;
+      const dz = (st.axisDirZ ?? 1) * stubSign;
+      const stubLenM = (st.tier === '特等枢纽' ? 165 : st.tier === '一等干线站' ? 140 : 112) + 16;
+      const exactHalfM = info.maxTc === 4 ? 20.0 : 15.0;
+      const endX = st.x + dx * stubLenM;
+      const endZ = st.z + dz * stubLenM;
+      markGlobalSeg(st.x, st.z, endX, endZ, info.maxTc === 4 ? 34 : 26, 1);
+      registerRailSeg(st.x, st.z, endX, endZ, exactHalfM, `__stub_${st.id}__`);
     }
 
     if (urbanRailData && urbanRailData.urbanLines) {
@@ -1501,7 +1526,7 @@ export class UrbanWorldGenerator {
       snapTolM: 5.5,
       nodeCellM: 24,
       edgeCellM: 80,
-      minIncidentAngleRad: 0.56,
+      minIncidentAngleRad: 0.94,
       minCurbGapM: 5.4
     });
 
@@ -2206,22 +2231,39 @@ export class UrbanWorldGenerator {
       }
       if (ringLevels.length === 0) continue;
 
-      // Precompute M non-circular irregular polygon corner vertices V[di][k] across all ring levels
+      // Precompute M organic corner vertices V[di][k] with circular radius smoothing so ring chords never slant at acute angles!
       const V = Array.from({ length: ringLevels.length }, () => new Array(M));
       for (let di = 0; di < ringLevels.length; di++) {
         const R = ringLevels[di];
+        const vorCaps = new Float32Array(M);
+        const effRs = new Float32Array(M);
+        const clampedFlags = new Uint8Array(M);
         for (let k = 0; k < M; k++) {
           const uv = uVerts[k];
           const rawR = R * uv.rad;
           const vorCap = maxVoronoiRayReach(nd, uv.ux, uv.uz, rawR);
-          const clamped = rawR > vorCap + 18;
-          const effR = clamped ? vorCap + 16 : rawR;
+          vorCaps[k] = vorCap;
+          clampedFlags[k] = rawR > vorCap + 18 ? 1 : 0;
+          effRs[k] = clampedFlags[k] ? vorCap + 16 : rawR;
+        }
+        const tmpR = new Float32Array(M);
+        for (let pass = 0; pass < 2; pass++) {
+          for (let k = 0; k < M; k++) {
+            const prevR = effRs[(k - 1 + M) % M];
+            const nextR = effRs[(k + 1) % M];
+            tmpR[k] = Math.min(vorCaps[k] + 16, 0.22 * prevR + 0.56 * effRs[k] + 0.22 * nextR);
+          }
+          effRs.set(tmpR);
+        }
+        for (let k = 0; k < M; k++) {
+          const uv = uVerts[k];
+          const effR = effRs[k];
           const nudged = nudgePointClearOfInfra(nd.x + uv.ux * effR, nd.z + uv.uz * effR, nd.x, nd.z);
           V[di][k] = {
             x: nudged.x,
             z: nudged.z,
             eucR: effR,
-            clamped
+            clamped: clampedFlags[k] === 1
           };
         }
       }
@@ -2385,16 +2427,16 @@ export class UrbanWorldGenerator {
       const endPt = rayExitOnConvexPlaza(b.x, b.z, -dirX, -dirZ, b.plazaPoly);
       const span = Math.hypot(endPt.x - startPt.x, endPt.z - startPt.z);
       if (span < 45) continue;
-      const steps = Math.max(2, Math.round(span / 105));
+      const steps = Math.max(4, Math.round(span / 68));
       const perpX = -dirZ;
       const perpZ = dirX;
-      const bowAmp = Math.min(55, span * 0.045) * (gi % 2 === 0 ? 1 : -1);
+      const bowAmp = Math.min(62, span * 0.052) * (gi % 2 === 0 ? 1 : -1);
 
       let prevX = startPt.x;
       let prevZ = startPt.z;
       for (let s = 1; s <= steps; s++) {
         const t = s / steps;
-        const bow = Math.sin(t * Math.PI) * bowAmp;
+        const bow = (Math.sin(t * Math.PI) + 0.28 * Math.sin(t * Math.PI * 2)) * bowAmp;
         const nxPt = startPt.x + (endPt.x - startPt.x) * t + perpX * bow;
         const nzPt = startPt.z + (endPt.z - startPt.z) * t + perpZ * bow;
         roadGraph.addSegment(prevX, prevZ, nxPt, nzPt, {
@@ -2503,6 +2545,14 @@ export class UrbanWorldGenerator {
       canConnectBridge: canBridge
     });
     roadGraph.pruneDanglingStubs(105, 5);
+    roadGraph.filletSharpBends({
+      minTurnDeg: 12,
+      arcSegments: 3,
+      isPointAllowed: (px, pz) =>
+        isBuildable(px, pz, 220) &&
+        isPointClearOfStationBoxes(px, pz, 4.8) &&
+        isPointClearOfHighways(px, pz, 10.5)
+    });
 
     const { avenues, localStreets, allSegments, topologyReport } = roadGraph.exportNetwork(allTodNodes);
 
@@ -3567,12 +3617,11 @@ export class UrbanWorldGenerator {
     raw[0] = { x: anchorA.x, z: anchorA.z };
     raw[raw.length - 1] = { x: anchorB.x, z: anchorB.z };
 
-    for (let pass = 0; pass < 5; pass++) {
+    for (let pass = 0; pass < 18; pass++) {
       for (let i = 1; i < raw.length - 1; i++) {
-        const cx = raw[i - 1].x * 0.25 + raw[i].x * 0.5 + raw[i + 1].x * 0.25;
-        const cz = raw[i - 1].z * 0.25 + raw[i].z * 0.5 + raw[i + 1].z * 0.25;
-        if (sampleRailGrid(cx, cz) === 1) continue;
-        if (t.sampleElevationWorld(cx, cz) >= 0.5 || t.sampleElevationWorld(raw[i].x, raw[i].z) < 0) {
+        const cx = raw[i - 1].x * 0.28 + raw[i].x * 0.44 + raw[i + 1].x * 0.28;
+        const cz = raw[i - 1].z * 0.28 + raw[i].z * 0.44 + raw[i + 1].z * 0.28;
+        if (t.sampleElevationWorld(cx, cz) >= 0.35 || t.sampleElevationWorld(raw[i].x, raw[i].z) < 0) {
           raw[i].x = cx;
           raw[i].z = cz;
         }

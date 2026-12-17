@@ -780,7 +780,7 @@ export class TrainSimulator {
         const sidings = leg.line.passingSidings;
         if (lineTravelDir === -1 && sidings && sidings.length > 0) {
           for (let i = 0; i < sidings.length; i++) {
-            const sM = sidings[i].distKm * 1000;
+            const sM = Number.isFinite(sidings[i].distM) ? sidings[i].distM : sidings[i].distKm * 1000;
             const diff = lineDistM - (sM - SIDING_HALF_LEN_M);
             if (diff >= 0 && diff <= SIDING_HALF_LEN_M * 2) {
               const t = diff / (SIDING_HALF_LEN_M * 2);
@@ -1278,7 +1278,7 @@ export class TrainSimulator {
     let nearest = null;
     let bestDist = Infinity;
     for (const s of sidings) {
-      const sM = s.distKm * 1000;
+      const sM = Number.isFinite(s.distM) ? s.distM : s.distKm * 1000;
       const d = Math.abs(tr.posM - sM);
       if (d < bestDist) {
         bestDist = d;

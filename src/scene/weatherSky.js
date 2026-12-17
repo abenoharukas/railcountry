@@ -260,12 +260,13 @@ export class WeatherSky {
     this.cloudRoot.renderOrder = -999;
 
     this.cloudGeometry = new THREE.SphereGeometry(1, 16, 12);
+    this._baseCloudOpacity = 0.46;
     this.cloudMaterial = new THREE.MeshLambertMaterial({
       color: 0xf4f7fa,
       emissive: 0x000000,
       transparent: true,
-      opacity: 0.50,
-      depthWrite: true,
+      opacity: 0.46,
+      depthWrite: false,
       fog: false
     });
     this._cloudSpecs = [];
@@ -290,8 +291,9 @@ export class WeatherSky {
     for (let b = 0; b < bankCount; b++) {
       const ring = b % 3;
       const angle = (b / bankCount) * Math.PI * 2 + (ring * 0.37);
-      const radius = 380 + ring * 250 + ((b * 73) % 110);
-      const baseY = 175 + ring * 44 + ((b * 29) % 34);
+      // Keep 3D cumulus puffs strictly out on the high distant horizon so they never sit between camera and ground!
+      const radius = 1040 + ring * 230 + ((b * 73) % 110);
+      const baseY = 315 + ring * 54 + ((b * 29) % 34);
       const cx = Math.sin(angle) * radius;
       const cz = Math.cos(angle) * radius;
       const cosA = Math.cos(-angle);
@@ -517,7 +519,8 @@ export class WeatherSky {
       this.cloudMaterial.color.copy(cloudLit);
       // Warm urban skyglow underbelly on clouds at night
       this.cloudMaterial.emissive.setHex(0x2a2430).multiplyScalar(nightFactor * 0.28);
-      this.cloudMaterial.opacity = Math.min(0.76, 0.38 + wp.cloudCover * 0.36);
+      this._baseCloudOpacity = Math.min(0.68, 0.34 + wp.cloudCover * 0.32);
+      this.cloudMaterial.opacity = this._baseCloudOpacity;
     }
 
     // Precipitation visibility & night tint
@@ -590,6 +593,10 @@ export class WeatherSky {
     const windMul = this.weatherMode === 'rain' ? 1.55 : this.weatherMode === 'cloudy' ? 1.15 : 0.72;
     this.material.uniforms.cloudTime.value += dt * windMul;
     this.cloudRoot.rotation.y += dt * 0.0022 * windMul;
+
+    const zoomFade = smoothstep(280, 480, camDistance);
+    this.cloudRoot.visible = !this._precipHiddenInTunnel && zoomFade > 0.01;
+    this.cloudMaterial.opacity = this._baseCloudOpacity * zoomFade;
 
     if (cameraPos) {
       this.mesh.position.copy(cameraPos);

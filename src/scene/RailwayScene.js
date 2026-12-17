@@ -29,6 +29,7 @@ import {
 } from './archGeometries.js';
 import {
   createTunnelMaterials,
+  tunnelSectionFor,
   buildTunnelPortalGroup,
   buildTunnelBoreFromPoints
 } from './tunnelModels.js';
@@ -236,13 +237,14 @@ const GPU_MARKER_VERT = /* glsl */ `
 
     vec4 worldCenter = modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
     float dist = distance(cameraPosition, worldCenter.xyz);
-    if (dist > aMarkerParams.z || dist < 8.5) {
+    if (dist > aMarkerParams.z || dist < 58.0) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       return;
     }
 
+    float nearFade = smoothstep(58.0, 78.0, dist);
     float upp = (2.0 * max(0.4, dist) * uTanHalfFov) / max(1.0, uViewportH);
-    float r = max(aMarkerParams.x, aMarkerParams.y * upp);
+    float r = max(aMarkerParams.x, aMarkerParams.y * upp) * nearFade;
     vec3 scaledLocal = vec3(position.x * r, position.y, position.z * r);
     gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(scaledLocal, 1.0);
     #include <logdepthbuf_vertex>
@@ -328,7 +330,18 @@ export class RailwayScene {
     this._netChunks = [];
     this._trackDetailChunks = [];
     this._shedArmGrid = new Map();
+    this._trackClearGrid = new Map();
+    this._portalCutouts = [];
+    this._portalCutGrid = new Map();
+    this._portalCutTex = null;
+    this._portalCutUniforms = {
+      uPortalCutTex: { value: null },
+      uPortalCutCount: { value: 0 },
+      uPortalCutTexH: { value: 1.0 }
+    };
     this.tunnelBoreGroup = new THREE.Group();
+    this._macroTunnelMeshes = [];
+    this.todRingGroup = null;
 
     // Shared GPU uniforms for perspective zoom-adaptive track, highway & station marker shaders
     this.sharedTanHalfFov = { value: Math.tan((this.fovDeg * 0.5) * DEG2RAD) };
@@ -626,9 +639,11 @@ export class RailwayScene {
     this._cabinAccentMat = new THREE.MeshLambertMaterial({ color: 0xc93829 });
     const headrestMat = new THREE.MeshLambertMaterial({ color: 0xf4f2ec });
 
+    // Authentic Japanese EMU bogie bolster & underframe lift (+0.075 * carW -> ~0.95 m floor height above rail head)
+    const CABIN_LIFT_Y = 0.075;
     const addBox = (w, h, d, x, y, z, mat, rx = 0) => {
       const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
-      mesh.position.set(x, y, z);
+      mesh.position.set(x, y + CABIN_LIFT_Y, z);
       if (rx !== 0) mesh.rotation.x = rx;
       g.add(mesh);
       return mesh;
@@ -656,7 +671,7 @@ export class RailwayScene {
       }
 
       const sideGlass = new THREE.Mesh(new THREE.PlaneGeometry(5.96, 0.38), glassMat);
-      sideGlass.position.set(sx * 0.462, 0.652, -0.02);
+      sideGlass.position.set(sx * 0.462, 0.652 + CABIN_LIFT_Y, -0.02);
       sideGlass.rotation.y = Math.PI * 0.5;
       sideGlass.renderOrder = 45;
       g.add(sideGlass);
@@ -670,7 +685,7 @@ export class RailwayScene {
     addBox(0.048, 0.40, 0.05, -0.44, 0.655, 3.02, pillarMat);
     addBox(0.048, 0.40, 0.05, +0.44, 0.655, 3.02, pillarMat);
     const frontGlass = new THREE.Mesh(new THREE.PlaneGeometry(0.86, 0.40), windshieldMat);
-    frontGlass.position.set(0, 0.655, 3.025);
+    frontGlass.position.set(0, 0.655 + CABIN_LIFT_Y, 3.025);
     frontGlass.renderOrder = 45;
     g.add(frontGlass);
 
@@ -832,10 +847,21 @@ export class RailwayScene {
       }
     }
 
-    // 4. Underground tunnel interior bores, luminaires & wall cables: only render onboard or ultra-close (< 1.8 km)
-    const showTunnelInteriors = inRide || this.camDistance < 18;
+    // 4. Underground tunnel interior bores, luminaires & wall cables: render onboard or within LOD0 close/medium view (< 9.5 km)
+    const showTunnelInteriors = inRide || this.camDistance < 95;
     if (this.tunnelBoreGroup.visible !== showTunnelInteriors) {
       this.tunnelBoreGroup.visible = showTunnelInteriors;
+    }
+
+    // 5. Macro-only GIS overlays (depthTest:false dashed tunnel ribbons & TOD boundary rings): strictly hidden onboard & close-up (< 5.8 km)!
+    const showMacroOverlays = !inRide && this.camDistance > 58;
+    if (this.todRingGroup && this.todRingGroup.visible !== showMacroOverlays) {
+      this.todRingGroup.visible = showMacroOverlays;
+    }
+    for (let i = 0; i < this._macroTunnelMeshes.length; i++) {
+      if (this._macroTunnelMeshes[i].visible !== showMacroOverlays) {
+        this._macroTunnelMeshes[i].visible = showMacroOverlays;
+      }
     }
   }
 
@@ -848,7 +874,7 @@ export class RailwayScene {
     if (this.followedTrainId && this.followMode === 'ride' && this._rideInited) {
       const tv = this._trainVisualById.get(this.followedTrainId);
       const tr = tv?.simTrain;
-      const carW = tr?.headWorld?.carW || 0.036;
+      const carW = WORLD_SCALE / MODEL_UNITS_PER_M;
 
       const dir = this._rideDir;
       const horizLen = Math.hypot(dir.x, dir.z) || 1e-4;
@@ -879,11 +905,11 @@ export class RailwayScene {
 
       const localEye = this._projVec;
       if (this.rideSeat === 'left') {
-        localEye.set(+0.14, 0.65, -0.25);
+        localEye.set(+0.14, 0.725, -0.25);
       } else if (this.rideSeat === 'right') {
-        localEye.set(-0.14, 0.65, -0.25);
+        localEye.set(-0.14, 0.725, -0.25);
       } else {
-        localEye.set(0.0, 0.70, +2.38);
+        localEye.set(0.0, 0.775, +2.38);
       }
       this.rideCabinGroup.localToWorld(localEye);
 
@@ -911,6 +937,9 @@ export class RailwayScene {
       this.camera.updateMatrixWorld();
 
       const inTunnelNow = Boolean(tr && tr.inTunnel);
+      if (this.seaMesh && this.seaMesh.visible === inTunnelNow) {
+        this.seaMesh.visible = !inTunnelNow;
+      }
       if (inTunnelNow !== this._wasInTunnelRide) {
         this._wasInTunnelRide = inTunnelNow;
         this.weatherSky?.setTunnelSuppressed(inTunnelNow);
@@ -923,6 +952,9 @@ export class RailwayScene {
         }
       }
     } else {
+      if (this.seaMesh && !this.seaMesh.visible) {
+        this.seaMesh.visible = true;
+      }
       if (this._wasInTunnelRide) {
         this._wasInTunnelRide = false;
         this.weatherSky?.setTunnelSuppressed(false);
@@ -1181,6 +1213,7 @@ export class RailwayScene {
       this.desiredTarget.z = hw.z;
 
       if (this.followMode === 'ride') {
+        this._updateTrains(0);
         this._seedRideCameraFromTrain(found);
         this.rideYawOffset = 0;
         this.ridePitchOffset = -0.03;
@@ -1294,6 +1327,7 @@ export class RailwayScene {
 
     if (mode === 'ride') {
       this.soundEngine?.unlock();
+      this._updateTrains(0);
       this._seedRideCameraFromTrain(found);
       this.rideYawOffset = 0;
       this.ridePitchOffset = -0.03;
@@ -1361,8 +1395,8 @@ export class RailwayScene {
     const anchor = this.rideSeat === 'front'
       ? simTrain.headWorld
       : (simTrain.rideCarWorld || simTrain.headWorld);
-    this._ridePos.set(anchor.x, anchor.y, anchor.z);
-    this._rideDir.set(anchor.tx || 0, anchor.ty || 0, anchor.tz || 1).normalize();
+    this._ridePos.set(anchor.x, anchor.rideY ?? anchor.y, anchor.z);
+    this._rideDir.set(anchor.rideTx ?? anchor.tx ?? 0, anchor.rideTy ?? anchor.ty ?? 0, anchor.rideTz ?? anchor.tz ?? 1).normalize();
     this._rideInited = true;
   }
 
@@ -1374,53 +1408,8 @@ export class RailwayScene {
     this._trailOriginRing = null;
   }
 
-  _updateTrainTrail(simTrain) {
-    if (!simTrain || !simTrain.headWorld) return;
-    const hw = simTrain.headWorld;
-    if (hw.x === 0 && hw.y === 0 && hw.z === 0) return;
-
-    const ptY = hw.y + 0.045;
-    const last = this._trailPoints[this._trailPoints.length - 1];
-    if (!last) {
-      this._trailPoints.push(new THREE.Vector3(hw.x, ptY, hw.z));
-      const ringGeo = new THREE.RingGeometry(0.11, 0.21, 24);
-      ringGeo.rotateX(-Math.PI / 2);
-      const ringMat = new THREE.MeshBasicMaterial({
-        color: 0xffb300,
-        side: THREE.DoubleSide,
-        transparent: true,
-        opacity: 0.92,
-        depthTest: false
-      });
-      this._trailOriginRing = new THREE.Mesh(ringGeo, ringMat);
-      this._trailOriginRing.position.set(hw.x, ptY + 0.01, hw.z);
-      this._trailOriginRing.renderOrder = 41;
-      this.trainTrailGroup.add(this._trailOriginRing);
-    } else {
-      const dist = Math.hypot(hw.x - last.x, hw.z - last.z);
-      if (dist >= 0.14) {
-        this._trailPoints.push(new THREE.Vector3(hw.x, ptY, hw.z));
-        if (this._trailPoints.length > 420) {
-          this._trailPoints.shift();
-        }
-        if (this._trailLine) {
-          this._trailLine.geometry.dispose();
-          this._trailLine.geometry = new THREE.BufferGeometry().setFromPoints(this._trailPoints);
-        } else if (this._trailPoints.length >= 2) {
-          const lineGeo = new THREE.BufferGeometry().setFromPoints(this._trailPoints);
-          const lineMat = new THREE.LineBasicMaterial({
-            color: 0xffb300,
-            transparent: true,
-            opacity: 0.92,
-            depthTest: false
-          });
-          this._trailLine = new THREE.Line(lineGeo, lineMat);
-          this._trailLine.renderOrder = 40;
-          this.trainTrailGroup.add(this._trailLine);
-        }
-      }
-    }
-    this.trainTrailGroup.visible = this.followMode === 'track';
+  _updateTrainTrail() {
+    this.trainTrailGroup.visible = false;
   }
 
   setTrainTimeMultiplier(mult) {
@@ -1541,10 +1530,16 @@ export class RailwayScene {
         .lerp(this._atmColorB.setHex(0xf2bc68), nf * 0.36);
     }
     if (this._hwyCaseMat?.uniforms?.uColor) {
-      this._hwyCaseMat.uniforms.uColor.value.setHex(0xc4882d).lerp(this._atmColorA.setHex(0x8e5618), nf * 0.36);
+      this._hwyCaseMat.uniforms.uColor.value
+        .setHex(0xb2bac2)
+        .lerp(this._atmColorA.setHex(0x46505c), nf * 0.72)
+        .lerp(this._atmColorB.setHex(0xd69a52), nf * 0.32);
     }
     if (this._hwyFillMat?.uniforms?.uColor) {
-      this._hwyFillMat.uniforms.uColor.value.setHex(0xfce19c).lerp(this._atmColorA.setHex(0xffc966), nf * 0.55);
+      this._hwyFillMat.uniforms.uColor.value
+        .setHex(0x4d555e)
+        .lerp(this._atmColorA.setHex(0x282d33), nf * 0.68)
+        .lerp(this._atmColorB.setHex(0xebb365), nf * 0.30);
     }
 
     // 7. Ocean, rivers & coastline dusk/moonlight response
@@ -1632,12 +1627,36 @@ export class RailwayScene {
     return mat;
   }
 
-  _precomputeSmoothStakeY(stakes, elevMode = 'auto', flatZones = null) {
+  _precomputeSmoothStakeY(
+    stakes,
+    elevMode = 'auto',
+    flatZones = null,
+    corridorHalfWU = 0.08,
+    railYOffset = 0.0221
+  ) {
     const n = stakes.length;
     if (n === 0) return;
     const ys = new Float32Array(n);
     const isPortalZone = new Uint8Array(n);
     const isFlatZone = new Uint8Array(n);
+
+    // Distance along corridor (meters) to nearest tunnel stake
+    const distToTunnelM = new Float32Array(n).fill(1e6);
+    for (let i = 0; i < n; i++) {
+      if (stakes[i].struct === 'tunnel') distToTunnelM[i] = 0;
+    }
+    for (let i = 1; i < n; i++) {
+      const step = Math.max(1, (stakes[i].distM ?? i * 25) - (stakes[i - 1].distM ?? (i - 1) * 25));
+      if (distToTunnelM[i - 1] + step < distToTunnelM[i]) {
+        distToTunnelM[i] = distToTunnelM[i - 1] + step;
+      }
+    }
+    for (let i = n - 2; i >= 0; i--) {
+      const step = Math.max(1, (stakes[i + 1].distM ?? (i + 1) * 25) - (stakes[i].distM ?? i * 25));
+      if (distToTunnelM[i + 1] + step < distToTunnelM[i]) {
+        distToTunnelM[i] = distToTunnelM[i + 1] + step;
+      }
+    }
 
     for (let i = 0; i < n; i++) {
       const s = stakes[i];
@@ -1646,9 +1665,12 @@ export class RailwayScene {
       const terrY = this._sampleTerrainMeshY(cx, cz);
       const rawDesignY = Number.isFinite(s.designY) ? this.elevToY(s.designY) : terrY + 0.018;
       if (elevMode === 'viaduct' || s.struct === 'bridge') {
-        ys[i] = Math.max(rawDesignY, Math.max(0, terrY) + 0.048);
+        ys[i] = Math.max(rawDesignY, Math.max(0, terrY) + 0.052);
       } else if (s.struct === 'tunnel') {
         ys[i] = Math.min(rawDesignY, terrY - 0.035);
+      } else if (distToTunnelM[i] <= 95) {
+        // Portal approach earthwork cutting: follow design grade smoothly into the tunnel mouth without climbing over mountain toe!
+        ys[i] = Math.max(0.008, rawDesignY);
       } else {
         ys[i] = Math.max(rawDesignY, Math.max(0.012, terrY + 0.014));
       }
@@ -1677,21 +1699,22 @@ export class RailwayScene {
 
     for (let i = 1; i < n; i++) {
       if ((stakes[i - 1].struct === 'tunnel') !== (stakes[i].struct === 'tunnel')) {
-        const a = Math.max(1, i - 18);
-        const b = Math.min(n - 2, i + 18);
+        const a = Math.max(1, i - 14);
+        const b = Math.min(n - 2, i + 14);
         for (let k = a; k <= b; k++) isPortalZone[k] = 1;
       }
     }
 
     const tmp = new Float32Array(n);
-    for (let pass = 0; pass < 10; pass++) {
+    for (let pass = 0; pass < 8; pass++) {
       tmp[0] = ys[0];
       tmp[n - 1] = ys[n - 1];
       for (let i = 1; i < n - 1; i++) {
         const isViaductStake = elevMode === 'viaduct' || stakes[i].struct === 'bridge';
-        if (isFlatZone[i]) {
+        const atFlatBoundary = isFlatZone[i] && (!isFlatZone[i - 1] || !isFlatZone[i + 1]);
+        if (isFlatZone[i] && !(pass >= 5 && atFlatBoundary)) {
           tmp[i] = ys[i];
-        } else if (pass < 4 || isViaductStake || isPortalZone[i]) {
+        } else if (pass < 5 || isViaductStake || isPortalZone[i] || atFlatBoundary) {
           tmp[i] = 0.25 * ys[i - 1] + 0.5 * ys[i] + 0.25 * ys[i + 1];
         } else {
           tmp[i] = ys[i];
@@ -1700,9 +1723,1318 @@ export class RailwayScene {
       ys.set(tmp);
     }
 
+    // Strict sub-segment & transverse terrain-triangle clearance pass on open non-tunnel corridors (> 88 m from tunnel portals).
+    // Any remaining terrain above railY within <= 88 m of a tunnel portal is cleanly excavated into a 3D approach cutting trench!
+    const lift = new Float32Array(n);
+    const minRailClearAboveTerr = 0.0048;
+    for (let i = 0; i < n - 1; i++) {
+      const a = stakes[i];
+      const b = stakes[i + 1];
+      if (a.struct === 'tunnel' || b.struct === 'tunnel') continue;
+      const aIsBridge = elevMode === 'viaduct' || a.struct === 'bridge';
+      const bIsBridge = elevMode === 'viaduct' || b.struct === 'bridge';
+      if (!aIsBridge && !bIsBridge && Math.min(distToTunnelM[i], distToTunnelM[i + 1]) <= 88) {
+        continue;
+      }
+      const spanM = Math.max(4, (b.distM ?? (i + 1) * 25) - (a.distM ?? i * 25));
+      const steps = Math.max(4, Math.min(10, Math.ceil(spanM / 6)));
+      for (let k = 0; k <= steps; k++) {
+        const t = k / steps;
+        const ux = (a.x + (b.x - a.x) * t) * WORLD_SCALE;
+        const uz = (a.z + (b.z - a.z) * t) * WORLD_SCALE;
+        let tx = a.tx + (b.tx - a.tx) * t;
+        let tz = a.tz + (b.tz - a.tz) * t;
+        const tl = Math.hypot(tx, tz) || 1;
+        tx /= tl;
+        tz /= tl;
+        const nx = -tz;
+        const nz = tx;
+        const yInterp = ys[i] * (1 - t) + ys[i + 1] * t;
+        const reqClear = (aIsBridge || bIsBridge) ? 0.048 : (minRailClearAboveTerr - railYOffset);
+
+        for (const latMul of [-1, -0.5, 0, 0.5, 1]) {
+          const sx = ux + nx * (corridorHalfWU * latMul);
+          const sz = uz + nz * (corridorHalfWU * latMul);
+          const terrY = this._sampleTerrainMeshY(sx, sz);
+          const needY = Math.max(0.008, terrY + reqClear);
+          const deficit = needY - yInterp;
+          if (deficit > 0) {
+            if (deficit > lift[i]) lift[i] = deficit;
+            if (deficit > lift[i + 1]) lift[i + 1] = deficit;
+          }
+        }
+      }
+    }
+    for (let i = 0; i < n; i++) {
+      if (lift[i] > 0) ys[i] += lift[i];
+    }
+    // Upward-only monotonic smoothing of lifted open-ground stakes so grades stay silky-smooth without losing clearance
+    for (let pass = 0; pass < 2; pass++) {
+      tmp[0] = ys[0];
+      tmp[n - 1] = ys[n - 1];
+      for (let i = 1; i < n - 1; i++) {
+        if (stakes[i].struct === 'tunnel') {
+          tmp[i] = ys[i];
+        } else {
+          tmp[i] = Math.max(ys[i], 0.25 * ys[i - 1] + 0.5 * ys[i] + 0.25 * ys[i + 1]);
+        }
+      }
+      ys.set(tmp);
+    }
+
     for (let i = 0; i < n; i++) {
       stakes[i].renderY = ys[i];
+      stakes[i]._distToTunnelM = distToTunnelM[i];
     }
+  }
+
+  _computeThroatStats(lines) {
+    const throatStats = new Map();
+    const ensureStat = st => {
+      if (!throatStats.has(st.id)) {
+        throatStats.set(st.id, { st, posMaxTc: 0, negMaxTc: 0, maxTc: 0, colorHex: 0xb83a28 });
+      }
+      return throatStats.get(st.id);
+    };
+    for (const line of lines || []) {
+      const tc = line.trackSpec.trackCount;
+      const sA = ensureStat(line.fromStation);
+      if (line.throatSignA >= 0) sA.posMaxTc = Math.max(sA.posMaxTc, tc);
+      else sA.negMaxTc = Math.max(sA.negMaxTc, tc);
+      if (tc >= sA.maxTc) {
+        sA.maxTc = tc;
+        sA.colorHex = line.trackSpec.colorHex;
+      }
+      const sB = ensureStat(line.toStation);
+      if (line.throatSignB >= 0) sB.posMaxTc = Math.max(sB.posMaxTc, tc);
+      else sB.negMaxTc = Math.max(sB.negMaxTc, tc);
+      if (tc >= sB.maxTc) {
+        sB.maxTc = tc;
+        sB.colorHex = line.trackSpec.colorHex;
+      }
+    }
+    return throatStats;
+  }
+
+  _effectiveIntercityTunnelTrackCount(line, allLines, d0, d1, flags = null) {
+    const tc = line.trackSpec.trackCount;
+    if (tc >= 4) return 4;
+    const totalM = line.stakes[line.stakes.length - 1]?.distM ?? 0;
+    const padM = 55;
+    const lo = Math.min(d0, d1) - padM;
+    const hi = Math.max(d0, d1) + padM;
+    if (tc === 2) {
+      const zones = line._cachedPassingZones || (line._cachedPassingZones = computeLinePassingZones(line, allLines));
+      for (let i = 0; i < zones.length; i++) {
+        const z = zones[i];
+        if (hi >= z.distM - PASSING_TURNOUT_HALF_M && lo <= z.distM + PASSING_TURNOUT_HALF_M) {
+          return 4;
+        }
+      }
+      return 2;
+    }
+    // Single-track line: check passing sidings (+1.15 -> needs 4-track width to cover +7.1m!) and station loops (±0.5 -> 2-track)
+    const sidings = line.passingSidings || [];
+    for (let i = 0; i < sidings.length; i++) {
+      const sM = Number.isFinite(sidings[i].distM) ? sidings[i].distM : (sidings[i].distKm || 0) * 1000;
+      if (hi >= sM - SIDING_HALF_LEN_M && lo <= sM + SIDING_HALF_LEN_M) {
+        return 4;
+      }
+    }
+    const hasLoops = flags ? flags.hasSingleStationLoops : totalM > 800;
+    if (hasLoops && (lo <= SINGLE_TURNOUT_END_M || hi >= totalM - SINGLE_TURNOUT_END_M)) {
+      return 2;
+    }
+    return 1;
+  }
+
+  _addTrackClearSegment(ax, az, bx, bz, yA, yB, halfClearU, lineId, isBridge = false, isTunnel = false) {
+    const CELL = 0.5;
+    const seg = { ax, az, bx, bz, yA, yB, halfClearU, lineId, isBridge, isTunnel };
+    const pad = halfClearU + 0.06;
+    const c0 = Math.floor((Math.min(ax, bx) - pad) / CELL);
+    const c1 = Math.floor((Math.max(ax, bx) + pad) / CELL);
+    const r0 = Math.floor((Math.min(az, bz) - pad) / CELL);
+    const r1 = Math.floor((Math.max(az, bz) + pad) / CELL);
+    for (let r = r0; r <= r1; r++) {
+      for (let c = c0; c <= c1; c++) {
+        const key = packChunkKey(c, r);
+        let bkt = this._trackClearGrid.get(key);
+        if (!bkt) {
+          bkt = [];
+          this._trackClearGrid.set(key, bkt);
+        }
+        bkt.push(seg);
+      }
+    }
+  }
+
+  _registerStakesClearance(stakes, i0, i1, lane, physSpacing, railYOffset, halfClearU, lineId, elevMode = 'auto') {
+    if (!stakes || i1 <= i0) return;
+    const laneOffU = lane * physSpacing;
+    let prevX = 0, prevZ = 0, prevY = 0, prevTunnel = false;
+    for (let i = i0; i <= i1; i++) {
+      const s = stakes[i];
+      const tl = Math.hypot(s.tx, s.tz) || 1;
+      const nx = -s.tz / tl;
+      const nz = s.tx / tl;
+      const ux = s.x * WORLD_SCALE + nx * laneOffU;
+      const uz = s.z * WORLD_SCALE + nz * laneOffU;
+      const uy = this._stake3DY(s, railYOffset, elevMode);
+      const isTun = elevMode === 'tunnel' || s.struct === 'tunnel';
+      const isBr = elevMode === 'viaduct' || s.struct === 'bridge';
+      if (i > i0) {
+        this._addTrackClearSegment(prevX, prevZ, ux, uz, prevY, uy, halfClearU, lineId, isBr, prevTunnel && isTun);
+      }
+      prevX = ux;
+      prevZ = uz;
+      prevY = uy;
+      prevTunnel = isTun;
+    }
+  }
+
+  _registerCurvedClearance(stakes, d0, d1, laneFn, physSpacing, railYOffset, halfClearU, lineId, elevMode = 'auto', steps = 16) {
+    const spanM = Math.abs(d1 - d0);
+    if (!stakes || spanM < 3) return;
+    let prevX = 0, prevZ = 0, prevY = 0, prevTun = false;
+    for (let k = 0; k <= steps; k++) {
+      const u = k / steps;
+      const d = d0 + (d1 - d0) * u;
+      const lane = laneFn(u, d);
+      const s = this.trainSim.sampleStake(stakes, d);
+      const tl = Math.hypot(s.tx, s.tz) || 1;
+      const nx = -s.tz / tl;
+      const nz = s.tx / tl;
+      const ux = s.x * WORLD_SCALE + nx * (lane * physSpacing);
+      const uz = s.z * WORLD_SCALE + nz * (lane * physSpacing);
+      const uy = this._stake3DY(s, railYOffset, elevMode);
+      const isTun = elevMode === 'tunnel' || s.struct === 'tunnel';
+      const isBr = elevMode === 'viaduct' || s.struct === 'bridge';
+      if (k > 0) {
+        this._addTrackClearSegment(prevX, prevZ, ux, uz, prevY, uy, halfClearU, lineId, isBr, prevTun && isTun);
+      }
+      prevX = ux;
+      prevZ = uz;
+      prevY = uy;
+      prevTun = isTun;
+    }
+  }
+
+  _isBoxClearOfTracks(ux, uz, radU, yBot, yTop, skipLineId = null) {
+    const CELL = 0.5;
+    const c0 = Math.floor((ux - radU - 0.04) / CELL);
+    const c1 = Math.floor((ux + radU + 0.04) / CELL);
+    const r0 = Math.floor((uz - radU - 0.04) / CELL);
+    const r1 = Math.floor((uz + radU + 0.04) / CELL);
+    for (let r = r0; r <= r1; r++) {
+      for (let c = c0; c <= c1; c++) {
+        const bkt = this._trackClearGrid.get(packChunkKey(c, r));
+        if (!bkt) continue;
+        for (let k = 0; k < bkt.length; k++) {
+          const seg = bkt[k];
+          if (skipLineId && seg.lineId === skipLineId) continue;
+          const vx = seg.bx - seg.ax;
+          const vz = seg.bz - seg.az;
+          const lenSq = vx * vx + vz * vz;
+          const t = lenSq > 1e-9
+            ? Math.max(0, Math.min(1, ((ux - seg.ax) * vx + (uz - seg.az) * vz) / lenSq))
+            : 0;
+          const px = seg.ax + vx * t;
+          const pz = seg.az + vz * t;
+          const dist = Math.hypot(ux - px, uz - pz);
+          if (dist < seg.halfClearU + radU) {
+            const railY = seg.yA + (seg.yB - seg.yA) * t;
+            // Train kinematic gauge spans [railY + 0.0020 .. railY + 0.0455]
+            if (yTop >= railY + 0.0020 && yBot <= railY + 0.0455) {
+              return false;
+            }
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  _isBoxClearOfTunnelTracks(ux, uz, radU, yBot, yTop, skipLineId = null) {
+    const CELL = 0.5;
+    const c0 = Math.floor((ux - radU - 0.04) / CELL);
+    const c1 = Math.floor((ux + radU + 0.04) / CELL);
+    const r0 = Math.floor((uz - radU - 0.04) / CELL);
+    const r1 = Math.floor((uz + radU + 0.04) / CELL);
+    for (let r = r0; r <= r1; r++) {
+      for (let c = c0; c <= c1; c++) {
+        const bkt = this._trackClearGrid.get(packChunkKey(c, r));
+        if (!bkt) continue;
+        for (let k = 0; k < bkt.length; k++) {
+          const seg = bkt[k];
+          if (!seg.isTunnel) continue;
+          if (skipLineId && seg.lineId === skipLineId) continue;
+          const vx = seg.bx - seg.ax;
+          const vz = seg.bz - seg.az;
+          const lenSq = vx * vx + vz * vz;
+          const t = lenSq > 1e-9
+            ? Math.max(0, Math.min(1, ((ux - seg.ax) * vx + (uz - seg.az) * vz) / lenSq))
+            : 0;
+          const px = seg.ax + vx * t;
+          const pz = seg.az + vz * t;
+          if (Math.hypot(ux - px, uz - pz) < seg.halfClearU + radU) {
+            const railY = seg.yA + (seg.yB - seg.yA) * t;
+            if (yTop >= railY + 0.0020 && yBot <= railY + 0.0455) {
+              return false;
+            }
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  _isFootprintClearOfSurfaceTracks(ux, uz, radU) {
+    const CELL = 0.5;
+    const c0 = Math.floor((ux - radU - 0.04) / CELL);
+    const c1 = Math.floor((ux + radU + 0.04) / CELL);
+    const r0 = Math.floor((uz - radU - 0.04) / CELL);
+    const r1 = Math.floor((uz + radU + 0.04) / CELL);
+    for (let r = r0; r <= r1; r++) {
+      for (let c = c0; c <= c1; c++) {
+        const bkt = this._trackClearGrid.get(packChunkKey(c, r));
+        if (!bkt) continue;
+        for (let k = 0; k < bkt.length; k++) {
+          const seg = bkt[k];
+          if (seg.isTunnel) continue;
+          const vx = seg.bx - seg.ax;
+          const vz = seg.bz - seg.az;
+          const lenSq = vx * vx + vz * vz;
+          const t = lenSq > 1e-9
+            ? Math.max(0, Math.min(1, ((ux - seg.ax) * vx + (uz - seg.az) * vz) / lenSq))
+            : 0;
+          const px = seg.ax + vx * t;
+          const pz = seg.az + vz * t;
+          if (Math.hypot(ux - px, uz - pz) < seg.halfClearU + radU) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  _maxTrackRailYInRadius(ux, uz, radU) {
+    const CELL = 0.5;
+    const c0 = Math.floor((ux - radU) / CELL);
+    const c1 = Math.floor((ux + radU) / CELL);
+    const r0 = Math.floor((uz - radU) / CELL);
+    const r1 = Math.floor((uz + radU) / CELL);
+    let maxY = -Infinity;
+    for (let r = r0; r <= r1; r++) {
+      for (let c = c0; c <= c1; c++) {
+        const bkt = this._trackClearGrid.get(packChunkKey(c, r));
+        if (!bkt) continue;
+        for (let k = 0; k < bkt.length; k++) {
+          const seg = bkt[k];
+          if (seg.isTunnel) continue;
+          const mx = (seg.ax + seg.bx) * 0.5;
+          const mz = (seg.az + seg.bz) * 0.5;
+          if (Math.hypot(mx - ux, mz - uz) <= radU) {
+            const hi = Math.max(seg.yA, seg.yB);
+            if (hi > maxY) maxY = hi;
+          }
+        }
+      }
+    }
+    return maxY;
+  }
+
+  _minSurfaceTrackRailYNear(ux, uz, radU, refY) {
+    const CELL = 0.5;
+    const c0 = Math.floor((ux - radU) / CELL);
+    const c1 = Math.floor((ux + radU) / CELL);
+    const r0 = Math.floor((uz - radU) / CELL);
+    const r1 = Math.floor((uz + radU) / CELL);
+    let minRailY = Infinity;
+    for (let r = r0; r <= r1; r++) {
+      for (let c = c0; c <= c1; c++) {
+        const bkt = this._trackClearGrid.get(packChunkKey(c, r));
+        if (!bkt) continue;
+        for (let k = 0; k < bkt.length; k++) {
+          const seg = bkt[k];
+          if (seg.isTunnel) continue;
+          const vx = seg.bx - seg.ax;
+          const vz = seg.bz - seg.az;
+          const lenSq = vx * vx + vz * vz;
+          const t = lenSq > 1e-9
+            ? Math.max(0, Math.min(1, ((ux - seg.ax) * vx + (uz - seg.az) * vz) / lenSq))
+            : 0;
+          const px = seg.ax + vx * t;
+          const pz = seg.az + vz * t;
+          if (Math.hypot(ux - px, uz - pz) < seg.halfClearU + radU) {
+            const railY = seg.yA + (seg.yB - seg.yA) * t;
+            if (Math.abs(refY - railY) < 0.068 && railY < minRailY) {
+              minRailY = railY;
+            }
+          }
+        }
+      }
+    }
+    return minRailY;
+  }
+
+  _maxUnderpassRailYBelow(ux, uz, radU, deckTopY, skipLineId = null) {
+    const CELL = 0.5;
+    const c0 = Math.floor((ux - radU) / CELL);
+    const c1 = Math.floor((ux + radU) / CELL);
+    const r0 = Math.floor((uz - radU) / CELL);
+    const r1 = Math.floor((uz + radU) / CELL);
+    let maxLowerY = -Infinity;
+    for (let r = r0; r <= r1; r++) {
+      for (let c = c0; c <= c1; c++) {
+        const bkt = this._trackClearGrid.get(packChunkKey(c, r));
+        if (!bkt) continue;
+        for (let k = 0; k < bkt.length; k++) {
+          const seg = bkt[k];
+          if (seg.isTunnel) continue;
+          if (skipLineId && seg.lineId === skipLineId) continue;
+          const vx = seg.bx - seg.ax;
+          const vz = seg.bz - seg.az;
+          const lenSq = vx * vx + vz * vz;
+          const t = lenSq > 1e-9
+            ? Math.max(0, Math.min(1, ((ux - seg.ax) * vx + (uz - seg.az) * vz) / lenSq))
+            : 0;
+          const px = seg.ax + vx * t;
+          const pz = seg.az + vz * t;
+          if (Math.hypot(ux - px, uz - pz) < seg.halfClearU + radU) {
+            const railY = seg.yA + (seg.yB - seg.yA) * t;
+            const diff = deckTopY - railY;
+            if (diff > -0.006 && diff < 0.098 && railY > maxLowerY) {
+              maxLowerY = railY;
+            }
+          }
+        }
+      }
+    }
+    return maxLowerY;
+  }
+
+  _addPortalCutoutRecord(rec) {
+    this._portalCutouts.push(rec);
+    const CELL = 0.8;
+    const c0 = Math.floor((rec.ox - rec.maxReachU) / CELL);
+    const c1 = Math.floor((rec.ox + rec.maxReachU) / CELL);
+    const r0 = Math.floor((rec.oz - rec.maxReachU) / CELL);
+    const r1 = Math.floor((rec.oz + rec.maxReachU) / CELL);
+    for (let r = r0; r <= r1; r++) {
+      for (let c = c0; c <= c1; c++) {
+        const key = packChunkKey(c, r);
+        let bkt = this._portalCutGrid.get(key);
+        if (!bkt) {
+          bkt = [];
+          this._portalCutGrid.set(key, bkt);
+        }
+        bkt.push(rec);
+      }
+    }
+  }
+
+  _isTerrainCutOutAt(ux, uy, uz) {
+    if (this._portalCutouts.length === 0) return false;
+    const CELL = 0.8;
+    const bkt = this._portalCutGrid.get(packChunkKey(Math.floor(ux / CELL), Math.floor(uz / CELL)));
+    if (!bkt) return false;
+    for (let i = 0; i < bkt.length; i++) {
+      const c = bkt[i];
+      const dx = ux - c.ox;
+      const dz = uz - c.oz;
+      if (Math.abs(dx) > c.maxReachU || Math.abs(dz) > c.maxReachU) continue;
+      const along = dx * c.dirX + dz * c.dirZ;
+      if (along < -c.backLenU || along > c.fwdLenU) continue;
+      const lat = Math.abs(-dx * c.dirZ + dz * c.dirX);
+      const floorY = c.oy + Math.min(0.0, along) * c.floorSlope;
+      if (along >= 0.0) {
+        if (uy >= floorY - 0.025 && uy <= c.oy + c.crownH && lat <= c.halfW) return true;
+      } else {
+        const trenchHalfW = c.halfW + Math.max(0.0, uy - floorY) * c.batterSlope;
+        if (uy >= floorY - 0.025 && lat <= trenchHalfW) return true;
+      }
+    }
+    return false;
+  }
+
+  _collectLineTunnelCutouts(stakes, getTrackCountFn, railYOffset = 0.0221) {
+    if (!stakes || stakes.length < 3) return;
+    const n = stakes.length;
+    let runStart = -1;
+    for (let i = 0; i <= n; i++) {
+      const isTun = i < n && stakes[i].struct === 'tunnel';
+      if (isTun && runStart < 0) {
+        runStart = i;
+      } else if (!isTun && runStart >= 0) {
+        const firstTun = runStart;
+        const lastTun = i - 1;
+        const d0 = stakes[firstTun].distM ?? 0;
+        const d1 = stakes[lastTun].distM ?? d0;
+        const effTc = getTrackCountFn(d0, d1);
+        const spec = tunnelSectionFor(effTc);
+        const baseHalfWU = spec.halfWidthM * WORLD_SCALE + 0.011;
+        const portalCrownHU = (spec.crownM + 1.55) * ELEV_SCALE;
+
+        const emitPortalAndApproach = (sOutIdx, sInIdx, stepOutSign) => {
+          const sOut = stakes[sOutIdx];
+          const sIn = stakes[sInIdx];
+          const mx = (sOut.x + sIn.x) * 0.5 * WORLD_SCALE;
+          const mz = (sOut.z + sIn.z) * 0.5 * WORLD_SCALE;
+          const my = (this._stake3DY(sOut, 0.014) + this._stake3DY(sIn, 0.014)) * 0.5;
+          let dirX = (sIn.x - sOut.x) * WORLD_SCALE;
+          let dirZ = (sIn.z - sOut.z) * WORLD_SCALE;
+          const halfSpanU = Math.hypot(dirX, dirZ) * 0.5;
+          const dl = Math.hypot(dirX, dirZ) || 1e-4;
+          dirX /= dl;
+          dirZ /= dl;
+
+          const outY = this._stake3DY(sOut, 0.014);
+          const floorSlope = halfSpanU > 1e-4 ? (my - outY) / halfSpanU : 0.0;
+          const backU = Math.max(0.18, halfSpanU + 0.05);
+          const fwdU = 0.34;
+          const maxReachU = Math.max(backU, fwdU) + baseHalfWU + 0.22;
+
+          // 1. Portal mouth hole (capped at crownH inside mountain so mountain top stays intact!) + immediate front apron
+          this._addPortalCutoutRecord({
+            ox: mx,
+            oy: my,
+            oz: mz,
+            maxReachU,
+            dirX,
+            dirZ,
+            halfW: baseHalfWU,
+            backLenU: backU,
+            fwdLenU: fwdU,
+            crownH: portalCrownHU,
+            batterSlope: 0.38,
+            floorSlope
+          });
+
+          // 2. Curve-following open-sky approach cutting segments out to 95m wherever hillside terrain exceeds railY
+          let curIdx = sOutIdx;
+          let accM = halfSpanU / WORLD_SCALE;
+          while (accM < 98) {
+            const nextOutIdx = curIdx + stepOutSign;
+            if (nextOutIdx < 0 || nextOutIdx >= n) break;
+            const sNear = stakes[curIdx];
+            const sFar = stakes[nextOutIdx];
+            if (sFar.struct === 'tunnel') break;
+            const segLenM = Math.abs((sNear.distM ?? 0) - (sFar.distM ?? 0)) || 25;
+            const ax = sNear.x * WORLD_SCALE, az = sNear.z * WORLD_SCALE;
+            const bx = sFar.x * WORLD_SCALE, bz = sFar.z * WORLD_SCALE;
+            const yNear = this._stake3DY(sNear, 0.014);
+            const yFar = this._stake3DY(sFar, 0.014);
+
+            // Check if any terrain point across this approach segment is higher than railY - 0.002
+            let needsCut = false;
+            let sdx = ax - bx, sdz = az - bz;
+            const sLenU = Math.hypot(sdx, sdz) || 1e-4;
+            sdx /= sLenU;
+            sdz /= sLenU;
+            const snx = -sdz, snz = sdx;
+            for (const t of [0, 0.33, 0.67, 1.0]) {
+              const px = bx + (ax - bx) * t;
+              const pz = bz + (az - bz) * t;
+              const railHere = (yFar + (yNear - yFar) * t) + (railYOffset - 0.014);
+              for (const lw of [-baseHalfWU, 0, +baseHalfWU]) {
+                if (this._sampleTerrainMeshY(px + snx * lw, pz + snz * lw) > railHere - 0.002) {
+                  needsCut = true;
+                  break;
+                }
+              }
+              if (needsCut) break;
+            }
+
+            if (needsCut) {
+              const segSlope = (yNear - yFar) / sLenU;
+              const segReach = sLenU + baseHalfWU + 0.25;
+              this._addPortalCutoutRecord({
+                ox: ax,
+                oy: yNear,
+                oz: az,
+                maxReachU: segReach,
+                dirX: sdx,
+                dirZ: sdz,
+                halfW: baseHalfWU,
+                backLenU: sLenU + 0.055,
+                fwdLenU: 0.045,
+                crownH: 40.0, // open-sky cutting outside mountain
+                batterSlope: 0.38,
+                floorSlope: segSlope
+              });
+            }
+            accM += segLenM;
+            curIdx = nextOutIdx;
+          }
+        };
+
+        if (firstTun > 0) {
+          emitPortalAndApproach(firstTun - 1, firstTun, -1);
+        }
+        if (lastTun < n - 1) {
+          emitPortalAndApproach(lastTun + 1, lastTun, +1);
+        }
+        runStart = -1;
+      }
+    }
+  }
+
+  _updatePortalCutoutTexture() {
+    const count = Math.min(512, this._portalCutouts.length);
+    const texH = Math.max(1, count);
+    const data = new Float32Array(4 * texH * 4);
+    for (let i = 0; i < count; i++) {
+      const c = this._portalCutouts[i];
+      const base = i * 16;
+      // Texel 0: (ox, oy, oz, maxReachU)
+      data[base + 0] = c.ox;
+      data[base + 1] = c.oy;
+      data[base + 2] = c.oz;
+      data[base + 3] = c.maxReachU;
+      // Texel 1: (dirX, dirZ, halfW, backLenU)
+      data[base + 4] = c.dirX;
+      data[base + 5] = c.dirZ;
+      data[base + 6] = c.halfW;
+      data[base + 7] = c.backLenU;
+      // Texel 2: (fwdLenU, crownH, batterSlope, floorSlope)
+      data[base + 8] = c.fwdLenU;
+      data[base + 9] = c.crownH;
+      data[base + 10] = c.batterSlope;
+      data[base + 11] = c.floorSlope;
+    }
+    if (this._portalCutTex) {
+      this._portalCutTex.dispose();
+    }
+    const tex = new THREE.DataTexture(data, 4, texH, THREE.RGBAFormat, THREE.FloatType);
+    tex.minFilter = THREE.NearestFilter;
+    tex.magFilter = THREE.NearestFilter;
+    tex.generateMipmaps = false;
+    tex.needsUpdate = true;
+    this._portalCutTex = tex;
+    this._portalCutUniforms.uPortalCutTex.value = tex;
+    this._portalCutUniforms.uPortalCutCount.value = count;
+    this._portalCutUniforms.uPortalCutTexH.value = texH;
+  }
+
+  /**
+   * Precomputes all intercity, terminal-stub & urban railway vertical profiles, enforces rail-over-rail
+   * bridge headroom, builds the 3D track-clearance spatial index (`_trackClearGrid`), and compiles
+   * all 3D mountain tunnel-portal & approach-cutting cutouts (`_portalCutouts`) BEFORE urban streets,
+   * highways, station train-sheds, viaducts, trusses, and wayside structures are generated!
+   */
+  _prepareRailwayProfilesAndClearanceIndex(lines = [], urbanRailData = null) {
+    this._trackClearGrid.clear();
+    this._portalCutouts = [];
+    this._portalCutGrid.clear();
+
+    const urbanLines = urbanRailData?.urbanLines || [];
+    const throatStats = this._computeThroatStats(lines);
+
+    // 1. Precompute smooth vertical profiles for all intercity lines
+    for (const line of lines) {
+      line._cachedPassingZones = null;
+      const stakes = line.stakes;
+      if (!stakes || stakes.length < 2) continue;
+      const totalM = stakes[stakes.length - 1].distM;
+      const tc = line.trackSpec.trackCount;
+      const corridorHalfW = tc === 4 ? 0.115 : tc === 2 ? 0.095 : 0.075;
+      const flatZones = [
+        { startM: 0, endM: 135 },
+        { startM: Math.max(0, totalM - 135), endM: totalM }
+      ];
+      if (Array.isArray(line.commuterStops)) {
+        for (const cs of line.commuterStops) {
+          if (cs && Number.isFinite(cs.distM)) {
+            flatZones.push({ startM: Math.max(0, cs.distM - 135), endM: Math.min(totalM, cs.distM + 135) });
+          }
+        }
+      }
+      this._precomputeSmoothStakeY(stakes, 'auto', flatZones, corridorHalfW, 0.0221);
+    }
+
+    // 1b. Precompute dead-end terminal stubs & unify shared intercity station renderY across all co-terminal lines!
+    for (const info of throatStats.values()) {
+      const hasPos = info.posMaxTc > 0;
+      const hasNeg = info.negMaxTc > 0;
+      if (hasPos === hasNeg) continue;
+      const st = info.st;
+      const stubSign = hasPos ? -1 : 1;
+      const dx = (st.axisDirX ?? 0) * stubSign;
+      const dz = (st.axisDirZ ?? 1) * stubSign;
+      const stubLenM = st.tier === '特等枢纽' ? 165 : st.tier === '一等干线站' ? 140 : 112;
+      const baseDesignY = Number.isFinite(st.intercityDesignY) ? st.intercityDesignY : Math.max(4.0, st.elevation + 1.6);
+      const isElev = baseDesignY - st.elevation >= 3.6;
+      const stubStruct = isElev ? 'bridge' : 'ground';
+      const elevMode = isElev ? 'viaduct' : 'auto';
+      const stubStakes = [
+        { x: st.x, z: st.z, distM: 0, designY: baseDesignY, struct: stubStruct, tx: dx, tz: dz },
+        { x: st.x + dx * (stubLenM * 0.5), z: st.z + dz * (stubLenM * 0.5), distM: stubLenM * 0.5, designY: baseDesignY, struct: stubStruct, tx: dx, tz: dz },
+        { x: st.x + dx * stubLenM, z: st.z + dz * stubLenM, distM: stubLenM, designY: baseDesignY, struct: stubStruct, tx: dx, tz: dz }
+      ];
+      this._precomputeSmoothStakeY(stubStakes, elevMode, [{ startM: 0, endM: stubLenM }], 0.10, 0.0221);
+      info._stubSpec = { stubStakes, isElev, elevMode, stubLenM, baseDesignY, stubStruct, dx, dz };
+    }
+
+    const stationRenderY = new Map();
+    const recordStY = (stId, y) => {
+      if (!Number.isFinite(y)) return;
+      const cur = stationRenderY.get(stId);
+      if (cur === undefined || y > cur) stationRenderY.set(stId, y);
+    };
+    for (const info of throatStats.values()) {
+      if (info._stubSpec) {
+        for (const s of info._stubSpec.stubStakes) recordStY(info.st.id, s.renderY);
+      }
+    }
+    for (const line of lines) {
+      const stakes = line.stakes;
+      if (!stakes || stakes.length < 2) continue;
+      const totalM = stakes[stakes.length - 1].distM;
+      for (let i = 0; i < stakes.length; i++) {
+        const s = stakes[i];
+        if (s.struct === 'tunnel') continue;
+        if (s.distM <= 135) recordStY(line.fromStation.id, s.renderY);
+        if (s.distM >= totalM - 135) recordStY(line.toStation.id, s.renderY);
+      }
+    }
+    const lockSharedStationEnds = () => {
+      for (const info of throatStats.values()) {
+        const ySt = stationRenderY.get(info.st.id);
+        if (ySt !== undefined && info._stubSpec) {
+          for (const s of info._stubSpec.stubStakes) s.renderY = ySt;
+        }
+      }
+      for (const line of lines) {
+        const stakes = line.stakes;
+        if (!stakes || stakes.length < 2) continue;
+        const totalM = stakes[stakes.length - 1].distM;
+        const yFrom = stationRenderY.get(line.fromStation.id);
+        const yTo = stationRenderY.get(line.toStation.id);
+        for (let i = 0; i < stakes.length; i++) {
+          const s = stakes[i];
+          if (s.struct === 'tunnel') continue;
+          if (yFrom !== undefined && s.distM < 360) {
+            if (s.distM <= 135) {
+              s.renderY = Math.max(s.renderY, yFrom);
+            } else {
+              const w = 0.5 * (1 + Math.cos((Math.PI * (s.distM - 135)) / 225));
+              s.renderY = s.renderY + Math.max(0, yFrom - s.renderY) * w;
+            }
+          }
+          const dEnd = totalM - s.distM;
+          if (yTo !== undefined && dEnd < 360) {
+            if (dEnd <= 135) {
+              s.renderY = Math.max(s.renderY, yTo);
+            } else {
+              const w = 0.5 * (1 + Math.cos((Math.PI * (dEnd - 135)) / 225));
+              s.renderY = s.renderY + Math.max(0, yTo - s.renderY) * w;
+            }
+          }
+        }
+      }
+    };
+    lockSharedStationEnds();
+
+    // 2. Precompute smooth vertical profiles for all urban & coastal lines
+    for (const uLine of urbanLines) {
+      const stakes = uLine.stakes;
+      if (!stakes || stakes.length < 3) continue;
+      const isTram = uLine.spec.code === 'urban_tram';
+      const isLoop = uLine.spec.code === 'urban_loop';
+      const isMetro = uLine.spec.code === 'urban_metro';
+      const isBranch = Boolean(uLine.isBranch);
+      const elevMode = isMetro ? 'tunnel' : isLoop ? 'viaduct' : 'auto';
+      const uTotalM = stakes[stakes.length - 1].distM;
+      const uFlatZones = [];
+      if (!isMetro && Array.isArray(uLine.stops)) {
+        for (const st of uLine.stops) {
+          if (!st || !Number.isFinite(st.distM)) continue;
+          if (isBranch && (st.distM < 105 || st.distM > uTotalM - 105)) continue;
+          uFlatZones.push({ startM: Math.max(0, st.distM - 55), endM: Math.min(uTotalM, st.distM + 55) });
+        }
+      }
+      const uHalfW = isTram ? 0.036 : 0.052;
+      this._precomputeSmoothStakeY(stakes, elevMode, uFlatZones, uHalfW, 0.0219);
+    }
+
+    // 2b. Lock urban child branch junctions (start/end throats) seamlessly to their parent urban line's exact renderY!
+    const urbanLineById = new Map(urbanLines.map(u => [u.id, u]));
+    const syncUrbanBranchesToParent = () => {
+      for (const uLine of urbanLines) {
+        if (!uLine.parentLineId || !uLine.stakes || uLine.stakes.length < 3) continue;
+        const parent = urbanLineById.get(uLine.parentLineId);
+        if (!parent || !parent.stakes || parent.stakes.length < 2) continue;
+        const stakes = uLine.stakes;
+        const totalU = stakes[stakes.length - 1].distM ?? 0;
+        const sampleClosestParentY = (wx, wz) => {
+          let bestD2 = Infinity;
+          let bestY = null;
+          for (let j = 0; j < parent.stakes.length - 1; j++) {
+            const p0 = parent.stakes[j], p1 = parent.stakes[j + 1];
+            const vx = p1.x - p0.x, vz = p1.z - p0.z;
+            const lenSq = vx * vx + vz * vz;
+            const t = lenSq > 1e-6 ? Math.max(0, Math.min(1, ((wx - p0.x) * vx + (wz - p0.z) * vz) / lenSq)) : 0;
+            const qx = p0.x + vx * t, qz = p0.z + vz * t;
+            const d2 = (wx - qx) * (wx - qx) + (wz - qz) * (wz - qz);
+            if (d2 < bestD2) {
+              bestD2 = d2;
+              bestY = (p0.renderY ?? 0) * (1 - t) + (p1.renderY ?? 0) * t;
+            }
+          }
+          return bestD2 <= 36 * 36 ? { distM: Math.sqrt(bestD2), y: bestY } : null;
+        };
+
+        const startHit = sampleClosestParentY(stakes[0].x, stakes[0].z);
+        if (startHit && Number.isFinite(startHit.y)) {
+          const delta0 = startHit.y - stakes[0].renderY;
+          for (let i = 0; i < stakes.length; i++) {
+            const d = stakes[i].distM ?? i * 25;
+            if (d > 220) break;
+            const nearHit = d <= 45 ? sampleClosestParentY(stakes[i].x, stakes[i].z) : null;
+            if (nearHit && nearHit.distM <= 24) {
+              stakes[i].renderY = nearHit.y;
+            } else {
+              const w = d <= 30 ? 1.0 : 0.5 * (1 + Math.cos((Math.PI * (d - 30)) / 190));
+              stakes[i].renderY += delta0 * w;
+            }
+          }
+        }
+        const endStake = stakes[stakes.length - 1];
+        const endHit = sampleClosestParentY(endStake.x, endStake.z);
+        if (endHit && Number.isFinite(endHit.y)) {
+          const delta1 = endHit.y - endStake.renderY;
+          for (let i = stakes.length - 1; i >= 0; i--) {
+            const dEnd = totalU - (stakes[i].distM ?? i * 25);
+            if (dEnd > 220) break;
+            const nearHit = dEnd <= 45 ? sampleClosestParentY(stakes[i].x, stakes[i].z) : null;
+            if (nearHit && nearHit.distM <= 24) {
+              stakes[i].renderY = nearHit.y;
+            } else {
+              const w = dEnd <= 30 ? 1.0 : 0.5 * (1 + Math.cos((Math.PI * (dEnd - 30)) / 190));
+              stakes[i].renderY += delta1 * w;
+            }
+          }
+        }
+      }
+    };
+    syncUrbanBranchesToParent();
+
+    // 3. Enforce >= 8.3 m (0.106 u) vertical clearance wherever an elevated railway bridges OVER a lower railway
+    // using exact 2D segment-to-segment distance while never splitting shared co-terminal station throats or branch junctions!
+    const segSegClosest2D = (ax0, az0, ax1, az1, bx0, bz0, bx1, bz1) => {
+      const ux = ax1 - ax0, uz = az1 - az0;
+      const vx = bx1 - bx0, vz = bz1 - bz0;
+      const wx = ax0 - bx0, wz = az0 - bz0;
+      const a = ux * ux + uz * uz;
+      const b = ux * vx + uz * vz;
+      const c = vx * vx + vz * vz;
+      const d = ux * wx + uz * wz;
+      const e = vx * wx + vz * wz;
+      const D = a * c - b * b;
+      let sc, sN, sD = D;
+      let tc, tN, tD = D;
+      if (D < 1e-10) {
+        sN = 0.0; sD = 1.0; tN = e; tD = c;
+      } else {
+        sN = b * e - c * d;
+        tN = a * e - b * d;
+        if (sN < 0.0) { sN = 0.0; tN = e; tD = c; }
+        else if (sN > sD) { sN = sD; tN = e + b; tD = c; }
+      }
+      if (tN < 0.0) {
+        tN = 0.0;
+        if (-d < 0.0) sN = 0.0;
+        else if (-d > a) sN = sD;
+        else { sN = -d; sD = a; }
+      } else if (tN > tD) {
+        tN = tD;
+        if (-d + b < 0.0) sN = 0.0;
+        else if (-d + b > a) sN = sD;
+        else { sN = -d + b; sD = a; }
+      }
+      sc = Math.abs(sN) < 1e-10 ? 0.0 : sN / sD;
+      tc = Math.abs(tN) < 1e-10 ? 0.0 : tN / tD;
+      const dx = wx + sc * ux - tc * vx;
+      const dz = wz + sc * uz - tc * vz;
+      return { dist: Math.hypot(dx, dz), ta: sc, tb: tc };
+    };
+
+    const stubCorridors = [];
+    for (const info of throatStats.values()) {
+      if (!info._stubSpec) continue;
+      const { stubStakes, stubLenM } = info._stubSpec;
+      const hwStub = info.maxTc === 4 ? 0.124 : 0.076;
+      stubCorridors.push({
+        id: `__stub_${info.st.id}__`,
+        isIntercity: true,
+        isStub: true,
+        stakes: stubStakes,
+        totalM: stubLenM,
+        fromStId: info.st.id,
+        toStId: null,
+        parentId: null,
+        isLoop: false,
+        isMetro: false,
+        halfWAt: () => hwStub,
+        railOff: 0.0221
+      });
+    }
+
+    const allCorridors = [
+      ...lines.map(l => {
+        const tc = l.trackSpec.trackCount;
+        const zones = tc === 2
+          ? (l._cachedPassingZones || (l._cachedPassingZones = computeLinePassingZones(l, lines)))
+          : null;
+        const sidings = tc === 1 ? (l.passingSidings || []) : null;
+        return {
+          id: l.id,
+          isIntercity: true,
+          isStub: false,
+          stakes: l.stakes,
+          totalM: l.stakes?.[l.stakes.length - 1]?.distM ?? 0,
+          fromStId: l.fromStation?.id || null,
+          toStId: l.toStation?.id || null,
+          parentId: null,
+          isLoop: false,
+          isMetro: false,
+          halfWAt: d => {
+            if (tc === 4) return 0.124;
+            if (tc === 2) {
+              for (let zi = 0; zi < zones.length; zi++) {
+                if (Math.abs(d - zones[zi].distM) <= PASSING_TURNOUT_HALF_M + 24) return 0.154;
+              }
+              return 0.076;
+            }
+            for (let si = 0; si < sidings.length; si++) {
+              const sM = Number.isFinite(sidings[si].distM) ? sidings[si].distM : (sidings[si].distKm || 0) * 1000;
+              if (Math.abs(d - sM) <= SIDING_HALF_LEN_M + 24) return 0.106;
+            }
+            return 0.070;
+          },
+          railOff: 0.0221
+        };
+      }),
+      ...stubCorridors,
+      ...urbanLines.map(u => ({
+        id: u.id,
+        isIntercity: false,
+        isStub: false,
+        isTram: u.spec.code === 'urban_tram',
+        stakes: u.stakes,
+        totalM: u.stakes?.[u.stakes.length - 1]?.distM ?? 0,
+        fromStId: null,
+        toStId: null,
+        parentId: u.parentLineId || null,
+        isLoop: u.spec.code === 'urban_loop',
+        isMetro: u.spec.code === 'urban_metro',
+        halfWAt: () => 0.058,
+        railOff: 0.0219
+      }))
+    ];
+
+    for (let sepPass = 0; sepPass < 2; sepPass++) {
+      const snapStep3 = allCorridors.map(c => (c.stakes ? Float32Array.from(c.stakes, s => s.renderY ?? 0) : null));
+      const liftStep3 = allCorridors.map(c => (c.stakes ? new Float32Array(c.stakes.length) : null));
+
+      for (let aIdx = 0; aIdx < allCorridors.length; aIdx++) {
+        const ca = allCorridors[aIdx];
+        if (ca.isMetro || ca.isStub || !ca.stakes || ca.stakes.length < 2) continue;
+        const ySnapA = snapStep3[aIdx];
+        const lArrA = liftStep3[aIdx];
+        const nA = ca.stakes.length;
+        for (let i = 0; i < nA - 1; i++) {
+          const a0 = ca.stakes[i], a1 = ca.stakes[i + 1];
+          if (a0.struct === 'tunnel' || a1.struct === 'tunnel') continue;
+          const aBridge = ca.isLoop || a0.struct === 'bridge' || a1.struct === 'bridge';
+          if (!aBridge) continue;
+          const ax0 = a0.x * WORLD_SCALE, az0 = a0.z * WORLD_SCALE;
+          const ax1 = a1.x * WORLD_SCALE, az1 = a1.z * WORLD_SCALE;
+          for (let bIdx = 0; bIdx < allCorridors.length; bIdx++) {
+            if (aIdx === bIdx) continue;
+            const cb = allCorridors[bIdx];
+            if (cb.isMetro || !cb.stakes || cb.stakes.length < 2) continue;
+            const ySnapB = snapStep3[bIdx];
+            for (let j = 0; j < cb.stakes.length - 1; j++) {
+              const b0 = cb.stakes[j], b1 = cb.stakes[j + 1];
+              if (b0.struct === 'tunnel' && b1.struct === 'tunnel') continue;
+              const bx0 = b0.x * WORLD_SCALE, bz0 = b0.z * WORLD_SCALE;
+              if (Math.abs(ax0 - bx0) > 0.78 || Math.abs(az0 - bz0) > 0.78) continue;
+              const bx1 = b1.x * WORLD_SCALE, bz1 = b1.z * WORLD_SCALE;
+              const hit = segSegClosest2D(ax0, az0, ax1, az1, bx0, bz0, bx1, bz1);
+              const da = (a0.distM ?? i * 25) + ((a1.distM ?? (i + 1) * 25) - (a0.distM ?? i * 25)) * hit.ta;
+              const db = (b0.distM ?? j * 25) + ((b1.distM ?? (j + 1) * 25) - (b0.distM ?? j * 25)) * hit.tb;
+              if (hit.dist >= ca.halfWAt(da) + cb.halfWAt(db) + 0.042) continue;
+
+              // Skip co-terminal intercity station approaches & urban branch divergence throats!
+              const sharedFromA = ca.fromStId && da < 1950 && (
+                (ca.fromStId === cb.fromStId && (cb.isStub || db < 1950)) ||
+                (ca.fromStId === cb.toStId && cb.totalM - db < 1950)
+              );
+              const sharedToA = ca.toStId && ca.totalM - da < 1950 && (
+                (ca.toStId === cb.fromStId && (cb.isStub || db < 1950)) ||
+                (ca.toStId === cb.toStId && cb.totalM - db < 1950)
+              );
+              if (sharedFromA || sharedToA) continue;
+              if (ca.parentId === cb.id && (da < 260 || ca.totalM - da < 260)) continue;
+              if (cb.parentId === ca.id && (db < 260 || cb.totalM - db < 260)) continue;
+
+              const ay = (ySnapA[i] * (1 - hit.ta) + ySnapA[i + 1] * hit.ta) + ca.railOff;
+              const by = (ySnapB[j] * (1 - hit.tb) + ySnapB[j + 1] * hit.tb) + cb.railOff;
+              const bBridge = cb.isStub || cb.isLoop || b0.struct === 'bridge' || b1.struct === 'bridge';
+              const diff = ay - by;
+              const caPinned = Boolean((ca.fromStId && da < 280) || (ca.toStId && ca.totalM - da < 280));
+              const cbPinned = Boolean(cb.isStub || (cb.fromStId && db < 280) || (cb.toStId && cb.totalM - db < 280));
+              let aIsUpper = false;
+              if (ca.isIntercity && cb.isTram) {
+                // Heavy intercity bridge crossing a streetcar/tram line ALWAYS stays consistently above the tram!
+                aIsUpper = true;
+              } else if (ca.isTram && cb.isIntercity && bBridge) {
+                aIsUpper = false;
+              } else if (!bBridge) {
+                // An elevated/bridge railway crossing a ground-level tram or railway ALWAYS bridges cleanly OVER it!
+                aIsUpper = true;
+              } else if (caPinned && !cbPinned) {
+                aIsUpper = false;
+              } else if (cbPinned && !caPinned) {
+                aIsUpper = true;
+              } else {
+                aIsUpper = diff > 0.002 || (Math.abs(diff) <= 0.002 && aIdx < bIdx);
+              }
+              if (aIsUpper && diff < 0.108) {
+                const liftNeed = 0.108 - diff;
+                const kSpan = ca.isLoop ? 18 : 16;
+                for (let dkIdx = -kSpan; dkIdx <= kSpan + 1; dkIdx++) {
+                  let k = i + dkIdx;
+                  if (ca.isLoop) {
+                    k = ((k % (nA - 1)) + (nA - 1)) % (nA - 1);
+                  } else if (k < 0 || k >= nA) {
+                    continue;
+                  }
+                  let dk = Math.abs((ca.stakes[k].distM ?? k * 25) - da);
+                  if (ca.isLoop && ca.totalM > 0) dk = Math.min(dk, Math.abs(ca.totalM - dk));
+                  if (dk < 345 && ca.stakes[k].struct !== 'tunnel') {
+                    const lockLimit = cb.isTram ? 45 : 105;
+                    const atLockedFrom = ca.fromStId && (ca.stakes[k].distM ?? 0) <= lockLimit;
+                    const atLockedTo = ca.toStId && ca.totalM - (ca.stakes[k].distM ?? 0) <= lockLimit;
+                    if (atLockedFrom || atLockedTo) continue;
+                    const w = dk <= 46 ? 1.0 : 0.5 * (1 + Math.cos((Math.PI * (dk - 46)) / 299));
+                    if (liftNeed * w > lArrA[k]) lArrA[k] = liftNeed * w;
+                    if (ca.isLoop && k === 0 && liftNeed * w > lArrA[nA - 1]) lArrA[nA - 1] = liftNeed * w;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      for (let aIdx = 0; aIdx < allCorridors.length; aIdx++) {
+        const ca = allCorridors[aIdx];
+        const lArr = liftStep3[aIdx];
+        if (!ca.stakes || !lArr) continue;
+        for (let k = 0; k < ca.stakes.length; k++) {
+          if (lArr[k] > 0) {
+            ca.stakes[k].renderY = snapStep3[aIdx][k] + lArr[k];
+            if (ca.fromStId && (ca.stakes[k].distM ?? 0) <= 105) recordStY(ca.fromStId, ca.stakes[k].renderY);
+            if (ca.toStId && ca.totalM - (ca.stakes[k].distM ?? 0) <= 105) recordStY(ca.toStId, ca.stakes[k].renderY);
+          }
+        }
+      }
+      lockSharedStationEnds();
+      syncUrbanBranchesToParent();
+    }
+
+    // 3b. Direct Pointwise Co-Terminal Parallel Throat Equalizer + Parabolic Vertical-Curve Rounding
+    // Converges all overlapping shared-station throats (within 1950 m) to identical coplanar height without leapfrog!
+    for (let pass = 0; pass < 12; pass++) {
+      const snapEq = allCorridors.map(c => (c.stakes ? Float32Array.from(c.stakes, s => s.renderY ?? 0) : null));
+      let anyChange = false;
+      for (let aIdx = 0; aIdx < allCorridors.length; aIdx++) {
+        const ca = allCorridors[aIdx];
+        if (!ca.isIntercity || ca.isStub || !ca.stakes || ca.stakes.length < 2) continue;
+        const ySnapA = snapEq[aIdx];
+        for (let bIdx = 0; bIdx < allCorridors.length; bIdx++) {
+          if (aIdx === bIdx) continue;
+          const cb = allCorridors[bIdx];
+          if (!cb.isIntercity || !cb.stakes || cb.stakes.length < 2) continue;
+          const ySnapB = snapEq[bIdx];
+
+          const sharedStations = [];
+          if (ca.fromStId && (ca.fromStId === cb.fromStId || ca.fromStId === cb.toStId)) {
+            sharedStations.push({ stId: ca.fromStId, aAtStart: true, bAtStart: ca.fromStId === cb.fromStId });
+          }
+          if (ca.toStId && (ca.toStId === cb.fromStId || ca.toStId === cb.toStId)) {
+            sharedStations.push({ stId: ca.toStId, aAtStart: false, bAtStart: ca.toStId === cb.fromStId });
+          }
+          if (sharedStations.length === 0) continue;
+
+          for (const sh of sharedStations) {
+            for (let i = 0; i < ca.stakes.length; i++) {
+              const sa = ca.stakes[i];
+              if (sa.struct === 'tunnel') continue;
+              const da = sa.distM ?? i * 25;
+              const distFromStA = sh.aAtStart ? da : (ca.totalM - da);
+              if (distFromStA > 1950) continue;
+              const px = sa.x * WORLD_SCALE, pz = sa.z * WORLD_SCALE;
+
+              let targetY = sa.renderY;
+              for (let j = 0; j < cb.stakes.length - 1; j++) {
+                const b0 = cb.stakes[j], b1 = cb.stakes[j + 1];
+                if (b0.struct === 'tunnel' || b1.struct === 'tunnel') continue;
+                const db0 = b0.distM ?? j * 25;
+                const distFromStB = cb.isStub ? db0 : (sh.bAtStart ? db0 : (cb.totalM - db0));
+                if (distFromStB > 2000) continue;
+
+                const bx0 = b0.x * WORLD_SCALE, bz0 = b0.z * WORLD_SCALE;
+                const bx1 = b1.x * WORLD_SCALE, bz1 = b1.z * WORLD_SCALE;
+                const vx = bx1 - bx0, vz = bz1 - bz0;
+                const lenSq = vx * vx + vz * vz;
+                const t = lenSq > 1e-9 ? Math.max(0, Math.min(1, ((px - bx0) * vx + (pz - bz0) * vz) / lenSq)) : 0;
+                const qx = bx0 + vx * t, qz = bz0 + vz * t;
+                const dist2D = Math.hypot(px - qx, pz - qz);
+                const db = db0 + ((b1.distM ?? (j + 1) * 25) - db0) * t;
+                const fullOverlap = ca.halfWAt(da) + cb.halfWAt(db) + 0.032;
+                const taperLim = fullOverlap + 0.085;
+                if (dist2D >= taperLim) continue;
+
+                const yB = ySnapB[j] * (1 - t) + ySnapB[j + 1] * t;
+                const diffB = yB - ySnapA[i];
+                if (diffB > 0.00005 && diffB < 0.096) {
+                  const latW = dist2D <= fullOverlap
+                    ? 1.0
+                    : 0.5 * (1 + Math.cos((Math.PI * (dist2D - fullOverlap)) / 0.085));
+                  const candY = ySnapA[i] + diffB * latW;
+                  if (candY > targetY) targetY = candY;
+                }
+              }
+              if (targetY > sa.renderY + 1e-5) {
+                sa.renderY = targetY;
+                anyChange = true;
+                if (ca.fromStId && da <= 115) recordStY(ca.fromStId, targetY);
+                if (ca.toStId && ca.totalM - da <= 115) recordStY(ca.toStId, targetY);
+              }
+            }
+          }
+        }
+      }
+      // Monotonic parabolic vertical-curve rounding along all non-tunnel corridors (eliminates concave grade kinks!)
+      for (let aIdx = 0; aIdx < allCorridors.length; aIdx++) {
+        const ca = allCorridors[aIdx];
+        if (ca.isMetro || ca.isStub || !ca.stakes || ca.stakes.length < 3) continue;
+        const nS = ca.stakes.length;
+        const sm = Float32Array.from(ca.stakes, s => s.renderY ?? 0);
+        for (let k = 1; k < nS - 1; k++) {
+          if (ca.stakes[k].struct === 'tunnel') continue;
+          const avg = 0.25 * sm[k - 1] + 0.5 * sm[k] + 0.25 * sm[k + 1];
+          if (avg > ca.stakes[k].renderY + 1e-5) {
+            ca.stakes[k].renderY = avg;
+            anyChange = true;
+            const dk = ca.stakes[k].distM ?? k * 25;
+            if (ca.fromStId && dk <= 105) recordStY(ca.fromStId, avg);
+            if (ca.toStId && ca.totalM - dk <= 105) recordStY(ca.toStId, avg);
+          }
+        }
+      }
+      lockSharedStationEnds();
+      if (!anyChange && pass >= 3) break;
+    }
+    syncUrbanBranchesToParent();
+
+    // 4. Populate `_trackClearGrid` across ALL active tracks, turnouts, crossovers, passing loops, sidings, terminal stubs & urban lines!
+    const INTERCITY_CLEAR_U = 0.0184;
+    for (const info of throatStats.values()) {
+      if (!info._stubSpec) continue;
+      const { stubStakes, elevMode } = info._stubSpec;
+      const lanes = info.maxTc === 4 ? [-1.5, -0.5, 0.5, 1.5] : [-0.5, 0.5];
+      for (const lane of lanes) {
+        this._registerStakesClearance(stubStakes, 0, 2, lane, REAL_TRACK_SPACING, 0.0221, INTERCITY_CLEAR_U, `__stub_${info.st.id}__`, elevMode);
+      }
+    }
+    this._cachedThroatStats = throatStats;
+
+    for (const line of lines) {
+      const stakes = line.stakes;
+      if (!stakes || stakes.length < 2) continue;
+      const totalM = stakes[stakes.length - 1].distM;
+      const tc = line.trackSpec.trackCount;
+      const laneIndices = tc === 4 ? [-1.5, -0.5, 0.5, 1.5] : tc === 2 ? [-0.5, 0.5] : [0.0];
+
+      const statA = throatStats.get(line.fromStation.id);
+      const oppTcA = line.throatSignA >= 0 ? statA.negMaxTc : statA.posMaxTc;
+      const sameTcA = line.throatSignA >= 0 ? statA.posMaxTc : statA.negMaxTc;
+      const taperQuadOuterA = tc === 4 && oppTcA === 1 && sameTcA === 4 && totalM > 1100;
+
+      const statB = throatStats.get(line.toStation.id);
+      const oppTcB = line.throatSignB >= 0 ? statB.negMaxTc : statB.posMaxTc;
+      const sameTcB = line.throatSignB >= 0 ? statB.posMaxTc : statB.negMaxTc;
+      const taperQuadOuterB = tc === 4 && oppTcB === 1 && sameTcB === 4 && totalM > 1100;
+      const hasSingleStationLoops = tc === 1 && totalM > 800;
+
+      for (const lane of laneIndices) {
+        const isOuterQuad = tc === 4 && Math.abs(lane) > 1.0;
+        let r0 = hasSingleStationLoops ? Math.min(stakes.length - 1, 4) : 0;
+        let r1 = hasSingleStationLoops ? Math.max(0, stakes.length - 5) : stakes.length - 1;
+        if (isOuterQuad && taperQuadOuterA) r0 = Math.max(r0, 5);
+        if (isOuterQuad && taperQuadOuterB) r1 = Math.min(r1, stakes.length - 6);
+        if (r1 > r0) {
+          this._registerStakesClearance(stakes, r0, r1, lane, REAL_TRACK_SPACING, 0.0221, INTERCITY_CLEAR_U, line.id, 'auto');
+        }
+      }
+
+      if (totalM >= 800) {
+        if (tc === 1 && hasSingleStationLoops) {
+          for (const isStart of [true, false]) {
+            const dPlat0 = isStart ? 0 : totalM;
+            const dPlat1 = isStart ? SINGLE_PLAT_END_M : totalM - SINGLE_PLAT_END_M;
+            const dTurn1 = isStart ? SINGLE_TURNOUT_END_M : totalM - SINGLE_TURNOUT_END_M;
+            const dOuter = isStart
+              ? Math.max(305, (stakes[4]?.distM ?? 305) + 4)
+              : Math.min(totalM - 305, (stakes[stakes.length - 5]?.distM ?? (totalM - 305)) - 4);
+            this._registerCurvedClearance(stakes, Math.min(dPlat0, dPlat1), Math.max(dPlat0, dPlat1), () => -0.5, REAL_TRACK_SPACING, 0.0221, INTERCITY_CLEAR_U, line.id);
+            this._registerCurvedClearance(stakes, Math.min(dPlat0, dPlat1), Math.max(dPlat0, dPlat1), () => +0.5, REAL_TRACK_SPACING, 0.0221, INTERCITY_CLEAR_U, line.id);
+            for (const targetL of [-0.5, +0.5]) {
+              const l0 = dTurn1 <= dPlat1 ? 0.0 : targetL;
+              const l1 = dTurn1 <= dPlat1 ? targetL : 0.0;
+              this._registerCurvedClearance(stakes, Math.min(dTurn1, dPlat1), Math.max(dTurn1, dPlat1), u => l0 + (l1 - l0) * (u * u * (3 - 2 * u)), REAL_TRACK_SPACING, 0.0221, INTERCITY_CLEAR_U, line.id);
+            }
+            this._registerCurvedClearance(stakes, Math.min(dTurn1, dOuter), Math.max(dTurn1, dOuter), () => 0.0, REAL_TRACK_SPACING, 0.0221, INTERCITY_CLEAR_U, line.id);
+          }
+        } else if (tc === 2) {
+          for (const [dA, dB] of [[THROAT_XOVER_START_M, THROAT_XOVER_END_M], [totalM - THROAT_XOVER_END_M, totalM - THROAT_XOVER_START_M]]) {
+            for (const [l0, l1] of [[-0.5, +0.5], [+0.5, -0.5]]) {
+              this._registerCurvedClearance(stakes, dA, dB, u => l0 + (l1 - l0) * (u * u * (3 - 2 * u)), REAL_TRACK_SPACING, 0.0221, INTERCITY_CLEAR_U, line.id);
+            }
+          }
+          const zones = line._cachedPassingZones || (line._cachedPassingZones = computeLinePassingZones(line, lines));
+          for (const z of zones) {
+            const dOuter0 = z.kind === 'start' ? 0 : Math.max(0, z.distM - PASSING_TURNOUT_HALF_M);
+            const dPlat0 = z.kind === 'start' ? 0 : Math.max(0, z.distM - PASSING_PLAT_HALF_M);
+            const dPlat1 = z.kind === 'end' ? totalM : Math.min(totalM, z.distM + PASSING_PLAT_HALF_M);
+            const dOuter1 = z.kind === 'end' ? totalM : Math.min(totalM, z.distM + PASSING_TURNOUT_HALF_M);
+            for (const sideL of [-1.5, +1.5]) {
+              const mainL = Math.sign(sideL) * 0.5;
+              this._registerCurvedClearance(stakes, dPlat0, dPlat1, () => sideL, REAL_TRACK_SPACING, 0.0221, INTERCITY_CLEAR_U, line.id);
+              if (dPlat0 > dOuter0 + 8) {
+                this._registerCurvedClearance(stakes, dOuter0, dPlat0, u => mainL + (sideL - mainL) * (u * u * (3 - 2 * u)), REAL_TRACK_SPACING, 0.0221, INTERCITY_CLEAR_U, line.id);
+              }
+              if (dOuter1 > dPlat1 + 8) {
+                this._registerCurvedClearance(stakes, dPlat1, dOuter1, u => sideL + (mainL - sideL) * (u * u * (3 - 2 * u)), REAL_TRACK_SPACING, 0.0221, INTERCITY_CLEAR_U, line.id);
+              }
+            }
+          }
+        } else if (tc === 4) {
+          for (const [isStart, taper] of [[true, taperQuadOuterA], [false, taperQuadOuterB]]) {
+            const dIn = isStart ? THROAT_XOVER_START_M : totalM - THROAT_XOVER_START_M;
+            const dOut = isStart ? THROAT_XOVER_END_M : totalM - THROAT_XOVER_END_M;
+            const dMin = Math.min(dIn, dOut), dMax = Math.max(dIn, dOut);
+            for (const [la, lb] of [[-0.5, +0.5], [+0.5, -0.5], [-0.5, -1.5], [+0.5, +1.5]]) {
+              const l0 = dIn <= dOut ? la : lb, l1 = dIn <= dOut ? lb : la;
+              this._registerCurvedClearance(stakes, dMin, dMax, u => l0 + (l1 - l0) * (u * u * (3 - 2 * u)), REAL_TRACK_SPACING, 0.0221, INTERCITY_CLEAR_U, line.id);
+            }
+            if (taper) {
+              const trimD = isStart ? Math.max(380, (stakes[5]?.distM ?? 380) + 2) : Math.min(totalM - 380, (stakes[stakes.length - 6]?.distM ?? (totalM - 380)) - 2);
+              const t0 = Math.min(isStart ? THROAT_XOVER_END_M : trimD, isStart ? trimD : totalM - THROAT_XOVER_END_M);
+              const t1 = Math.max(isStart ? THROAT_XOVER_END_M : trimD, isStart ? trimD : totalM - THROAT_XOVER_END_M);
+              for (const ol of [-1.5, +1.5]) {
+                this._registerCurvedClearance(stakes, t0, t1, () => ol, REAL_TRACK_SPACING, 0.0221, INTERCITY_CLEAR_U, line.id);
+              }
+            }
+          }
+        }
+      }
+
+      for (const siding of line.passingSidings || []) {
+        const sCenterM = Number.isFinite(siding.distM) ? siding.distM : (siding.distKm || 0) * 1000;
+        const d0 = Math.max(24, sCenterM - SIDING_HALF_LEN_M);
+        const d1 = Math.min(totalM - 24, sCenterM + SIDING_HALF_LEN_M);
+        if (d1 - d0 >= 120) {
+          this._registerCurvedClearance(
+            stakes,
+            d0,
+            d1,
+            u => 1.15 * Math.min(1, Math.sin(u * Math.PI) * 1.65),
+            REAL_TRACK_SPACING,
+            0.0221,
+            INTERCITY_CLEAR_U,
+            line.id,
+            'auto',
+            24
+          );
+        }
+      }
+
+      // Collect 3D mountain tunnel portal & approach cutting cutouts for this intercity line
+      this._collectLineTunnelCutouts(
+        stakes,
+        (d0, d1) => this._effectiveIntercityTunnelTrackCount(line, lines, d0, d1, { hasSingleStationLoops }),
+        0.0221
+      );
+    }
+
+    for (const uLine of urbanLines) {
+      const stakes = uLine.stakes;
+      if (!stakes || stakes.length < 3) continue;
+      const isTram = uLine.spec.code === 'urban_tram';
+      const isLoop = uLine.spec.code === 'urban_loop';
+      const isMetro = uLine.spec.code === 'urban_metro';
+      const isCoastal = uLine.spec.code === 'coastal_rail';
+      const elevMode = isMetro ? 'tunnel' : isLoop ? 'viaduct' : 'auto';
+      const physSpacing = isTram ? 0.034 : isCoastal ? 0.042 : 0.040;
+      const halfClearU = isTram ? 0.0176 : 0.0192;
+      const lanes = uLine.trackCount >= 2 ? [-0.5, 0.5] : [0.0];
+      for (const lane of lanes) {
+        this._registerStakesClearance(stakes, 0, stakes.length - 1, lane, physSpacing, 0.0219, halfClearU, uLine.id, elevMode);
+        const s0 = stakes[0], sN = stakes[stakes.length - 1];
+        if (isMetro || s0.struct === 'tunnel') {
+          const tl0 = Math.hypot(s0.tx, s0.tz) || 1;
+          const nx0 = -s0.tz / tl0, nz0 = s0.tx / tl0;
+          const offU = lane * physSpacing;
+          const y0 = this._stake3DY(s0, 0.0219, elevMode);
+          this._addTrackClearSegment(
+            (s0.x - (s0.tx / tl0) * 18) * WORLD_SCALE + nx0 * offU,
+            (s0.z - (s0.tz / tl0) * 18) * WORLD_SCALE + nz0 * offU,
+            s0.x * WORLD_SCALE + nx0 * offU,
+            s0.z * WORLD_SCALE + nz0 * offU,
+            y0, y0, halfClearU, uLine.id, false, true
+          );
+        }
+        if (isMetro || sN.struct === 'tunnel') {
+          const tlN = Math.hypot(sN.tx, sN.tz) || 1;
+          const nxN = -sN.tz / tlN, nzN = sN.tx / tlN;
+          const offU = lane * physSpacing;
+          const yN = this._stake3DY(sN, 0.0219, elevMode);
+          this._addTrackClearSegment(
+            sN.x * WORLD_SCALE + nxN * offU,
+            sN.z * WORLD_SCALE + nzN * offU,
+            (sN.x + (sN.tx / tlN) * 18) * WORLD_SCALE + nxN * offU,
+            (sN.z + (sN.tz / tlN) * 18) * WORLD_SCALE + nzN * offU,
+            yN, yN, halfClearU, uLine.id, false, true
+          );
+        }
+      }
+      const uTotalM = stakes[stakes.length - 1].distM;
+      if (!isLoop && uLine.trackCount >= 2 && uTotalM >= 760) {
+        for (const [dA, dB] of [[72, 142], [uTotalM - 142, uTotalM - 72]]) {
+          for (const [l0, l1] of [[-0.5, +0.5], [+0.5, -0.5]]) {
+            this._registerCurvedClearance(stakes, dA, dB, u => l0 + (l1 - l0) * (u * u * (3 - 2 * u)), physSpacing, 0.0219, halfClearU, uLine.id, elevMode, 10);
+          }
+        }
+      }
+      if (!isMetro) {
+        this._collectLineTunnelCutouts(
+          stakes,
+          () => (uLine.trackCount >= 2 ? 2 : 1),
+          0.0219
+        );
+      }
+    }
+
+    this._trackDetailSystem.isClearOfTracksFn = (ux, uz, radU, yBot, yTop) =>
+      this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop);
+    this._updatePortalCutoutTexture();
+    this._profilesReadyForLines = lines;
   }
 
   _stake3DY(s, yLayerOffset = 0.016, mode = 'auto') {
@@ -1802,6 +3134,7 @@ export class RailwayScene {
 
     this._build3DTerrainAndOcean(terrain, urbanData);
     this._build3DRiversAndCoastline(terrain);
+    this._prepareRailwayProfilesAndClearanceIndex(lines, urbanRailData);
     this._build3DUrbanBuildingsAndRoads(urbanData);
     this.setNetwork(stations, lines, opts);
     this.setAtmosphere(this.timeHours, this.weatherMode);
@@ -1858,18 +3191,97 @@ export class RailwayScene {
     tex.minFilter = THREE.LinearMipmapLinearFilter;
     tex.magFilter = THREE.LinearFilter;
 
+    if (!this._portalCutTex) {
+      this._updatePortalCutoutTexture();
+    }
+    const portalUniforms = this._portalCutUniforms;
     const mat = new THREE.MeshLambertMaterial({
       map: tex,
       polygonOffset: true,
       polygonOffsetFactor: 2,
       polygonOffsetUnits: 2
     });
+    mat.onBeforeCompile = shader => {
+      shader.uniforms.uPortalCutTex = portalUniforms.uPortalCutTex;
+      shader.uniforms.uPortalCutCount = portalUniforms.uPortalCutCount;
+      shader.uniforms.uPortalCutTexH = portalUniforms.uPortalCutTexH;
+
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          varying vec3 vTerrainWorldPos;`
+        )
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+          vTerrainWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`
+        );
+
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          uniform sampler2D uPortalCutTex;
+          uniform int uPortalCutCount;
+          uniform float uPortalCutTexH;
+          varying vec3 vTerrainWorldPos;`
+        )
+        .replace(
+          'void main() {',
+          `void main() {
+          for (int i = 0; i < 512; i++) {
+            if (i >= uPortalCutCount) break;
+            float rowV = (float(i) + 0.5) / max(1.0, uPortalCutTexH);
+            vec4 p0 = texture2D(uPortalCutTex, vec2(0.125, rowV));
+            float dx = vTerrainWorldPos.x - p0.x;
+            float dz = vTerrainWorldPos.z - p0.z;
+            if (abs(dx) <= p0.w && abs(dz) <= p0.w) {
+              vec4 p1 = texture2D(uPortalCutTex, vec2(0.375, rowV));
+              vec4 p2 = texture2D(uPortalCutTex, vec2(0.625, rowV));
+              float along = dx * p1.x + dz * p1.y;
+              if (along >= -p1.w && along <= p2.x) {
+                float lat = abs(-dx * p1.y + dz * p1.x);
+                float floorY = p0.y + min(0.0, along) * p2.w;
+                if (along >= 0.0) {
+                  if (vTerrainWorldPos.y >= floorY - 0.025 && vTerrainWorldPos.y <= p0.y + p2.y && lat <= p1.z) {
+                    discard;
+                  }
+                } else {
+                  float trenchHalfW = p1.z + max(0.0, vTerrainWorldPos.y - floorY) * p2.z;
+                  if (vTerrainWorldPos.y >= floorY - 0.025 && lat <= trenchHalfW) {
+                    discard;
+                  }
+                }
+              }
+            }
+          }`
+        );
+    };
+    mat.customProgramCacheKey = () => 'terrain-portal-cutout-lambert-v1';
     this.terrainMesh = new THREE.Mesh(geo, mat);
     this.terrainMesh.renderOrder = 0;
     this.scene.add(this.terrainMesh);
 
-    const seaGeo = new THREE.PlaneGeometry(wUnits, hUnits, 1, 1);
+    // Build ocean water sheet ONLY over genuine marine/coastal cells (never as a hidden underground sheet beneath inland subways & tunnels!)
+    const seaSegX = Math.min(340, terrain.cols);
+    const seaSegZ = Math.min(220, terrain.rows);
+    const seaGeo = new THREE.PlaneGeometry(wUnits, hUnits, seaSegX, seaSegZ);
     seaGeo.rotateX(-Math.PI / 2);
+    const seaPos = seaGeo.attributes.position;
+    const seaElev = new Float32Array(seaPos.count);
+    for (let i = 0; i < seaPos.count; i++) {
+      seaElev[i] = terrain.sampleElevationWorld(seaPos.getX(i) / WORLD_SCALE, seaPos.getZ(i) / WORLD_SCALE);
+    }
+    const rawSeaIdx = seaGeo.index.array;
+    const filteredSeaIdx = [];
+    for (let i = 0; i < rawSeaIdx.length; i += 3) {
+      const a = rawSeaIdx[i], b = rawSeaIdx[i + 1], c = rawSeaIdx[i + 2];
+      if (seaElev[a] <= 2.2 || seaElev[b] <= 2.2 || seaElev[c] <= 2.2) {
+        filteredSeaIdx.push(a, b, c);
+      }
+    }
+    seaGeo.setIndex(filteredSeaIdx);
     const seaMat = new THREE.MeshPhongMaterial({
       color: 0x91bec7,
       emissive: 0x1e464f,
@@ -1880,6 +3292,42 @@ export class RailwayScene {
       opacity: 0.76,
       depthWrite: false
     });
+    seaMat.onBeforeCompile = shader => {
+      shader.uniforms.uPortalCutTex = portalUniforms.uPortalCutTex;
+      shader.uniforms.uPortalCutCount = portalUniforms.uPortalCutCount;
+      shader.uniforms.uPortalCutTexH = portalUniforms.uPortalCutTexH;
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nvarying vec3 vSeaWorldPos;')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvSeaWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          '#include <common>\nuniform sampler2D uPortalCutTex;\nuniform int uPortalCutCount;\nuniform float uPortalCutTexH;\nvarying vec3 vSeaWorldPos;'
+        )
+        .replace(
+          'void main() {',
+          `void main() {
+          for (int i = 0; i < 512; i++) {
+            if (i >= uPortalCutCount) break;
+            float rowV = (float(i) + 0.5) / max(1.0, uPortalCutTexH);
+            vec4 p0 = texture2D(uPortalCutTex, vec2(0.125, rowV));
+            float dx = vSeaWorldPos.x - p0.x;
+            float dz = vSeaWorldPos.z - p0.z;
+            if (abs(dx) <= p0.w && abs(dz) <= p0.w) {
+              vec4 p1 = texture2D(uPortalCutTex, vec2(0.375, rowV));
+              vec4 p2 = texture2D(uPortalCutTex, vec2(0.625, rowV));
+              float along = dx * p1.x + dz * p1.y;
+              if (along >= -p1.w && along <= p2.x) {
+                float lat = abs(-dx * p1.y + dz * p1.x);
+                float floorY = p0.y + min(0.0, along) * p2.w;
+                float trenchHalfW = p1.z + max(0.0, vSeaWorldPos.y - floorY) * p2.z;
+                if (vSeaWorldPos.y >= floorY - 0.025 && lat <= trenchHalfW) discard;
+              }
+            }
+          }`
+        );
+    };
+    seaMat.customProgramCacheKey = () => 'sea-portal-cutout-phong-v1';
     this.seaMesh = new THREE.Mesh(seaGeo, seaMat);
     this.seaMesh.position.y = 0.0;
     this.seaMesh.renderOrder = 1;
@@ -2118,13 +3566,15 @@ export class RailwayScene {
       if (z + pad > ch.maxZ) ch.maxZ = z + pad;
     };
 
-    // 1. Partition 58k+ Woodland & Boulevard Trees into chunks
+    // 1. Partition 58k+ Woodland & Boulevard Trees into chunks (skipping excavated portal approach cuttings)
     const treeList = urbanData.trees || [];
     for (let i = 0; i < treeList.length; i++) {
       const t = treeList[i];
       const ux = t.x * WORLD_SCALE;
       const uz = t.z * WORLD_SCALE;
       const uy = this._sampleTerrainMeshY(ux, uz) - 0.004;
+      if (this._isTerrainCutOutAt(ux, uy + 0.012, uz)) continue;
+      if (!this._isFootprintClearOfSurfaceTracks(ux, uz, 0.038 * (t.scale || 1.0) + 0.016)) continue;
       const ch = getOrCreateChunk(ux, uz);
       expandChunkBounds(ch, ux, uy, uy + 0.16, uz, 0.25);
       const item = { ux, uy, uz, scale: t.scale, tone: t.tone ?? ((i * 0.618) % 1) };
@@ -2152,26 +3602,26 @@ export class RailwayScene {
       this.urbanGroup.add(casingMesh, fillMesh);
     }
 
-    // 4. Global 3D Intercity National Highways
+    // 4. Global 3D Intercity National Highways (realistic asphalt + concrete guardrails, Catmull-Rom curved alignment)
     if (this._hwyCaseMat) this._hwyCaseMat.dispose();
     if (this._hwyFillMat) this._hwyFillMat.dispose();
     const hwyCaseMat = this._createZoomRibbonMaterial({
-      colorHex: 0xc4882d,
+      colorHex: 0xb2bac2,
       opacity: 0.96,
       physSpacing: 0,
       pxSpacing: 0,
-      physHalfW: 0.074,
-      pxHalfW: 1.75,
+      physHalfW: 0.068,
+      pxHalfW: 1.38,
       depthWrite: true,
       polygonOffsetFactor: -2
     });
     const hwyFillMat = this._createZoomRibbonMaterial({
-      colorHex: 0xfce19c,
+      colorHex: 0x4d555e,
       opacity: 0.98,
       physSpacing: 0,
       pxSpacing: 0,
-      physHalfW: 0.052,
-      pxHalfW: 1.20,
+      physHalfW: 0.054,
+      pxHalfW: 1.02,
       depthWrite: true,
       polygonOffsetFactor: -3
     });
@@ -2181,15 +3631,77 @@ export class RailwayScene {
     const hwyPiers = [];
     for (const hwy of urbanData.highways || []) {
       if (hwy.points.length < 2) continue;
-      const roadStakes = hwy.points.map((p, idx) => {
-        const prev = hwy.points[Math.max(0, idx - 1)];
-        const next = hwy.points[Math.min(hwy.points.length - 1, idx + 1)];
+      // Resample highway control polyline along a smooth centripetal Catmull-Rom curve at ~20 m spacing
+      const ctrlVecs = hwy.points.map(p => new THREE.Vector3(p.x, p.y ?? 3.0, p.z));
+      const hwyCurve = new THREE.CatmullRomCurve3(ctrlVecs, false, 'centripetal', 0.5);
+      let approxLenM = 0;
+      for (let idx = 0; idx < hwy.points.length - 1; idx++) {
+        approxLenM += Math.hypot(hwy.points[idx + 1].x - hwy.points[idx].x, hwy.points[idx + 1].z - hwy.points[idx].z);
+      }
+      const sampleSteps = Math.max(8, Math.ceil(approxLenM / 20));
+      const densePts = [];
+      for (let s = 0; s <= sampleSteps; s++) {
+        const u = s / sampleSteps;
+        const pt = hwyCurve.getPoint(u);
+        const hTerr = this.terrain ? this.terrain.sampleElevationWorld(pt.x, pt.z) : 4.0;
+        const rFlow = this.terrain ? this.terrain.sampleRiverWorld(pt.x, pt.z) : 0.0;
+        densePts.push({
+          x: pt.x,
+          z: pt.z,
+          y: hTerr < 0 ? 10.5 : hTerr + 0.9,
+          isBridge: hTerr < 0 || rFlow > 0.34
+        });
+      }
+
+      let cumDistM = 0;
+      const roadStakes = densePts.map((p, idx) => {
+        if (idx > 0) {
+          cumDistM += Math.hypot(p.x - densePts[idx - 1].x, p.z - densePts[idx - 1].z);
+        }
+        const prev = densePts[Math.max(0, idx - 1)];
+        const next = densePts[Math.min(densePts.length - 1, idx + 1)];
         const dx = next.x - prev.x;
         const dz = next.z - prev.z;
         const len = Math.hypot(dx, dz) || 1;
         const struct = p.isBridge ? 'bridge' : 'ground';
-        return { x: p.x, z: p.z, designY: p.y ?? 3.0, struct, tx: dx / len, tz: dz / len };
+        return { x: p.x, z: p.z, distM: cumDistM, designY: p.y ?? 3.0, struct, tx: dx / len, tz: dz / len };
       });
+
+      // Detect any crossing railways along each <= 25 m highway stake & lift highway smoothly (+8.8m overpass clearance)
+      const minOverpassRenderY = new Float32Array(roadStakes.length).fill(-Infinity);
+      for (let i = 0; i < roadStakes.length; i++) {
+        const rs = roadStakes[i];
+        const nextRs = roadStakes[Math.min(roadStakes.length - 1, i + 1)];
+        let maxRailY = this._maxTrackRailYInRadius(rs.x * WORLD_SCALE, rs.z * WORLD_SCALE, 0.24);
+        if (i < roadStakes.length - 1) {
+          const mx = (rs.x + nextRs.x) * 0.5 * WORLD_SCALE;
+          const mz = (rs.z + nextRs.z) * 0.5 * WORLD_SCALE;
+          maxRailY = Math.max(maxRailY, this._maxTrackRailYInRadius(mx, mz, 0.24));
+        }
+        if (Number.isFinite(maxRailY) && maxRailY > -Infinity) {
+          const needRenderY = maxRailY + 0.094;
+          const needDesignM = needRenderY / ELEV_SCALE;
+          for (let j = Math.max(0, i - 12); j <= Math.min(roadStakes.length - 1, i + 12); j++) {
+            const dj = Math.abs(roadStakes[j].distM - rs.distM);
+            if (dj <= 270) {
+              const ramp = dj <= 54 ? 1.0 : 0.5 * (1 + Math.cos((Math.PI * (dj - 54)) / 216));
+              const targetM = (roadStakes[j].designY ?? 3.0) + Math.max(0, needDesignM - (roadStakes[j].designY ?? 3.0)) * ramp;
+              if (targetM > roadStakes[j].designY) roadStakes[j].designY = targetM;
+              if (dj <= 125) roadStakes[j].struct = 'bridge';
+              if (dj <= 60) {
+                minOverpassRenderY[j] = Math.max(minOverpassRenderY[j], needRenderY);
+              }
+            }
+          }
+        }
+      }
+      this._precomputeSmoothStakeY(roadStakes, 'auto', null, 0.078, 0.020);
+      for (let i = 0; i < roadStakes.length; i++) {
+        if (minOverpassRenderY[i] > roadStakes[i].renderY) {
+          roadStakes[i].renderY = minOverpassRenderY[i];
+          roadStakes[i].struct = 'bridge';
+        }
+      }
 
       const caseGeo = this._createZoomRibbonGeometry3D(roadStakes, 0, roadStakes.length - 1, 0, 0, 0.020);
       const caseMesh = new THREE.Mesh(caseGeo, hwyCaseMat);
@@ -2222,7 +3734,9 @@ export class RailwayScene {
       }
     }
 
-    // 4b. Polygonal TOD Core Dashed Outlines (Primary City Hubs Only)
+    // 4b. Polygonal TOD Core Dashed Outlines (Primary City Hubs Only — macro overview overlay > 5.8 km)
+    this.todRingGroup = new THREE.Group();
+    this.urbanGroup.add(this.todRingGroup);
     if (urbanData.todCircles && urbanData.todCircles.length > 0) {
       for (const tc of urbanData.todCircles) {
         if (tc.tier !== 'main_city' || !tc.polyVertices || tc.polyVertices.length < 3) continue;
@@ -2256,7 +3770,7 @@ export class RailwayScene {
         const ringMat = new THREE.LineBasicMaterial({ color: 0xc9533b, transparent: true, opacity: 0.36 });
         const ringLines = new THREE.LineSegments(ringGeo, ringMat);
         ringLines.renderOrder = 13;
-        this.urbanGroup.add(ringLines);
+        this.todRingGroup.add(ringLines);
       }
     }
 
@@ -2272,8 +3786,10 @@ export class RailwayScene {
         continue;
       }
       const baseY = Math.max(0.005, this._sampleTerrainMeshY(ux, uz));
+      if (this._isTerrainCutOutAt(ux, baseY + 0.012, uz)) continue;
       const sw = b.w * WORLD_SCALE;
       const sd = b.d * WORLD_SCALE;
+      if (!this._isFootprintClearOfSurfaceTracks(ux, uz, Math.hypot(sw, sd) * 0.5 + 0.022)) continue;
       const fullH = Math.max(0.058, b.h * BLDG_H_SCALE);
       const rotY = b.angle + Math.PI * 0.5;
       const shapeKey = archGeos[b.shape] ? b.shape : 'ikkodate_gable';
@@ -2348,13 +3864,19 @@ export class RailwayScene {
       }
     }
 
+    const shedTrackQuery = {
+      maxRailYInRadius: (ux, uz, radU) => this._maxTrackRailYInRadius(ux, uz, radU),
+      isBoxClearOfTracks: (ux, uz, radU, yBot, yTop) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop)
+    };
+
     if (mainComplexes.length > 0) {
       const { frameGeo, glassGeo } = buildMultiTrackStationComplexGeometry(
         mainComplexes,
         (ux, uz) => this._sampleTerrainMeshY(ux, uz),
         WORLD_SCALE,
         BLDG_H_SCALE,
-        ELEV_SCALE
+        ELEV_SCALE,
+        shedTrackQuery
       );
       const frameMesh = new THREE.Mesh(frameGeo, this._wardShedFrameMat);
       frameMesh.userData.sharedMaterials = true;
@@ -2366,16 +3888,23 @@ export class RailwayScene {
       this.urbanGroup.add(glassMesh);
     }
 
-    if (terminals.length > 0) {
+    const clearTerminals = terminals.filter(t => {
+      const ux = t.x * WORLD_SCALE;
+      const uz = t.z * WORLD_SCALE;
+      const sw = t.w * WORLD_SCALE;
+      const sd = t.d * WORLD_SCALE;
+      return this._isFootprintClearOfSurfaceTracks(ux, uz, Math.hypot(sw, sd) * 0.5 + 0.018);
+    });
+    if (clearTerminals.length > 0) {
       const termGeo = archGeos.euro_chateau.clone();
-      const termInst = new THREE.InstancedMesh(termGeo, this._archMat, terminals.length);
+      const termInst = new THREE.InstancedMesh(termGeo, this._archMat, clearTerminals.length);
       termInst.userData.sharedMaterials = true;
-      const roofArr = new Float32Array(terminals.length * 3);
+      const roofArr = new Float32Array(clearTerminals.length * 3);
       const col = new THREE.Color(0xf3ede1);
       const rCol = new THREE.Color(0x31746b);
 
-      for (let i = 0; i < terminals.length; i++) {
-        const t = terminals[i];
+      for (let i = 0; i < clearTerminals.length; i++) {
+        const t = clearTerminals[i];
         const ux = t.x * WORLD_SCALE;
         const uz = t.z * WORLD_SCALE;
         const baseY = Math.max(0.01, this._sampleTerrainMeshY(ux, uz));
@@ -2509,7 +4038,8 @@ export class RailwayScene {
           (ux, uz) => this._sampleTerrainMeshY(ux, uz),
           WORLD_SCALE,
           BLDG_H_SCALE,
-          ELEV_SCALE
+          ELEV_SCALE,
+          shedTrackQuery
         );
         wardShedGroup = new THREE.Group();
         const fMesh = new THREE.Mesh(frameGeo, this._wardShedFrameMat);
@@ -2569,21 +4099,61 @@ export class RailwayScene {
   }
 
   _buildDraped3DSegmentQuads(segments, halfWidth, yLift, colorHex, renderOrder, polyOffsetFactor, sharedMat = null) {
-    let totalQuads = 0;
+    const CELL = 0.5;
+    const segNearTrack = s => {
+      const x0 = Math.min(s.x0, s.x1) * WORLD_SCALE - 0.12;
+      const x1 = Math.max(s.x0, s.x1) * WORLD_SCALE + 0.12;
+      const z0 = Math.min(s.z0, s.z1) * WORLD_SCALE - 0.12;
+      const z1 = Math.max(s.z0, s.z1) * WORLD_SCALE + 0.12;
+      const c0 = Math.floor(x0 / CELL), c1 = Math.floor(x1 / CELL);
+      const r0 = Math.floor(z0 / CELL), r1 = Math.floor(z1 / CELL);
+      for (let r = r0; r <= r1; r++) {
+        for (let c = c0; c <= c1; c++) {
+          if (this._trackClearGrid.has(packChunkKey(c, r))) return true;
+        }
+      }
+      return false;
+    };
+
+    const subsArr = new Uint8Array(segments.length);
+    const nearArr = new Uint8Array(segments.length);
+    const jointMap = new Map();
+    let maxQuads = 0;
     for (let i = 0; i < segments.length; i++) {
       const s = segments[i];
       const lenM = Math.hypot(s.x1 - s.x0, s.z1 - s.z0);
-      totalQuads += lenM > 38 ? 2 : 1;
+      const near = segNearTrack(s);
+      nearArr[i] = near ? 1 : 0;
+      const subs = near ? Math.max(1, Math.min(12, Math.ceil(lenM / 12))) : (lenM > 38 ? 2 : 1);
+      subsArr[i] = subs;
+      maxQuads += subs;
+      for (const [jx, jz] of [[s.x0, s.z0], [s.x1, s.z1]]) {
+        const jk = `${Math.round(jx * 2)},${Math.round(jz * 2)}`;
+        const prev = jointMap.get(jk);
+        if (!prev) jointMap.set(jk, { ux: jx * WORLD_SCALE, uz: jz * WORLD_SCALE, near });
+        else if (near) prev.near = true;
+      }
     }
 
-    const positions = new Float32Array(totalQuads * 12);
-    const indices = new Uint32Array(totalQuads * 6);
-    let qi = 0;
+    const CAP_SIDES = 8;
+    const maxVerts = maxQuads * 4 + jointMap.size * (CAP_SIDES + 1);
+    const maxIndices = maxQuads * 6 + jointMap.size * (CAP_SIDES * 3);
+    const positions = new Float32Array(maxVerts * 3);
+    const indices = new Uint32Array(maxIndices);
+    let vi = 0;
+    let ii = 0;
+
+    const evalRoadY = (vx, vz, checkTrack) => {
+      const baseY = Math.max(0.005, this._sampleTerrainMeshY(vx, vz)) + yLift;
+      if (!checkTrack) return baseY;
+      const minRailY = this._minSurfaceTrackRailYNear(vx, vz, halfWidth + 0.018, baseY);
+      return Number.isFinite(minRailY) ? Math.min(baseY, minRailY - 0.0014) : baseY;
+    };
 
     for (let i = 0; i < segments.length; i++) {
       const s = segments[i];
-      const lenM = Math.hypot(s.x1 - s.x0, s.z1 - s.z0);
-      const subs = lenM > 38 ? 2 : 1;
+      const subs = subsArr[i];
+      const near = nearArr[i] === 1;
 
       const xStart = s.x0 * WORLD_SCALE;
       const zStart = s.z0 * WORLD_SCALE;
@@ -2594,43 +4164,98 @@ export class RailwayScene {
       const len = Math.hypot(dx, dz) || 1;
       const nx = (-dz / len) * halfWidth;
       const nz = (dx / len) * halfWidth;
-      const ex = (dx / len) * halfWidth * 0.85;
-      const ez = (dz / len) * halfWidth * 0.85;
 
       for (let k = 0; k < subs; k++) {
         const t0 = k / subs;
         const t1 = (k + 1) / subs;
-        const ax = xStart + dx * t0 - (k === 0 ? ex : 0);
-        const az = zStart + dz * t0 - (k === 0 ? ez : 0);
-        const bx = xStart + dx * t1 + (k === subs - 1 ? ex : 0);
-        const bz = zStart + dz * t1 + (k === subs - 1 ? ez : 0);
+        const ax = xStart + dx * t0;
+        const az = zStart + dz * t0;
+        const bx = xStart + dx * t1;
+        const bz = zStart + dz * t1;
 
-        const y0L = Math.max(0.005, this._sampleTerrainMeshY(ax - nx, az - nz)) + yLift;
-        const y0R = Math.max(0.005, this._sampleTerrainMeshY(ax + nx, az + nz)) + yLift;
-        const y1L = Math.max(0.005, this._sampleTerrainMeshY(bx - nx, bz - nz)) + yLift;
-        const y1R = Math.max(0.005, this._sampleTerrainMeshY(bx + nx, bz + nz)) + yLift;
+        if (near) {
+          const mx = (ax + bx) * 0.5;
+          const mz = (az + bz) * 0.5;
+          const rawMidY = this._sampleTerrainMeshY(mx, mz) + yLift;
+          if (this._isTerrainCutOutAt(mx, rawMidY, mz)) {
+            continue;
+          }
+        }
 
-        const p = qi * 12;
+        let y0L = evalRoadY(ax - nx, az - nz, near);
+        let y0R = evalRoadY(ax + nx, az + nz, near);
+        let y1L = evalRoadY(bx - nx, bz - nz, near);
+        let y1R = evalRoadY(bx + nx, bz + nz, near);
+        if (near) {
+          const mx = (ax + bx) * 0.5;
+          const mz = (az + bz) * 0.5;
+          const midClamp = this._minSurfaceTrackRailYNear(mx, mz, halfWidth + 0.022, (y0L + y0R + y1L + y1R) * 0.25);
+          if (Number.isFinite(midClamp)) {
+            const cap = midClamp - 0.0014;
+            if (y0L > cap) y0L = cap;
+            if (y0R > cap) y0R = cap;
+            if (y1L > cap) y1L = cap;
+            if (y1R > cap) y1R = cap;
+          }
+        }
+
+        const vc = vi;
+        const p = vi * 3;
         positions[p]     = ax - nx; positions[p + 1]  = y0L; positions[p + 2]  = az - nz;
         positions[p + 3] = ax + nx; positions[p + 4]  = y0R; positions[p + 5]  = az + nz;
         positions[p + 6] = bx - nx; positions[p + 7]  = y1L; positions[p + 8]  = bz - nz;
         positions[p + 9] = bx + nx; positions[p + 10] = y1R; positions[p + 11] = bz + nz;
+        vi += 4;
 
-        const vc = qi * 4;
-        const ic = qi * 6;
-        indices[ic]     = vc;
-        indices[ic + 1] = vc + 1;
-        indices[ic + 2] = vc + 2;
-        indices[ic + 3] = vc + 1;
-        indices[ic + 4] = vc + 3;
-        indices[ic + 5] = vc + 2;
-        qi++;
+        indices[ii]     = vc;
+        indices[ii + 1] = vc + 1;
+        indices[ii + 2] = vc + 2;
+        indices[ii + 3] = vc + 1;
+        indices[ii + 4] = vc + 3;
+        indices[ii + 5] = vc + 2;
+        ii += 6;
       }
     }
 
+    // Rounded circular joint caps at every street bend & intersection (eliminates protruding square corners!)
+    const cosTab = new Float32Array(CAP_SIDES);
+    const sinTab = new Float32Array(CAP_SIDES);
+    for (let a = 0; a < CAP_SIDES; a++) {
+      const ang = (a / CAP_SIDES) * Math.PI * 2;
+      cosTab[a] = Math.cos(ang) * halfWidth;
+      sinTab[a] = Math.sin(ang) * halfWidth;
+    }
+    for (const jt of jointMap.values()) {
+      const rawY = this._sampleTerrainMeshY(jt.ux, jt.uz) + yLift;
+      if (jt.near && this._isTerrainCutOutAt(jt.ux, rawY, jt.uz)) continue;
+      const cy = evalRoadY(jt.ux, jt.uz, jt.near);
+      const centerIdx = vi;
+      positions[vi * 3] = jt.ux;
+      positions[vi * 3 + 1] = cy;
+      positions[vi * 3 + 2] = jt.uz;
+      vi++;
+      for (let a = 0; a < CAP_SIDES; a++) {
+        const rx = jt.ux + cosTab[a];
+        const rz = jt.uz + sinTab[a];
+        const ry = jt.near ? Math.min(cy, evalRoadY(rx, rz, true)) : evalRoadY(rx, rz, false);
+        positions[vi * 3] = rx;
+        positions[vi * 3 + 1] = ry;
+        positions[vi * 3 + 2] = rz;
+        vi++;
+      }
+      for (let a = 0; a < CAP_SIDES; a++) {
+        const nNext = (a + 1) % CAP_SIDES;
+        indices[ii++] = centerIdx;
+        indices[ii++] = centerIdx + 1 + nNext;
+        indices[ii++] = centerIdx + 1 + a;
+      }
+    }
+
+    const usedPos = vi === maxVerts ? positions : positions.subarray(0, vi * 3);
+    const usedIdx = ii === maxIndices ? indices : indices.subarray(0, ii);
     const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geo.setIndex(new THREE.BufferAttribute(indices, 1));
+    geo.setAttribute('position', new THREE.BufferAttribute(usedPos, 3));
+    geo.setIndex(new THREE.BufferAttribute(usedIdx, 1));
     const mat = sharedMat || new THREE.MeshBasicMaterial({
       color: colorHex,
       side: THREE.DoubleSide,
@@ -2727,6 +4352,9 @@ export class RailwayScene {
     for (let i = 0; i < pierSpecs.length; i++) {
       const p = pierSpecs[i];
       const pierRad = Math.hypot((p.w || 0.05) * 0.5, (p.d || 0.05) * 0.5);
+      if (!this._isBoxClearOfTracks(p.ux, p.uz, pierRad + 0.024, p.yBot, p.yTop + 0.018, p.lineId || null)) {
+        continue;
+      }
       const cc = Math.floor(p.ux / CELL);
       const cr = Math.floor(p.uz / CELL);
       let blocked = false;
@@ -2767,7 +4395,7 @@ export class RailwayScene {
    * (vertical side walls have ny === 0; horizontal decks/copings/soffits have nx === nz === 0),
    * completely eliminating smooth cylinder-like shading across viaduct side walls.
    */
-  _build3DViaductGirderMesh(stakes, i0, i1, halfDeckW, deckThick, elevMode = 'viaduct', colorHex = 0xd6dce2, yLift = 0.0195, groundEmbed = false) {
+  _build3DViaductGirderMesh(stakes, i0, i1, halfDeckW, deckThick, elevMode = 'viaduct', colorHex = 0xd6dce2, yLift = 0.0195, groundEmbed = false, ownLineId = null) {
     const positions = [];
     const normals = [];
     const indices = [];
@@ -2804,24 +4432,18 @@ export class RailwayScene {
         const rz = cz + nz * halfDeckW;
 
         const ringBase = positions.length / 3;
-        // 0,1: Top flat deck (+Up)
         pushV(lx, topY, lz, 0, 1, 0);
         pushV(rx, topY, rz, 0, 1, 0);
-        // 2,3: Left plumb side wall (-N)
         pushV(lx, topY, lz, -nx, 0, -nz);
         pushV(lx, botY, lz, -nx, 0, -nz);
-        // 4,5: Right plumb side wall (+N)
         pushV(rx, topY, rz, nx, 0, nz);
         pushV(rx, botY, rz, nx, 0, nz);
 
         if (prevBase >= 0) {
           const b = prevBase;
           const nb = ringBase;
-          // Top deck (+Up)
           indices.push(b + 0, b + 1, nb + 1, b + 0, nb + 1, nb + 0);
-          // Left wall (-N)
           indices.push(b + 2, nb + 2, nb + 3, b + 2, nb + 3, b + 3);
-          // Right wall (+N)
           indices.push(b + 4, b + 5, nb + 5, b + 4, nb + 5, nb + 4);
         }
         prevBase = ringBase;
@@ -2837,22 +4459,66 @@ export class RailwayScene {
         }
       }
     } else {
-      // Authentic Japanese Elevated Railway Viaduct: razor-straight vertical side parapet walls,
-      // flat parapet coping tops, flat inner track deck, cantilever slab overhang & recessed box-girder web.
+      // Authentic Japanese Elevated Railway Viaduct:
+      // - Subdivided into <= 14m sub-rings so curves never chord-clip trains
+      // - Supports asymmetric `{ leftW, rightW }` flaring for passing sidings & loops
+      // - Automatically drops left/right parapet flush with `topY` wherever a crossing, merging, or curving track enters
+      // - Locally slims soffit thickness over any lower underpassing railway
+      const isClosedLoop =
+        i0 === 0 &&
+        i1 === stakes.length - 1 &&
+        Math.hypot(stakes[i0].x - stakes[i1].x, stakes[i0].z - stakes[i1].z) < 2.0;
+
+      const subStakes = [];
+      for (let i = i0; i <= i1; i++) {
+        const sA = stakes[i];
+        subStakes.push(sA);
+        if (i < i1) {
+          const sB = stakes[i + 1];
+          const dA = Number.isFinite(sA.distM) ? sA.distM : i * 25;
+          const dB = Number.isFinite(sB.distM) ? sB.distM : (i + 1) * 25;
+          const spanM = Math.max(0, dB - dA);
+          const subs = Math.max(1, Math.min(6, Math.ceil(spanM / 14)));
+          for (let sub = 1; sub < subs; sub++) {
+            const t = sub / subs;
+            let tx = sA.tx + (sB.tx - sA.tx) * t;
+            let tz = sA.tz + (sB.tz - sA.tz) * t;
+            const tl = Math.hypot(tx, tz) || 1;
+            tx /= tl;
+            tz /= tl;
+            subStakes.push({
+              x: sA.x + (sB.x - sA.x) * t,
+              z: sA.z + (sB.z - sA.z) * t,
+              tx,
+              tz,
+              distM: dA + spanM * t,
+              designY: (sA.designY ?? 3) + ((sB.designY ?? 3) - (sA.designY ?? 3)) * t,
+              renderY: Number.isFinite(sA.renderY) && Number.isFinite(sB.renderY)
+                ? sA.renderY + (sB.renderY - sA.renderY) * t
+                : undefined,
+              struct: t < 0.5 ? sA.struct : sB.struct
+            });
+          }
+        }
+      }
+
       const isWidthFn = typeof halfDeckW === 'function';
       const parapetH = Math.min(0.0108, deckThick * 0.31);
-      const fasciaDrop = deckThick * 0.52;
-      const STRIDE = 20;
-      let ringBase = 0;
-      let prevBase = -1;
+      const baseFasciaDrop = deckThick * 0.52;
+      const ringSpecs = new Array(subStakes.length);
 
-      for (let i = i0; i <= i1; i++) {
-        const s = stakes[i];
-        const curHalfW = isWidthFn ? halfDeckW(s, i) : halfDeckW;
-        const outerW = curHalfW;
-        const wallThick = Math.min(0.0072, curHalfW * 0.125);
-        const innerW = Math.max(curHalfW * 0.76, curHalfW - wallThick);
-        const webW = curHalfW * 0.70;
+      for (let r = 0; r < subStakes.length; r++) {
+        const s = subStakes[r];
+        const rawW = isWidthFn ? halfDeckW(s, r) : halfDeckW;
+        const leftW = typeof rawW === 'number' ? rawW : (rawW.leftW ?? 0.068);
+        const rightW = typeof rawW === 'number' ? rawW : (rawW.rightW ?? 0.068);
+        const wallThickL = Math.min(0.0072, leftW * 0.125);
+        const wallThickR = Math.min(0.0072, rightW * 0.125);
+        const innerWL = Math.max(leftW * 0.76, leftW - wallThickL);
+        const innerWR = Math.max(rightW * 0.76, rightW - wallThickR);
+        const webWL = leftW * 0.70;
+        const webWR = rightW * 0.70;
+
         const cx = s.x * WORLD_SCALE;
         const cz = s.z * WORLD_SCALE;
         const tLen = Math.hypot(s.tx, s.tz) || 1;
@@ -2860,48 +4526,111 @@ export class RailwayScene {
         const tz = s.tz / tLen;
         const nx = -tz;
         const nz = tx;
-
         const topY = this._stake3DY(s, yLift, elevMode);
-        const parY = topY + parapetH;
-        const fasY = topY - fasciaDrop;
-        const botY = topY - deckThick;
 
-        const olx = cx - nx * outerW, olz = cz - nz * outerW;
-        const ilx = cx - nx * innerW, ilz = cz - nz * innerW;
-        const wlx = cx - nx * webW,   wlz = cz - nz * webW;
-        const wrx = cx + nx * webW,   wrz = cz + nz * webW;
-        const irx = cx + nx * innerW, irz = cz + nz * innerW;
-        const orx = cx + nx * outerW, orz = cz + nz * outerW;
+        let localDeckThick = deckThick;
+        const lowerRailY = this._maxUnderpassRailYBelow(cx, cz, Math.max(leftW, rightW) + 0.028, topY, ownLineId);
+        if (Number.isFinite(lowerRailY) && lowerRailY > -Infinity) {
+          localDeckThick = Math.max(0.0022, Math.min(deckThick, topY - (lowerRailY + 0.0475)));
+        }
+        const localFasciaDrop = Math.min(baseFasciaDrop, localDeckThick * 0.65);
 
-        ringBase = positions.length / 3;
+        ringSpecs[r] = {
+          cx, cz, tx, tz, nx, nz,
+          leftW, rightW, wallThickL, wallThickR,
+          innerWL, innerWR, webWL, webWR,
+          topY,
+          fasY: topY - localFasciaDrop,
+          botY: topY - localDeckThick,
+          olx: cx - nx * leftW,   olz: cz - nz * leftW,
+          ilx: cx - nx * innerWL, ilz: cz - nz * innerWL,
+          wlx: cx - nx * webWL,   wlz: cz - nz * webWL,
+          wrx: cx + nx * webWR,   wrz: cz + nz * webWR,
+          irx: cx + nx * innerWR, irz: cz + nz * innerWR,
+          orx: cx + nx * rightW,  orz: cz + nz * rightW
+        };
+      }
+
+      // Per-side kinematic clearance test along Left & Right parapet walls (+1 sub-ring dilation so sloped transitions stay clear)
+      const rawDropL = new Uint8Array(ringSpecs.length);
+      const rawDropR = new Uint8Array(ringSpecs.length);
+      for (let r = 0; r < ringSpecs.length - 1; r++) {
+        const A = ringSpecs[r];
+        const B = ringSpecs[r + 1];
+        const mlAx = (A.olx + A.ilx) * 0.5, mlAz = (A.olz + A.ilz) * 0.5;
+        const mlBx = (B.olx + B.ilx) * 0.5, mlBz = (B.olz + B.ilz) * 0.5;
+        const mrAx = (A.orx + A.irx) * 0.5, mrAz = (A.orz + A.irz) * 0.5;
+        const mrBx = (B.orx + B.irx) * 0.5, mrBz = (B.orz + B.irz) * 0.5;
+        const radL = Math.max(A.wallThickL, B.wallThickL) * 0.55 + 0.0155;
+        const radR = Math.max(A.wallThickR, B.wallThickR) * 0.55 + 0.0155;
+
+        for (let k = 0; k <= 4; k++) {
+          const t = k / 4;
+          const yHere = A.topY + (B.topY - A.topY) * t;
+          if (!rawDropL[r] || !rawDropL[r + 1]) {
+            const lx = mlAx + (mlBx - mlAx) * t;
+            const lz = mlAz + (mlBz - mlAz) * t;
+            if (!this._isBoxClearOfTracks(lx, lz, radL, yHere - 0.004, yHere + parapetH + 0.004)) {
+              rawDropL[r] = 1;
+              rawDropL[r + 1] = 1;
+            }
+          }
+          if (!rawDropR[r] || !rawDropR[r + 1]) {
+            const rx = mrAx + (mrBx - mrAx) * t;
+            const rz = mrAz + (mrBz - mrAz) * t;
+            if (!this._isBoxClearOfTracks(rx, rz, radR, yHere - 0.004, yHere + parapetH + 0.004)) {
+              rawDropR[r] = 1;
+              rawDropR[r + 1] = 1;
+            }
+          }
+        }
+      }
+      const dropLeft = new Uint8Array(ringSpecs.length);
+      const dropRight = new Uint8Array(ringSpecs.length);
+      for (let r = 0; r < ringSpecs.length; r++) {
+        if (rawDropL[r] || (r > 0 && rawDropL[r - 1]) || (r + 1 < ringSpecs.length && rawDropL[r + 1])) dropLeft[r] = 1;
+        if (rawDropR[r] || (r > 0 && rawDropR[r - 1]) || (r + 1 < ringSpecs.length && rawDropR[r + 1])) dropRight[r] = 1;
+      }
+
+      let prevBase = -1;
+      for (let r = 0; r < ringSpecs.length; r++) {
+        const rs = ringSpecs[r];
+        const {
+          tx, tz, nx, nz, topY, fasY, botY,
+          olx, olz, ilx, ilz, wlx, wlz, wrx, wrz, irx, irz, orx, orz
+        } = rs;
+        const parYL = dropLeft[r] ? topY : topY + parapetH;
+        const parYR = dropRight[r] ? topY : topY + parapetH;
+
+        const ringBase = positions.length / 3;
         // 0,1: Outer Left Vertical Parapet & Fascia Side Wall (-N)
-        pushV(olx, parY, olz, -nx, 0, -nz);
+        pushV(olx, parYL, olz, -nx, 0, -nz);
         pushV(olx, fasY, olz, -nx, 0, -nz);
         // 2,3: Outer Right Vertical Parapet & Fascia Side Wall (+N)
-        pushV(orx, parY, orz, nx, 0, nz);
+        pushV(orx, parYR, orz, nx, 0, nz);
         pushV(orx, fasY, orz, nx, 0, nz);
         // 4,5: Left Parapet Flat Coping Top (+Up)
-        pushV(olx, parY, olz, 0, 1, 0);
-        pushV(ilx, parY, ilz, 0, 1, 0);
+        pushV(olx, parYL, olz, 0, 1, 0);
+        pushV(ilx, parYL, ilz, 0, 1, 0);
         // 6,7: Right Parapet Flat Coping Top (+Up)
-        pushV(irx, parY, irz, 0, 1, 0);
-        pushV(orx, parY, orz, 0, 1, 0);
+        pushV(irx, parYR, irz, 0, 1, 0);
+        pushV(orx, parYR, orz, 0, 1, 0);
         // 8,9: Left Inner Parapet Wall (+N)
-        pushV(ilx, parY, ilz, nx, 0, nz);
+        pushV(ilx, parYL, ilz, nx, 0, nz);
         pushV(ilx, topY, ilz, nx, 0, nz);
         // 10,11: Right Inner Parapet Wall (-N)
-        pushV(irx, parY, irz, -nx, 0, -nz);
+        pushV(irx, parYR, irz, -nx, 0, -nz);
         pushV(irx, topY, irz, -nx, 0, -nz);
         // 12,13: Flat Trackbed Slab Top (+Up)
         pushV(ilx, topY, ilz, 0, 1, 0);
         pushV(irx, topY, irz, 0, 1, 0);
-        // 14,15: Left & Right Cantilever Overhang Undersides + Girder Bottom Soffit (-Up)
+        // 14,15: Left Cantilever Overhang Underside (-Up)
         pushV(olx, fasY, olz, 0, -1, 0);
         pushV(wlx, fasY, wlz, 0, -1, 0);
         // 16,17: Right Cantilever Overhang Underside (-Up)
         pushV(wrx, fasY, wrz, 0, -1, 0);
         pushV(orx, fasY, orz, 0, -1, 0);
-        // 18,19: Recessed Box-Girder Webs (-N on left, +N on right) & Bottom Soffit (-Up) -> 4 more verts -> STRIDE=24
+        // 18..23: Recessed Box-Girder Webs & Bottom Soffit
         pushV(wlx, fasY, wlz, -nx, 0, -nz);
         pushV(wlx, botY, wlz, -nx, 0, -nz);
         pushV(wrx, fasY, wrz, nx, 0, nz);
@@ -2912,27 +4641,27 @@ export class RailwayScene {
         if (prevBase >= 0) {
           const b = prevBase;
           const nb = ringBase;
-          // -N faces (Outer Left Wall [0,1], Right Inner Parapet [10,11], Left Girder Web [18,19])
           indices.push(b + 0, nb + 0, nb + 1, b + 0, nb + 1, b + 1);
           indices.push(b + 10, nb + 10, nb + 11, b + 10, nb + 11, b + 11);
           indices.push(b + 18, nb + 18, nb + 19, b + 18, nb + 19, b + 19);
-          // +N faces (Outer Right Wall [2,3], Left Inner Parapet [8,9], Right Girder Web [20,21])
           indices.push(b + 2, b + 3, nb + 3, b + 2, nb + 3, nb + 2);
           indices.push(b + 8, b + 9, nb + 9, b + 8, nb + 9, nb + 8);
           indices.push(b + 20, b + 21, nb + 21, b + 20, nb + 21, nb + 20);
-          // +Up faces (Left Coping [4,5], Right Coping [6,7], Track Deck [12,13])
           indices.push(b + 4, b + 5, nb + 5, b + 4, nb + 5, nb + 4);
           indices.push(b + 6, b + 7, nb + 7, b + 6, nb + 7, nb + 6);
           indices.push(b + 12, b + 13, nb + 13, b + 12, nb + 13, nb + 12);
-          // -Up faces (Left Overhang [14,15], Right Overhang [16,17], Bottom Soffit [22,23])
           indices.push(b + 14, nb + 14, nb + 15, b + 14, nb + 15, b + 15);
           indices.push(b + 16, nb + 16, nb + 17, b + 16, nb + 17, b + 17);
           indices.push(b + 22, nb + 22, nb + 23, b + 22, nb + 23, b + 23);
         }
         prevBase = ringBase;
 
-        if ((i === i0 || i === i1) && !(i0 === 0 && i1 === stakes.length - 1 && Math.hypot(stakes[i0].x - stakes[i1].x, stakes[i0].z - stakes[i1].z) < 2.0)) {
-          const sign = i === i0 ? -1 : 1;
+        if (
+          (r === 0 || r === ringSpecs.length - 1) &&
+          !isClosedLoop &&
+          this._isBoxClearOfTracks(rs.cx, rs.cz, Math.max(rs.leftW, rs.rightW) + 0.014, botY - 0.002, topY - 0.0005)
+        ) {
+          const sign = r === 0 ? -1 : 1;
           const enx = tx * sign;
           const enz = tz * sign;
           const e0 = pushV(olx, topY, olz, enx, 0, enz);
@@ -2950,7 +4679,6 @@ export class RailwayScene {
           }
         }
       }
-      void STRIDE;
     }
 
     const geo = new THREE.BufferGeometry();
@@ -2967,6 +4695,302 @@ export class RailwayScene {
       polygonOffsetUnits: 1
     });
     return { geo, mesh: new THREE.Mesh(geo, mat) };
+  }
+
+  /**
+   * Builds exact `t = 0.5` tunnel portals, curve-following swept underground tunnel bores,
+   * and 3D concrete approach-cutting retaining U-trenches (`洞口路堑护坡挡土墙`) for a corridor.
+   */
+  _buildLineTunnelsAndTrenches(stakes, getTrackCountFn, railYOffset, allPortals, trenchParentGroup, ownLineId = null) {
+    if (!stakes || stakes.length < 3) return;
+    if (!this._tunnelMaterials) this._tunnelMaterials = createTunnelMaterials();
+    const n = stakes.length;
+    const trenchPos = [];
+    const trenchNorm = [];
+    const trenchIdx = [];
+
+    const pushTV = (px, py, pz, vx, vy, vz) => {
+      const idx = trenchPos.length / 3;
+      trenchPos.push(px, py, pz);
+      trenchNorm.push(vx, vy, vz);
+      return idx;
+    };
+
+    const emitApproachTrench = (sOutIdx, sInIdx, stepOutSign, spec) => {
+      const baseHalfWU = spec.halfWidthM * WORLD_SCALE + 0.011;
+      const sOut = stakes[sOutIdx];
+      const sIn = stakes[sInIdx];
+      const mx = (sOut.x + sIn.x) * 0.5 * WORLD_SCALE;
+      const mz = (sOut.z + sIn.z) * 0.5 * WORLD_SCALE;
+      const my = (this._stake3DY(sOut, 0.014) + this._stake3DY(sIn, 0.014)) * 0.5;
+
+      //Ordered rings starting at the exact t=0.5 portal face and marching outward along the excavated cutting
+      const rawRings = [];
+      let fdx = (sOut.x - sIn.x) * WORLD_SCALE;
+      let fdz = (sOut.z - sIn.z) * WORLD_SCALE;
+      const fl = Math.hypot(fdx, fdz) || 1e-4;
+      fdx /= fl;
+      fdz /= fl;
+      rawRings.push({ ux: mx, uz: mz, yBase: my, tx: fdx, tz: fdz });
+
+      let curIdx = sOutIdx;
+      let accM = (fl * 0.5) / WORLD_SCALE;
+      // Always include at least sOut (immediate front portal apron), plus any excavated approach stakes out to ~98m
+      rawRings.push({
+        ux: sOut.x * WORLD_SCALE,
+        uz: sOut.z * WORLD_SCALE,
+        yBase: this._stake3DY(sOut, 0.014),
+        tx: stepOutSign < 0 ? -sOut.tx : sOut.tx,
+        tz: stepOutSign < 0 ? -sOut.tz : sOut.tz
+      });
+
+      while (accM < 98) {
+        const nextOutIdx = curIdx + stepOutSign;
+        if (nextOutIdx < 0 || nextOutIdx >= n) break;
+        const sNear = stakes[curIdx];
+        const sFar = stakes[nextOutIdx];
+        if (sFar.struct === 'tunnel') break;
+        const segLenM = Math.abs((sNear.distM ?? 0) - (sFar.distM ?? 0)) || 25;
+        const ax = sNear.x * WORLD_SCALE, az = sNear.z * WORLD_SCALE;
+        const bx = sFar.x * WORLD_SCALE, bz = sFar.z * WORLD_SCALE;
+        const yNear = this._stake3DY(sNear, 0.014);
+        const yFar = this._stake3DY(sFar, 0.014);
+
+        let needsCut = false;
+        let sdx = bx - ax, sdz = bz - az;
+        const sLenU = Math.hypot(sdx, sdz) || 1e-4;
+        sdx /= sLenU;
+        sdz /= sLenU;
+        const snx = -sdz, snz = sdx;
+        for (const t of [0, 0.33, 0.67, 1.0]) {
+          const px = ax + (bx - ax) * t;
+          const pz = az + (bz - az) * t;
+          const railHere = (yNear + (yFar - yNear) * t) + (railYOffset - 0.014);
+          for (const lw of [-baseHalfWU, 0, +baseHalfWU]) {
+            if (this._sampleTerrainMeshY(px + snx * lw, pz + snz * lw) > railHere - 0.002) {
+              needsCut = true;
+              break;
+            }
+          }
+          if (needsCut) break;
+        }
+        if (!needsCut) break;
+
+        // Subdivide into ~12m rings so curved hillside cuttings hug the terrain cleanly
+        const subs = Math.max(1, Math.min(3, Math.ceil(segLenM / 12)));
+        for (let sub = 1; sub <= subs; sub++) {
+          const t = sub / subs;
+          const ttx = (sNear.tx + (sFar.tx - sNear.tx) * t) * (stepOutSign < 0 ? -1 : 1);
+          const ttz = (sNear.tz + (sFar.tz - sNear.tz) * t) * (stepOutSign < 0 ? -1 : 1);
+          rawRings.push({
+            ux: ax + (bx - ax) * t,
+            uz: az + (bz - az) * t,
+            yBase: yNear + (yFar - yNear) * t,
+            tx: ttx,
+            tz: ttz
+          });
+        }
+        accM += segLenM;
+        curIdx = nextOutIdx;
+      }
+
+      if (rawRings.length < 2) return;
+
+      let prevBase = -1;
+      const crownCapH = (spec.crownM + 1.45) * ELEV_SCALE;
+      for (let r = 0; r < rawRings.length; r++) {
+        const rg = rawRings[r];
+        const tl = Math.hypot(rg.tx, rg.tz) || 1;
+        const tx = rg.tx / tl;
+        const tz = rg.tz / tl;
+        const nx = -tz;
+        const nz = tx;
+        const yFloor = rg.yBase - 0.0018;
+
+        const terrL = this._sampleTerrainMeshY(rg.ux - nx * (baseHalfWU + 0.032), rg.uz - nz * (baseHalfWU + 0.032));
+        const terrR = this._sampleTerrainMeshY(rg.ux + nx * (baseHalfWU + 0.032), rg.uz + nz * (baseHalfWU + 0.032));
+        let hL = Math.min(crownCapH, Math.max(0.0035, terrL - yFloor + 0.0055));
+        let hR = Math.min(crownCapH, Math.max(0.0035, terrR - yFloor + 0.0055));
+
+        const topWL = baseHalfWU + hL * 0.38;
+        const topWR = baseHalfWU + hR * 0.38;
+        const midWL = (baseHalfWU + topWL) * 0.5;
+        const midWR = (baseHalfWU + topWR) * 0.5;
+
+        if (!this._isBoxClearOfTracks(rg.ux - nx * midWL, rg.uz - nz * midWL, 0.008, yFloor + 0.005, yFloor + hL)) {
+          hL = 0.0030;
+        }
+        if (!this._isBoxClearOfTracks(rg.ux + nx * midWR, rg.uz + nz * midWR, 0.008, yFloor + 0.005, yFloor + hR)) {
+          hR = 0.0030;
+        }
+
+        const wTopL = baseHalfWU + hL * 0.38;
+        const wTopR = baseHalfWU + hR * 0.38;
+        const wLipL = wTopL + 0.009;
+        const wLipR = wTopR + 0.009;
+        const yTopL = yFloor + hL;
+        const yTopR = yFloor + hR;
+
+        const flx = rg.ux - nx * baseHalfWU, flz = rg.uz - nz * baseHalfWU;
+        const frx = rg.ux + nx * baseHalfWU, frz = rg.uz + nz * baseHalfWU;
+        const tlx = rg.ux - nx * wTopL,      tlz = rg.uz - nz * wTopL;
+        const trx = rg.ux + nx * wTopR,      trz = rg.uz + nz * wTopR;
+        const llx = rg.ux - nx * wLipL,      llz = rg.uz - nz * wLipL;
+        const lrx = rg.ux + nx * wLipR,      lrz = rg.uz + nz * wLipR;
+
+        const ringBase = trenchPos.length / 3;
+        // 0,1: Sub-ballast concrete drainage floor (+Up)
+        pushTV(flx, yFloor, flz, 0, 1, 0);
+        pushTV(frx, yFloor, frz, 0, 1, 0);
+        // 2,3: Left sloped concrete retaining wall (+N, +0.38 Up)
+        pushTV(tlx, yTopL, tlz, nx, 0.38, nz);
+        pushTV(flx, yFloor, flz, nx, 0.38, nz);
+        // 4,5: Right sloped concrete retaining wall (-N, +0.38 Up)
+        pushTV(frx, yFloor, frz, -nx, 0.38, -nz);
+        pushTV(trx, yTopR, trz, -nx, 0.38, -nz);
+        // 6,7: Left top coping lip (+Up)
+        pushTV(llx, yTopL, llz, 0, 1, 0);
+        pushTV(tlx, yTopL, tlz, 0, 1, 0);
+        // 8,9: Right top coping lip (+Up)
+        pushTV(trx, yTopR, trz, 0, 1, 0);
+        pushTV(lrx, yTopR, lrz, 0, 1, 0);
+
+        if (prevBase >= 0) {
+          const b = prevBase;
+          const nb = ringBase;
+          trenchIdx.push(b + 0, b + 1, nb + 1, b + 0, nb + 1, nb + 0);
+          trenchIdx.push(b + 2, b + 3, nb + 3, b + 2, nb + 3, nb + 2);
+          trenchIdx.push(b + 4, b + 5, nb + 5, b + 4, nb + 5, nb + 4);
+          trenchIdx.push(b + 6, b + 7, nb + 7, b + 6, nb + 7, nb + 6);
+          trenchIdx.push(b + 8, b + 9, nb + 9, b + 8, nb + 9, nb + 8);
+        }
+        prevBase = ringBase;
+      }
+    };
+
+    let runStart = -1;
+    for (let i = 0; i <= n; i++) {
+      const isTun = i < n && stakes[i].struct === 'tunnel';
+      if (isTun && runStart < 0) {
+        runStart = i;
+      } else if (!isTun && runStart >= 0) {
+        const firstTun = runStart;
+        const lastTun = i - 1;
+        const d0 = stakes[firstTun].distM ?? 0;
+        const d1 = stakes[lastTun].distM ?? d0;
+        const effTc = getTrackCountFn(d0, d1);
+        const spec = tunnelSectionFor(effTc);
+
+        const borePts = [];
+        let entryMid = null;
+        let exitMid = null;
+
+        if (firstTun > 0) {
+          const sOut = stakes[firstTun - 1];
+          const sIn = stakes[firstTun];
+          const yOut = this._stake3DY(sOut, 0.014);
+          const yIn = this._stake3DY(sIn, 0.014);
+          const spanU = Math.max(0.04, Math.hypot((sIn.x - sOut.x) * WORLD_SCALE, (sIn.z - sOut.z) * WORLD_SCALE));
+          entryMid = {
+            ux: (sOut.x + sIn.x) * 0.5 * WORLD_SCALE,
+            uy: (yOut + yIn) * 0.5,
+            uz: (sOut.z + sIn.z) * 0.5 * WORLD_SCALE,
+            angle: Math.atan2(sIn.x - sOut.x, sIn.z - sOut.z),
+            slope: (yIn - yOut) / spanU,
+            distM: ((sOut.distM ?? 0) + (sIn.distM ?? 0)) * 0.5
+          };
+          borePts.push(new THREE.Vector3(entryMid.ux, entryMid.uy, entryMid.uz));
+        } else {
+          const s0 = stakes[0];
+          const tl = Math.hypot(s0.tx, s0.tz) || 1;
+          borePts.push(new THREE.Vector3((s0.x - (s0.tx / tl) * 16) * WORLD_SCALE, this._stake3DY(s0, 0.0128), (s0.z - (s0.tz / tl) * 16) * WORLD_SCALE));
+        }
+
+        for (let bi = firstTun; bi <= lastTun; bi++) {
+          const bs = stakes[bi];
+          borePts.push(new THREE.Vector3(bs.x * WORLD_SCALE, this._stake3DY(bs, 0.0128), bs.z * WORLD_SCALE));
+        }
+
+        if (lastTun < n - 1) {
+          const sIn = stakes[lastTun];
+          const sOut = stakes[lastTun + 1];
+          const yOut = this._stake3DY(sOut, 0.014);
+          const yIn = this._stake3DY(sIn, 0.014);
+          const spanU = Math.max(0.04, Math.hypot((sIn.x - sOut.x) * WORLD_SCALE, (sIn.z - sOut.z) * WORLD_SCALE));
+          exitMid = {
+            ux: (sOut.x + sIn.x) * 0.5 * WORLD_SCALE,
+            uy: (yOut + yIn) * 0.5,
+            uz: (sOut.z + sIn.z) * 0.5 * WORLD_SCALE,
+            angle: Math.atan2(sIn.x - sOut.x, sIn.z - sOut.z),
+            slope: (yIn - yOut) / spanU,
+            distM: ((sOut.distM ?? 0) + (sIn.distM ?? 0)) * 0.5
+          };
+          borePts.push(new THREE.Vector3(exitMid.ux, exitMid.uy, exitMid.uz));
+        } else {
+          const sEnd = stakes[lastTun];
+          const tl = Math.hypot(sEnd.tx, sEnd.tz) || 1;
+          borePts.push(new THREE.Vector3((sEnd.x + (sEnd.tx / tl) * 16) * WORLD_SCALE, this._stake3DY(sEnd, 0.0128), (sEnd.z + (sEnd.tz / tl) * 16) * WORLD_SCALE));
+        }
+
+        const startD = entryMid ? entryMid.distM : d0;
+        const endD = exitMid ? exitMid.distM : d1;
+        const tunnelLenM = Math.max(20, Math.abs(endD - startD));
+
+        if (borePts.length >= 2) {
+          const boreGroup = buildTunnelBoreFromPoints({
+            points: borePts,
+            lengthM: tunnelLenM,
+            trackCount: effTc,
+            materials: this._tunnelMaterials,
+            worldScale: WORLD_SCALE,
+            elevScale: ELEV_SCALE,
+            detail: tunnelLenM >= 110 ? 'full' : 'shell',
+            isWallClearFn: ownLineId
+              ? (wx, wy, wz) => this._isBoxClearOfTracks(wx, wz, 0.044, wy - 0.022, wy + 0.022, ownLineId)
+              : null
+          });
+          this.tunnelBoreGroup.add(boreGroup);
+        }
+
+        if (entryMid && allPortals) {
+          allPortals.push({
+            ux: entryMid.ux,
+            uy: entryMid.uy,
+            uz: entryMid.uz,
+            angle: entryMid.angle,
+            slope: entryMid.slope,
+            trackCount: effTc,
+            lengthM: tunnelLenM
+          });
+          emitApproachTrench(firstTun - 1, firstTun, -1, spec);
+        }
+        if (exitMid && allPortals) {
+          allPortals.push({
+            ux: exitMid.ux,
+            uy: exitMid.uy,
+            uz: exitMid.uz,
+            angle: exitMid.angle,
+            slope: exitMid.slope,
+            trackCount: effTc,
+            lengthM: tunnelLenM
+          });
+          emitApproachTrench(lastTun + 1, lastTun, +1, spec);
+        }
+
+        runStart = -1;
+      }
+    }
+
+    if (trenchIdx.length > 0 && trenchParentGroup) {
+      const trenchGeo = new THREE.BufferGeometry();
+      trenchGeo.setAttribute('position', new THREE.Float32BufferAttribute(trenchPos, 3));
+      trenchGeo.setAttribute('normal', new THREE.Float32BufferAttribute(trenchNorm, 3));
+      trenchGeo.setIndex(trenchIdx);
+      const trenchMesh = new THREE.Mesh(trenchGeo, this._tunnelMaterials.trench);
+      trenchMesh.userData.sharedMaterials = true;
+      trenchMesh.renderOrder = 16;
+      trenchParentGroup.add(trenchMesh);
+    }
   }
 
   _getOrCreateNetChunk(map, ux, uy, uz) {
@@ -3005,6 +5029,9 @@ export class RailwayScene {
     for (let i = 0; i < lines.length; i++) {
       this._lineIndexById.set(lines[i].id, i);
     }
+    if (this._profilesReadyForLines !== lines) {
+      this._prepareRailwayProfilesAndClearanceIndex(lines, this.urbanRailData);
+    }
 
     this._clearGroup(this.structureGroup);
     this._clearGroup(this.stationGroup);
@@ -3016,6 +5043,7 @@ export class RailwayScene {
 
     this._netChunks = [];
     this._trackDetailChunks = [];
+    this._macroTunnelMeshes = [];
     this._trackDetailSystem.clear();
     this.tunnelBoreGroup = new THREE.Group();
     this.tunnelBoreGroup.visible = false;
@@ -3034,7 +5062,7 @@ export class RailwayScene {
     const allPortals = [];
     const netChunkMap = new Map();
 
-    this._build3DUrbanRailways(this.urbanRailData, allPiers);
+    this._build3DUrbanRailways(this.urbanRailData, allPiers, allPortals);
     this._build3DStationSymbols(stations);
     this._build3DIntercityRailways(lines, allPiers, allPortals, netChunkMap);
 
@@ -3091,6 +5119,7 @@ export class RailwayScene {
         uy: p.uy,
         uz: p.uz,
         angle: p.angle,
+        slope: p.slope ?? 0,
         trackCount: p.trackCount ?? 2,
         lengthM: p.lengthM ?? 600,
         materials: this._tunnelMaterials,
@@ -3151,8 +5180,8 @@ export class RailwayScene {
         sc?.stationStyle === 'euro_classic' ? 0.14 :
         sc?.stationStyle === 'flat_stepped' ? 0.06 : 0.02;
       const markerY = groundY + baseClear + styleExtra + (isHub ? 0.03 : 0.01);
-      const pxRad = isHub ? 7.2 : isMajor ? 5.8 : 4.6;
-      const minPhys = 0.095;
+      const pxRad = isHub ? 6.4 : isMajor ? 5.2 : 4.2;
+      const minPhys = 0.022;
       const maxDist = 2800;
 
       layers[0].push({ x, y: markerY, z, radMul: 1.0, color: 0x1a252e, minPhys, pxRad, maxDist });
@@ -3426,7 +5455,7 @@ export class RailwayScene {
         }
       }
       const mode =
-        elevMode === 'tunnel' || s.struct === 'tunnel' ? 'tunnel' :
+        elevMode === 'tunnel' || s.struct === 'tunnel' ? 'tunnel_bed' :
         inTruss ? 'truss_open' :
         elevMode === 'viaduct' || s.struct === 'bridge' ? 'slab' :
         'ballast';
@@ -3498,7 +5527,7 @@ export class RailwayScene {
           nz: fr.nz,
           distM: d,
           terrY: fr.terrY,
-          mode: fr.mode
+          mode: fr.mode === 'tunnel' ? 'tunnel_bed' : fr.mode
         });
       }
     }
@@ -3614,26 +5643,22 @@ export class RailwayScene {
         let maxL = 0;
         let activeLanes = [0];
         const distSt = Math.min(d, totalM - d);
-        if (flags.hasSingleStationLoops && distSt < SINGLE_TURNOUT_END_M) {
-          const u = Math.max(0, (distSt - SINGLE_PLAT_END_M) / (SINGLE_TURNOUT_END_M - SINGLE_PLAT_END_M));
-          const env = distSt <= SINGLE_PLAT_END_M ? 0.5 : 0.5 * (1 - u * u * (3 - 2 * u));
-          if (env > 0.14) {
-            minL = -env;
-            maxL = +env;
-            activeLanes = [-env, +env];
-          }
+        if (flags.hasSingleStationLoops && distSt < SINGLE_TURNOUT_END_M + 12) {
+          const u = Math.max(0, Math.min(1, (distSt - SINGLE_PLAT_END_M) / (SINGLE_TURNOUT_END_M - SINGLE_PLAT_END_M)));
+          const env = distSt <= SINGLE_PLAT_END_M ? 0.5 : Math.max(0.24, 0.5 * (1 - u * u * (3 - 2 * u)));
+          minL = -env;
+          maxL = +env;
+          activeLanes = [-env, +env];
         } else {
           for (let si = 0; si < sidings.length; si++) {
             const sM = Number.isFinite(sidings[si].distM) ? sidings[si].distM : sidings[si].distKm * 1000;
             const diff = Math.abs(d - sM);
-            if (diff < SIDING_HALF_LEN_M * 0.90) {
+            if (diff <= SIDING_HALF_LEN_M + 28) {
               const t = (d - (sM - SIDING_HALF_LEN_M)) / (SIDING_HALF_LEN_M * 2);
               const laneSid = 1.15 * Math.min(1, Math.sin(Math.max(0, Math.min(1, t)) * Math.PI) * 1.65);
-              if (laneSid > 0.22) {
-                minL = 0;
-                maxL = laneSid;
-                activeLanes = [0, laneSid];
-              }
+              minL = 0;
+              maxL = Math.max(0.55, laneSid);
+              activeLanes = laneSid > 0.22 ? [0, laneSid] : [0];
               break;
             }
           }
@@ -3646,7 +5671,7 @@ export class RailwayScene {
           activeLanes,
           physSpacing: REAL_TRACK_SPACING,
           railYOffset: 0.0221,
-          extraMastClearU: 0.021,
+          extraMastClearU: 0.022,
           poleSide: 1
         });
       }
@@ -3661,7 +5686,7 @@ export class RailwayScene {
       this._trackDetailSystem.addWaysideSignal3D({
         fc,
         trackLane,
-        signalSideOffsetU: -0.0218,
+        signalSideOffsetU: -0.0252,
         physSpacing: REAL_TRACK_SPACING,
         railYOffset: 0.0221,
         travelDir,
@@ -3698,13 +5723,17 @@ export class RailwayScene {
     for (let si = 0; si < sidings.length; si++) {
       const sM = Number.isFinite(sidings[si].distM) ? sidings[si].distM : sidings[si].distKm * 1000;
       placeSignal(sM + 135, 0.0, +1, 'green');
-      placeSignal(sM - 135, +1.10, -1, 'amber');
+      placeSignal(sM - 135, +1.15, -1, 'amber');
     }
 
     // Automatic intermediate block signals (閉塞信号機) every ~1.4 km clear of station throats
     for (let d = 1150; d <= totalM - 1150; d += 1400) {
       const nearZone = zones.some(z => Math.abs(d - z.distM) < PASSING_TURNOUT_HALF_M + 140);
-      if (nearZone) continue;
+      const nearSiding = sidings.some(sid => {
+        const sM = Number.isFinite(sid.distM) ? sid.distM : (sid.distKm || 0) * 1000;
+        return Math.abs(d - sM) < SIDING_HALF_LEN_M + 80;
+      });
+      if (nearZone || nearSiding) continue;
       placeSignal(d, outLanePos, +1, 'green');
       if (tc >= 2) {
         placeSignal(d + 24, outLaneNeg, -1, 'green');
@@ -3713,32 +5742,7 @@ export class RailwayScene {
   }
 
   _build3DIntercityRailways(lines, allPiers, allPortals, netChunkMap) {
-    const throatStats = new Map();
-    const ensureStat = st => {
-      if (!throatStats.has(st.id)) {
-        throatStats.set(st.id, { st, posMaxTc: 0, negMaxTc: 0, maxTc: 0, colorHex: 0xb83a28 });
-      }
-      return throatStats.get(st.id);
-    };
-
-    for (const line of lines) {
-      const tc = line.trackSpec.trackCount;
-      const sA = ensureStat(line.fromStation);
-      if (line.throatSignA >= 0) sA.posMaxTc = Math.max(sA.posMaxTc, tc);
-      else sA.negMaxTc = Math.max(sA.negMaxTc, tc);
-      if (tc >= sA.maxTc) {
-        sA.maxTc = tc;
-        sA.colorHex = line.trackSpec.colorHex;
-      }
-
-      const sB = ensureStat(line.toStation);
-      if (line.throatSignB >= 0) sB.posMaxTc = Math.max(sB.posMaxTc, tc);
-      else sB.negMaxTc = Math.max(sB.negMaxTc, tc);
-      if (tc >= sB.maxTc) {
-        sB.maxTc = tc;
-        sB.colorHex = line.trackSpec.colorHex;
-      }
-    }
+    const throatStats = this._cachedThroatStats || this._computeThroatStats(lines);
 
     this._buildDeadEndStationPlatformStubs3D(throatStats, allPiers);
 
@@ -3751,25 +5755,29 @@ export class RailwayScene {
 
       const stakes = line.stakes;
       const totalM = stakes[stakes.length - 1].distM;
-      const flatZones = [
-        { startM: 0, endM: 135 },
-        { startM: Math.max(0, totalM - 135), endM: totalM }
-      ];
-      if (Array.isArray(line.commuterStops)) {
-        for (const cs of line.commuterStops) {
-          if (cs && Number.isFinite(cs.distM)) {
-            flatZones.push({ startM: Math.max(0, cs.distM - 135), endM: Math.min(totalM, cs.distM + 135) });
+      const trackCount = line.trackSpec.trackCount;
+      if (!Number.isFinite(stakes[0]?.renderY)) {
+        const flatZones = [
+          { startM: 0, endM: 135 },
+          { startM: Math.max(0, totalM - 135), endM: totalM }
+        ];
+        if (Array.isArray(line.commuterStops)) {
+          for (const cs of line.commuterStops) {
+            if (cs && Number.isFinite(cs.distM)) {
+              flatZones.push({ startM: Math.max(0, cs.distM - 135), endM: Math.min(totalM, cs.distM + 135) });
+            }
           }
         }
+        this._precomputeSmoothStakeY(stakes, 'auto', flatZones, trackCount === 4 ? 0.115 : trackCount === 2 ? 0.095 : 0.075, 0.0221);
       }
-      this._precomputeSmoothStakeY(stakes, 'auto', flatZones);
-      const trackCount = line.trackSpec.trackCount;
+
       const laneIndices =
         trackCount === 4 ? [-1.5, -0.5, 0.5, 1.5] :
         trackCount === 2 ? [-0.5, 0.5] :
         [0.0];
       const minLane = trackCount === 1 ? -0.5 : laneIndices[0];
       const maxLane = trackCount === 1 ? 0.5 : laneIndices[laneIndices.length - 1];
+      const outerTrackEdgeU = Math.max(Math.abs(laneIndices[0]), Math.abs(laneIndices[laneIndices.length - 1])) * REAL_TRACK_SPACING;
 
       const statA = throatStats.get(line.fromStation.id);
       const oppTcA = line.throatSignA >= 0 ? statA.negMaxTc : statA.posMaxTc;
@@ -3796,30 +5804,101 @@ export class RailwayScene {
       highlightMesh.renderOrder = 14;
       group.add(highlightMesh);
 
-      const deckHalfW = trackCount === 4 ? 0.115 : trackCount === 2 ? 0.064 : 0.040;
+      const preZones = trackCount === 2
+        ? (line._cachedPassingZones || (line._cachedPassingZones = computeLinePassingZones(line, lines)))
+        : [];
+      const lineSidings = line.passingSidings || [];
+
+      // Unified dynamic viaduct deck width function (flares smoothly across 4-track passing stations,
+      // single-track station loops, asymmetric mid-line passing sidings & 4->2 track throats!)
+      const basePierHalfW = trackCount === 4 ? 0.118 : trackCount === 2 ? 0.068 : 0.044;
+      const deckBoundsFn = s => {
+        const d = s.distM ?? 0;
+        if (trackCount === 4) {
+          let w = 0.118;
+          if (taperQuadOuterA && d < THROAT_XOVER_END_M) {
+            const u = d <= THROAT_XOVER_START_M
+              ? 0
+              : Math.min(1, (d - THROAT_XOVER_START_M) / (THROAT_XOVER_END_M - THROAT_XOVER_START_M));
+            w = 0.068 + (0.118 - 0.068) * (u * u * (3 - 2 * u));
+          } else if (taperQuadOuterB && totalM - d < THROAT_XOVER_END_M) {
+            const dEnd = totalM - d;
+            const u = dEnd <= THROAT_XOVER_START_M
+              ? 0
+              : Math.min(1, (dEnd - THROAT_XOVER_START_M) / (THROAT_XOVER_END_M - THROAT_XOVER_START_M));
+            w = 0.068 + (0.118 - 0.068) * (u * u * (3 - 2 * u));
+          }
+          return w;
+        }
+        if (trackCount === 2) {
+          let maxFlare = 0;
+          for (let zi = 0; zi < preZones.length; zi++) {
+            const distC = Math.abs(d - preZones[zi].distM);
+            if (distC < PASSING_TURNOUT_HALF_M) {
+              const t = distC <= PASSING_PLAT_HALF_M
+                ? 1
+                : 1 - ((distC - PASSING_PLAT_HALF_M) / (PASSING_TURNOUT_HALF_M - PASSING_PLAT_HALF_M));
+              const sm = t * t * (3 - 2 * t);
+              if (sm > maxFlare) maxFlare = sm;
+            }
+          }
+          return 0.068 + (0.148 - 0.068) * maxFlare;
+        }
+        // Single-track line (tc === 1)
+        let leftW = 0.044;
+        let rightW = 0.044;
+        if (hasSingleStationLoops) {
+          const distSt = Math.min(d, totalM - d);
+          if (distSt < SINGLE_TURNOUT_END_M) {
+            const u = distSt <= SINGLE_PLAT_END_M
+              ? 0
+              : (distSt - SINGLE_PLAT_END_M) / (SINGLE_TURNOUT_END_M - SINGLE_PLAT_END_M);
+            const flare = 1 - u * u * (3 - 2 * u);
+            const wLoop = 0.044 + (0.068 - 0.044) * flare;
+            leftW = Math.max(leftW, wLoop);
+            rightW = Math.max(rightW, wLoop);
+          }
+        }
+        for (let si = 0; si < lineSidings.length; si++) {
+          const sM = Number.isFinite(lineSidings[si].distM) ? lineSidings[si].distM : (lineSidings[si].distKm || 0) * 1000;
+          const diff = Math.abs(d - sM);
+          if (diff <= SIDING_HALF_LEN_M + 14) {
+            const u = Math.max(0, Math.min(1, (d - (sM - SIDING_HALF_LEN_M - 14)) / ((SIDING_HALF_LEN_M + 14) * 2)));
+            const env = Math.min(1, Math.sin(u * Math.PI) * 1.65);
+            rightW = Math.max(rightW, 0.044 + 0.056 * env);
+          }
+        }
+        return { leftW, rightW };
+      };
+
       const trussExcludeRanges = [
         { d0: 0, d1: 385 },
         { d0: Math.max(0, totalM - 385), d1: totalM }
       ];
-      if (trackCount === 2) {
-        const preZones = computeLinePassingZones(line, lines);
-        for (let zi = 0; zi < preZones.length; zi++) {
-          const pz = preZones[zi];
-          trussExcludeRanges.push({
-            d0: pz.distM - PASSING_TURNOUT_HALF_M - 15,
-            d1: pz.distM + PASSING_TURNOUT_HALF_M + 15
-          });
-        }
+      for (let zi = 0; zi < preZones.length; zi++) {
+        const pz = preZones[zi];
+        trussExcludeRanges.push({
+          d0: pz.distM - PASSING_TURNOUT_HALF_M - 15,
+          d1: pz.distM + PASSING_TURNOUT_HALF_M + 15
+        });
       }
-      if (Array.isArray(line.passingSidings)) {
-        for (const sid of line.passingSidings) {
-          const sM = Number.isFinite(sid.distM) ? sid.distM : (sid.distKm || 0) * 1000;
-          trussExcludeRanges.push({
-            d0: sM - SIDING_HALF_LEN_M - 15,
-            d1: sM + SIDING_HALF_LEN_M + 15
-          });
-        }
+      for (const sid of lineSidings) {
+        const sM = Number.isFinite(sid.distM) ? sid.distM : (sid.distKm || 0) * 1000;
+        trussExcludeRanges.push({
+          d0: sM - SIDING_HALF_LEN_M - 15,
+          d1: sM + SIDING_HALF_LEN_M + 15
+        });
       }
+
+      // Build exact t=0.5 portal mouths, swept tunnel bores & 3D concrete approach cutting U-trenches
+      this._buildLineTunnelsAndTrenches(
+        stakes,
+        (d0, d1) => this._effectiveIntercityTunnelTrackCount(line, lines, d0, d1, { hasSingleStationLoops }),
+        0.0221,
+        allPortals,
+        group,
+        line.id
+      );
 
       for (const seg of line.segments) {
         const i0 = seg.startIndex;
@@ -3841,64 +5920,33 @@ export class RailwayScene {
               opacity: 0.36,
               physHalfW: REAL_RAIL_HALF_W,
               pxHalfW: SCREEN_RAIL_HALF_W_PX,
+              macroOnly: true,
               depthTest: false
             });
             dimmableMaterials.push(tunnelMat);
             const tunnelMesh = new THREE.Mesh(tunnelGeo, tunnelMat);
             tunnelMesh.renderOrder = 19;
+            this._macroTunnelMeshes.push(tunnelMesh);
             group.add(tunnelMesh);
             progressiveGeometries.push({ geo: tunnelGeo, startR: stakeStartRatio, endR: stakeEndRatio });
-          }
 
-          // Underground swept tunnel bore placed in `tunnelBoreGroup` (culled whenever camera is in aerial/overview!)
-          const tunnelLenM = Math.max(10, stakes[i1].distM - stakes[i0].distM);
-          const boreStart = Math.max(0, i0 - 1);
-          const boreEnd = Math.min(stakes.length - 1, i1 + 1);
-          const borePts = [];
-          const stepIdx = Math.max(1, Math.floor((boreEnd - boreStart) / 160));
-          for (let bi = boreStart; bi <= boreEnd; bi += stepIdx) {
-            const bs = stakes[bi];
-            borePts.push(new THREE.Vector3(bs.x * WORLD_SCALE, this._stake3DY(bs, 0.014), bs.z * WORLD_SCALE));
-          }
-          if ((boreEnd - boreStart) % stepIdx !== 0) {
-            const bs = stakes[boreEnd];
-            borePts.push(new THREE.Vector3(bs.x * WORLD_SCALE, this._stake3DY(bs, 0.014), bs.z * WORLD_SCALE));
-          }
-          if (borePts.length >= 2) {
-            if (!this._tunnelMaterials) this._tunnelMaterials = createTunnelMaterials();
-            const boreGroup = buildTunnelBoreFromPoints({
-              points: borePts,
-              lengthM: tunnelLenM,
-              trackCount,
-              materials: this._tunnelMaterials,
-              worldScale: WORLD_SCALE,
-              elevScale: ELEV_SCALE,
-              detail: tunnelLenM >= 160 ? 'full' : 'shell'
-            });
-            this.tunnelBoreGroup.add(boreGroup);
-          }
-
-          if (i0 > 0) {
-            const pA = stakes[boreStart];
-            allPortals.push({
-              ux: pA.x * WORLD_SCALE,
-              uy: this._stake3DY(pA, 0.014),
-              uz: pA.z * WORLD_SCALE,
-              angle: Math.atan2(pA.tx, pA.tz),
-              trackCount,
-              lengthM: tunnelLenM
-            });
-          }
-          if (i1 < stakes.length - 1) {
-            const pB = stakes[boreEnd];
-            allPortals.push({
-              ux: pB.x * WORLD_SCALE,
-              uy: this._stake3DY(pB, 0.014),
-              uz: pB.z * WORLD_SCALE,
-              angle: Math.atan2(-pB.tx, -pB.tz),
-              trackCount,
-              lengthM: tunnelLenM
-            });
+            // Continuous 3D steel rails & tunnel trackbed through portal mouths and underground tunnel interior!
+            const isOuterQuad = trackCount === 4 && Math.abs(lane) > 1.0;
+            let tr0 = hasSingleStationLoops ? Math.max(i0, 4) : i0;
+            let tr1 = hasSingleStationLoops ? Math.min(i1, stakes.length - 5) : i1;
+            if (isOuterQuad && taperQuadOuterA) tr0 = Math.max(tr0, 5);
+            if (isOuterQuad && taperQuadOuterB) tr1 = Math.min(tr1, stakes.length - 6);
+            if (tr1 > tr0) {
+              const tunPath = this._buildTrackPathFromStakes(stakes, tr0, tr1, lane, REAL_TRACK_SPACING, {
+                elevMode: 'auto',
+                railYOffset: 0.0221,
+                deckYOffset: 0.0195
+              });
+              if (tunPath) {
+                lineTrackPaths.push(tunPath);
+                this._trackDetailSystem.addTrackPath3D(tunPath);
+              }
+            }
           }
         } else {
           const isBridge = seg.type === 'bridge';
@@ -3908,15 +5956,30 @@ export class RailwayScene {
 
           if (isBridge) {
             const split = partitionBridgeWaterSpans(stakes, i0, i1, this.terrain, trussExcludeRanges);
-            segTrussSpans = split.trussSpans;
-            segViaductSpans = split.viaductSpans;
+            const keptTruss = [];
+            const viaductList = [...split.viaductSpans];
+            for (const ts of split.trussSpans) {
+              let nearOtherLine = false;
+              for (let ti = ts.i0; ti <= ts.i1; ti++) {
+                const sCheck = stakes[ti];
+                const yR = this._stake3DY(sCheck, 0.0221, 'viaduct');
+                if (!this._isBoxClearOfTracks(sCheck.x * WORLD_SCALE, sCheck.z * WORLD_SCALE, outerTrackEdgeU + 0.055, yR - 0.02, yR + 0.07, line.id)) {
+                  nearOtherLine = true;
+                  break;
+                }
+              }
+              if (nearOtherLine) viaductList.push(ts);
+              else keptTruss.push(ts);
+            }
+            segTrussSpans = keptTruss;
+            segViaductSpans = viaductList;
 
             // 1. Overland Elevated Viaduct Spans -> Hard-edged Japanese PC Concrete Box-Girders
             for (const vs of segViaductSpans) {
               if (vs.i1 <= vs.i0) continue;
               const vStartR = vs.i0 / Math.max(1, stakes.length - 1);
               const vEndR = vs.i1 / Math.max(1, stakes.length - 1);
-              const girder = this._build3DViaductGirderMesh(stakes, vs.i0, vs.i1, deckHalfW, 0.036, 'viaduct', 0xd7dde3, 0.0195);
+              const girder = this._build3DViaductGirderMesh(stakes, vs.i0, vs.i1, deckBoundsFn, 0.036, 'viaduct', 0xd7dde3, 0.0195, false, line.id);
               group.add(girder.mesh);
               progressiveGeometries.push({ geo: girder.geo, startR: vStartR, endR: vEndR });
 
@@ -3936,7 +5999,7 @@ export class RailwayScene {
                     yTop,
                     yBot,
                     angle: Math.atan2(ps.tx, ps.tz),
-                    w: deckHalfW * 1.35,
+                    w: basePierHalfW * 1.35,
                     d: 0.044,
                     lineId: line.id
                   });
@@ -4034,13 +6097,18 @@ export class RailwayScene {
               const isInnerExpress = trackCount === 4 && (ti === 1 || ti === 2);
               const trackColorHex = isInnerExpress ? 0xd93829 : line.trackSpec.colorHex;
 
+              // Extend sleeper ribbon 1 stake into entry tunnel mouth so PC sleepers run straight into the portal throat!
+              const r1Sleeper = (!isBridge && r1 === i1 && i1 + 1 < stakes.length && stakes[i1 + 1].struct === 'tunnel')
+                ? r1 + 1
+                : r1;
+
               // Emit per-track ZOOM_RIBBON sleeper/macro ribbons (marking truss spans openDeck so water shows between ties!)
               const subSpans = isBridge && segTrussSpans.length > 0
                 ? [
                     ...segViaductSpans.map(sp => ({ a: Math.max(r0, sp.i0), b: Math.min(r1, sp.i1), openDeck: false })),
                     ...segTrussSpans.map(sp => ({ a: Math.max(r0, sp.i0), b: Math.min(r1, sp.i1), openDeck: true }))
                   ]
-                : [{ a: r0, b: r1, openDeck: false }];
+                : [{ a: r0, b: r1Sleeper, openDeck: false }];
 
               for (const sp of subSpans) {
                 if (sp.b <= sp.a) continue;
@@ -4187,28 +6255,31 @@ export class RailwayScene {
       const stubStruct = isElev ? 'bridge' : 'ground';
       const elevMode = isElev ? 'viaduct' : 'auto';
 
-      const stubStakes = [
-        { x: st.x, z: st.z, distM: 0, designY: baseDesignY, struct: stubStruct, tx: dx, tz: dz },
-        {
-          x: st.x + dx * (stubLenM * 0.5),
-          z: st.z + dz * (stubLenM * 0.5),
-          distM: stubLenM * 0.5,
-          designY: baseDesignY,
-          struct: stubStruct,
-          tx: dx,
-          tz: dz
-        },
-        {
-          x: st.x + dx * stubLenM,
-          z: st.z + dz * stubLenM,
-          distM: stubLenM,
-          designY: baseDesignY,
-          struct: stubStruct,
-          tx: dx,
-          tz: dz
-        }
-      ];
-      this._precomputeSmoothStakeY(stubStakes, elevMode, [{ startM: 0, endM: stubLenM }]);
+      let stubStakes = info._stubSpec?.stubStakes;
+      if (!stubStakes) {
+        stubStakes = [
+          { x: st.x, z: st.z, distM: 0, designY: baseDesignY, struct: stubStruct, tx: dx, tz: dz },
+          {
+            x: st.x + dx * (stubLenM * 0.5),
+            z: st.z + dz * (stubLenM * 0.5),
+            distM: stubLenM * 0.5,
+            designY: baseDesignY,
+            struct: stubStruct,
+            tx: dx,
+            tz: dz
+          },
+          {
+            x: st.x + dx * stubLenM,
+            z: st.z + dz * stubLenM,
+            distM: stubLenM,
+            designY: baseDesignY,
+            struct: stubStruct,
+            tx: dx,
+            tz: dz
+          }
+        ];
+        this._precomputeSmoothStakeY(stubStakes, elevMode, [{ startM: 0, endM: stubLenM }], 0.10, 0.0221);
+      }
 
       const lanes = info.maxTc === 4 ? [-1.5, -0.5, 0.5, 1.5] : [-0.5, 0.5];
       const minL = lanes[0];
@@ -4217,8 +6288,8 @@ export class RailwayScene {
       const stubPaths = [];
 
       if (isElev) {
-        const deckHalfW = info.maxTc === 4 ? 0.115 : 0.064;
-        const girder = this._build3DViaductGirderMesh(stubStakes, 0, 2, deckHalfW, 0.036, 'viaduct', 0xd7dde3, 0.0195);
+        const deckHalfW = info.maxTc === 4 ? 0.118 : 0.068;
+        const girder = this._build3DViaductGirderMesh(stubStakes, 0, 2, deckHalfW, 0.036, 'viaduct', 0xd7dde3, 0.0195, false, `__stub_${st.id}__`);
         stubGroup.add(girder.mesh);
         if (allPiers) {
           for (const ps of [stubStakes[1], stubStakes[2]]) {
@@ -4504,15 +6575,6 @@ export class RailwayScene {
 
         const sEndCheck = this.trainSim.sampleStake(stakes, isStart ? 20 : totalM - 20);
         const isEndBridge = Boolean(sEndCheck && sEndCheck.struct === 'bridge');
-        if (isEndBridge) {
-          const deckSamples = [];
-          for (let k = 0; k <= 8; k++) {
-            deckSamples.push(this.trainSim.sampleStake(stakes, dMin + ((dMax - dMin) * k) / 8));
-          }
-          const widened = this._build3DViaductGirderMesh(deckSamples, 0, deckSamples.length - 1, 0.064, 0.036, 'viaduct', 0xd7dde3, 0.0195);
-          group.add(widened.mesh);
-          progressiveGeometries.push({ geo: widened.geo, startR: dMin / totalM, endR: dMax / totalM });
-        }
 
         addCurvedSpan(
           dMin,
@@ -4800,27 +6862,8 @@ export class RailwayScene {
       const isTunnelZone = deckSamples.every(s => s && s.struct === 'tunnel');
       const zoneElevMode = isBridgeZone ? 'viaduct' : 'auto';
 
-      // Only build smoothly-flared concrete viaduct deck on elevated bridge stations; on ground stations,
-      // let the 4 individual 3D gravel ballast embankments split & merge organically (like A-Train 9)!
-      if (!isTunnelZone && isBridgeZone && !overlapsTruss(dOuter0, dOuter1)) {
-        const widened = this._build3DViaductGirderMesh(
-          deckSamples,
-          0,
-          deckSamples.length - 1,
-          s => {
-            const e = envFn(0, s._sampleDistM ?? z.distM); // 0.5 .. 1.5
-            const t = Math.max(0, Math.min(1, e - 0.5));
-            return 0.064 + (0.146 - 0.064) * t;
-          },
-          0.036,
-          'viaduct',
-          0xd7dde3,
-          0.0195,
-          false
-        );
-        group.add(widened.mesh);
-        progressiveGeometries.push({ geo: widened.geo, startR: dOuter0 / totalM, endR: dOuter1 / totalM });
-      }
+      // Elevated passing-station viaduct deck flaring is handled seamlessly by the main line's unified `deckBoundsFn`
+      // so inner 2-track parapet walls never cut through 4-track passing loops!
 
       // Macro-only (> 3.5 km) 4-track passing envelope casing & bed
       addSpan(
@@ -4942,24 +6985,36 @@ export class RailwayScene {
             const tLen = Math.hypot(sMid.tx, sMid.tz) || 1;
             const nx = -sMid.tz / tLen;
             const nz = sMid.tx / tLen;
-            if (!this._canopyMaterials) this._canopyMaterials = createCanopyMaterials();
+            const canopyLenM = Math.min(95, (pEnd - pStart) * 0.55);
             const cux = sMid.x * WORLD_SCALE + nx * latOffset;
             const cuy = this._stake3DY(sMid, 0.0312, zoneElevMode);
             const cuz = sMid.z * WORLD_SCALE + nz * latOffset;
-            const canopy = buildPlatformCanopyGroup({
-              ux: cux,
-              uy: cuy,
-              uz: cuz,
-              angle: Math.atan2(sMid.tx, sMid.tz),
-              side,
-              lengthM: Math.min(95, (pEnd - pStart) * 0.55),
-              accentColorHex: baseHex,
-              materials: this._canopyMaterials,
-              worldScale: WORLD_SCALE,
-              elevScale: ELEV_SCALE
-            });
-            const nch = this._getOrCreateNetChunk(netChunkMap, cux, cuy, cuz);
-            nch.root.add(canopy);
+            const dirX = sMid.tx / tLen, dirZ = sMid.tz / tLen;
+            const halfCU = canopyLenM * 0.5 * WORLD_SCALE;
+            let canopyClear = true;
+            for (const f of [-1, -0.5, 0, 0.5, 1]) {
+              if (!this._isBoxClearOfTracks(cux + dirX * halfCU * f, cuz + dirZ * halfCU * f, 0.030, cuy - 0.012, cuy + 0.068)) {
+                canopyClear = false;
+                break;
+              }
+            }
+            if (canopyClear) {
+              if (!this._canopyMaterials) this._canopyMaterials = createCanopyMaterials();
+              const canopy = buildPlatformCanopyGroup({
+                ux: cux,
+                uy: cuy,
+                uz: cuz,
+                angle: Math.atan2(sMid.tx, sMid.tz),
+                side,
+                lengthM: canopyLenM,
+                accentColorHex: baseHex,
+                materials: this._canopyMaterials,
+                worldScale: WORLD_SCALE,
+                elevScale: ELEV_SCALE
+              });
+              const nch = this._getOrCreateNetChunk(netChunkMap, cux, cuy, cuz);
+              nch.root.add(canopy);
+            }
           }
         }
 
@@ -5091,7 +7146,7 @@ export class RailwayScene {
     });
   }
 
-  _build3DUrbanRailways(urbanRailData, allPiers) {
+  _build3DUrbanRailways(urbanRailData, allPiers, allPortals = null) {
     if (!urbanRailData) return;
     const { urbanLines = [], wardStations = [] } = urbanRailData;
     const urbanPlatGeos = [];
@@ -5105,15 +7160,17 @@ export class RailwayScene {
       const isBranch = Boolean(uLine.isBranch);
       const elevMode = isLoop ? 'viaduct' : 'auto';
       const uTotalM = stakes[stakes.length - 1].distM;
-      const uFlatZones = [];
-      if (Array.isArray(uLine.stops)) {
-        for (const st of uLine.stops) {
-          if (!st || !Number.isFinite(st.distM)) continue;
-          if (isBranch && (st.distM < 105 || st.distM > uTotalM - 105)) continue;
-          uFlatZones.push({ startM: Math.max(0, st.distM - 55), endM: Math.min(uTotalM, st.distM + 55) });
+      if (!Number.isFinite(stakes[0]?.renderY)) {
+        const uFlatZones = [];
+        if (Array.isArray(uLine.stops)) {
+          for (const st of uLine.stops) {
+            if (!st || !Number.isFinite(st.distM)) continue;
+            if (isBranch && (st.distM < 105 || st.distM > uTotalM - 105)) continue;
+            uFlatZones.push({ startM: Math.max(0, st.distM - 55), endM: Math.min(uTotalM, st.distM + 55) });
+          }
         }
+        this._precomputeSmoothStakeY(stakes, elevMode, uFlatZones, isTram ? 0.036 : 0.052, 0.0219);
       }
-      this._precomputeSmoothStakeY(stakes, elevMode, uFlatZones);
 
       const physSpacing = isTram ? 0.034 : isCoastal ? 0.042 : 0.040;
       const pxSpacing = isTram || isBranch ? 2.15 : isCoastal ? 2.70 : 2.50;
@@ -5121,8 +7178,19 @@ export class RailwayScene {
       const lanes = uLine.trackCount >= 2 ? [-0.5, 0.5] : [0.0];
       const minL = lanes[0];
       const maxL = lanes[lanes.length - 1];
+      const outerTrackEdgeU = Math.max(Math.abs(minL), Math.abs(maxL)) * physSpacing;
       const uTrussRanges = [];
       const uTrackPaths = [];
+
+      // Build 3D swept tunnel bores, portals & concrete approach cutting U-trenches for urban/coastal tunnels
+      this._buildLineTunnelsAndTrenches(
+        stakes,
+        () => (uLine.trackCount >= 2 ? 2 : 1),
+        0.0219,
+        allPortals,
+        this.structureGroup,
+        uLine.id
+      );
 
       const emitUrbanBridgeSpan = (b0, b1, deckHalfW, deckThick, vMode, vColorHex, pierSpacingM) => {
         if (b1 <= b0) return;
@@ -5138,13 +7206,23 @@ export class RailwayScene {
           const hitsStop = Array.isArray(uLine.stops) && uLine.stops.some(
             st => st && Number.isFinite(st.distM) && st.distM >= d0 - 46 && st.distM <= d1 + 46
           );
-          if (hitsStop) viaductList.push(ts);
+          const hitsXover = !isLoop && uLine.trackCount >= 2 && uTotalM >= 760 && (d0 < 165 || d1 > uTotalM - 165);
+          let nearOtherLine = false;
+          for (let ti = ts.i0; ti <= ts.i1; ti++) {
+            const sCheck = stakes[ti];
+            const yR = this._stake3DY(sCheck, 0.0219, 'viaduct');
+            if (!this._isBoxClearOfTracks(sCheck.x * WORLD_SCALE, sCheck.z * WORLD_SCALE, outerTrackEdgeU + 0.052, yR - 0.02, yR + 0.07, uLine.id)) {
+              nearOtherLine = true;
+              break;
+            }
+          }
+          if (hitsStop || hitsXover || nearOtherLine) viaductList.push(ts);
           else keptTruss.push(ts);
         }
 
         for (const vs of viaductList) {
           if (vs.i1 <= vs.i0) continue;
-          const girder = this._build3DViaductGirderMesh(stakes, vs.i0, vs.i1, deckHalfW, deckThick, vMode, vColorHex, 0.0172);
+          const girder = this._build3DViaductGirderMesh(stakes, vs.i0, vs.i1, deckHalfW, deckThick, vMode, vColorHex, 0.0172, false, uLine.id);
           this.structureGroup.add(girder.mesh);
 
           let lastPierM = -Infinity;
@@ -5202,9 +7280,9 @@ export class RailwayScene {
       };
 
       if (isLoop) {
-        emitUrbanBridgeSpan(0, stakes.length - 1, 0.054, 0.028, 'viaduct', 0xd3dae0, 120);
+        emitUrbanBridgeSpan(0, stakes.length - 1, 0.058, 0.028, 'viaduct', 0xd3dae0, 120);
       } else {
-        const uDeckHalfW = uLine.trackCount >= 2 ? 0.054 : 0.036;
+        const uDeckHalfW = uLine.trackCount >= 2 ? 0.058 : 0.040;
         let spanStart = -1;
         for (let si = 0; si <= stakes.length; si++) {
           const isBr = si < stakes.length && stakes[si].struct === 'bridge';
@@ -5381,7 +7459,7 @@ export class RailwayScene {
           uPlatSpans.push({ p0: p0 - 4, p1: p1 + 4, idx: si });
 
           for (const side of sides) {
-            const latOff = side * (outerTrackU + 0.0175 + halfPlatW);
+            const latOff = side * (outerTrackU + 0.0215 + halfPlatW);
             const platSamples = [];
             for (let k = 0; k <= 8; k++) {
               const ps = this.trainSim.sampleStake(stakes, p0 + ((p1 - p0) * k) / 8);
@@ -5424,7 +7502,7 @@ export class RailwayScene {
           activeLanes: lanes,
           physSpacing,
           railYOffset: 0.0219,
-          extraMastClearU: inPlat ? 0.052 : (isTram ? 0.0165 : 0.0195),
+          extraMastClearU: inPlat ? 0.052 : (isTram ? 0.0180 : 0.0215),
           poleSide: inPlat ? -1 : 1,
           isTram
         });
@@ -5439,7 +7517,7 @@ export class RailwayScene {
               this._trackDetailSystem.addWaysideSignal3D({
                 fc: fcPos,
                 trackLane: uLine.trackCount >= 2 ? -0.5 : 0.0,
-                signalSideOffsetU: -0.0185,
+                signalSideOffsetU: -0.0235,
                 physSpacing,
                 railYOffset: 0.0219,
                 travelDir: +1,
@@ -5455,7 +7533,7 @@ export class RailwayScene {
                 this._trackDetailSystem.addWaysideSignal3D({
                   fc: fcNeg,
                   trackLane: +0.5,
-                  signalSideOffsetU: -0.0185,
+                  signalSideOffsetU: -0.0235,
                   physSpacing,
                   railYOffset: 0.0219,
                   travelDir: -1,
@@ -5534,7 +7612,7 @@ export class RailwayScene {
         isTown ? 4.3 :
         w.tier === 'subcenter' ? 4.0 :
         w.tier === 'ward' ? 3.4 : 2.8;
-      const minPhys = isXfer ? 0.072 : 0.052;
+      const minPhys = isXfer ? 0.018 : 0.014;
 
       this._pendingWardMarkerSpecs.push({
         x,
@@ -5758,6 +7836,7 @@ export class RailwayScene {
     const camPos = this.camera.position;
     const frustum = this._frustum;
     const physCarW = WORLD_SCALE / MODEL_UNITS_PER_M;
+    const inRide = Boolean(this.followedTrainId && this.followMode === 'ride');
 
     for (let i = 0; i < this.trainVisuals.length; i++) {
       const tv = this.trainVisuals[i];
@@ -5768,13 +7847,17 @@ export class RailwayScene {
       const upp = this._unitsPerPixelAtDist(dist);
       const isTram = tr.cls.code === 'urban_tram';
       const isCoastalTrain = tr.cls.code === 'coastal_scenic';
-      const activeSpacing = isTram
-        ? Math.max(0.034, 2.15 * upp)
-        : tr.isUrban
-          ? Math.max(0.040, (isCoastalTrain ? 2.70 : 2.50) * upp)
-          : Math.max(REAL_TRACK_SPACING, SCREEN_TRACK_SPACING_PX * upp);
+      const physSpacing = isTram ? 0.034 : tr.isUrban ? (isCoastalTrain ? 0.042 : 0.040) : REAL_TRACK_SPACING;
+      const usePhysScale = inRide || dist <= 18 || (this.followedTrainId === tr.id && this.camDistance <= 18);
+      const activeSpacing = usePhysScale
+        ? physSpacing
+        : isTram
+          ? Math.max(0.034, 2.15 * upp)
+          : tr.isUrban
+            ? Math.max(0.040, (isCoastalTrain ? 2.70 : 2.50) * upp)
+            : Math.max(REAL_TRACK_SPACING, SCREEN_TRACK_SPACING_PX * upp);
       let carW;
-      if (dist <= 18) {
+      if (usePhysScale) {
         carW = physCarW;
       } else if (isTram) {
         carW = Math.min(0.12, activeSpacing * 0.68, Math.max(physCarW, 1.55 * upp));
@@ -5932,15 +8015,39 @@ export class RailwayScene {
           tr.headWorld.tx = hdx / len3;
           tr.headWorld.ty = hdy / len3;
           tr.headWorld.tz = hdz / len3;
+          if (isFollowed) {
+            const rideChordM = 9.4;
+            const pRB = this.trainSim.sampleRouteRailPoint(tr, sCar - tr.routeDir * rideChordM, activeSpacing, WORLD_SCALE);
+            const pRF = this.trainSim.sampleRouteRailPoint(tr, sCar + tr.routeDir * rideChordM, activeSpacing, WORLD_SCALE);
+            const wyRB = this._evalRailPoint3DY(tr, pRB);
+            const wyRF = this._evalRailPoint3DY(tr, pRF);
+            const rdx = pRF.wx - pRB.wx, rdy = wyRF - wyRB, rdz = pRF.wz - pRB.wz;
+            const rLen = Math.hypot(rdx, rdy, rdz) || 1e-4;
+            tr.headWorld.rideY = Math.max(wyMid, (wyRB + wyRF) * 0.5);
+            tr.headWorld.rideTx = rdx / rLen;
+            tr.headWorld.rideTy = rdy / rLen;
+            tr.headWorld.rideTz = rdz / rLen;
+          }
         }
         if (isFollowed && (ci === 1 || (ci === 0 && carCount === 1))) {
+          const rideChordM = 9.4;
+          const pRB = this.trainSim.sampleRouteRailPoint(tr, sCar - tr.routeDir * rideChordM, activeSpacing, WORLD_SCALE);
+          const pRF = this.trainSim.sampleRouteRailPoint(tr, sCar + tr.routeDir * rideChordM, activeSpacing, WORLD_SCALE);
+          const wyRB = this._evalRailPoint3DY(tr, pRB);
+          const wyRF = this._evalRailPoint3DY(tr, pRF);
+          const rdx = pRF.wx - pRB.wx, rdy = wyRF - wyRB, rdz = pRF.wz - pRB.wz;
+          const rLen = Math.hypot(rdx, rdy, rdz) || 1e-4;
           tr.rideCarWorld = {
             x: pMid.wx,
             y: wyMid,
+            rideY: Math.max(wyMid, (wyRB + wyRF) * 0.5),
             z: pMid.wz,
             tx: hdx / len3,
             ty: hdy / len3,
             tz: hdz / len3,
+            rideTx: rdx / rLen,
+            rideTy: rdy / rLen,
+            rideTz: rdz / rLen,
             carW: activeCarW
           };
         }
@@ -6022,16 +8129,21 @@ export class RailwayScene {
           const anchor = this.rideSeat === 'front'
             ? followed.headWorld
             : (followed.rideCarWorld || followed.headWorld);
+          const ay = anchor.rideY ?? anchor.y;
+          const atx = anchor.rideTx ?? anchor.tx ?? 0;
+          const aty = anchor.rideTy ?? anchor.ty ?? 0;
+          const atz = anchor.rideTz ?? anchor.tz ?? 1;
           if (!this._rideInited) {
-            this._ridePos.set(anchor.x, anchor.y, anchor.z);
-            this._rideDir.set(anchor.tx || 0, anchor.ty || 0, anchor.tz || 1).normalize();
+            this._ridePos.set(anchor.x, ay, anchor.z);
+            this._rideDir.set(atx, aty, atz).normalize();
             this._rideInited = true;
           } else {
-            this._ridePos.set(anchor.x, anchor.y, anchor.z);
-            const dirLerp = 1 - Math.exp(-12 * dt);
-            this._rideDir.x += ((anchor.tx || 0) - this._rideDir.x) * dirLerp;
-            this._rideDir.y += ((anchor.ty || 0) - this._rideDir.y) * dirLerp;
-            this._rideDir.z += ((anchor.tz || 1) - this._rideDir.z) * dirLerp;
+            this._ridePos.set(anchor.x, ay, anchor.z);
+            const dirLerpXZ = 1 - Math.exp(-14 * dt);
+            const dirLerpY = 1 - Math.exp(-32 * dt);
+            this._rideDir.x += (atx - this._rideDir.x) * dirLerpXZ;
+            this._rideDir.y += (aty - this._rideDir.y) * dirLerpY;
+            this._rideDir.z += (atz - this._rideDir.z) * dirLerpXZ;
             if (this._rideDir.lengthSq() > 1e-6) this._rideDir.normalize();
           }
         }

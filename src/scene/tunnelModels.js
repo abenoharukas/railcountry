@@ -8,41 +8,40 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
  *
  * - Mined long tunnels (> 420 m) use an arched semi-elliptical crown ('arched').
  * - Short cut-and-cover tunnels (<= 420 m) use a chamfered flat-slab box ('box').
- * - Swept bore normals face INWARD so the tunnel shell is back-face culled from
- *   above ground (zero clutter in satellite overview) while rendering full concrete
- *   lining, walkways, ceiling luminaires, wall cables, and catenary inside.
+ * - Generous Japanese Shinkansen / JR structure-gauge clearances ensure zero car-body
+ *   or pantograph clipping even on tight mountain curves and 4-track passing throats.
  */
 
 const SECTIONS_BY_TRACKS = {
   1: {
-    halfWidthM: 3.6,
-    springlineM: 2.7,
-    crownM: 5.4,
-    trackbedHalfWidthM: 2.7,
-    walkwayM: 0.55,
-    contactWireM: 4.5,
+    halfWidthM: 5.2,
+    springlineM: 3.7,
+    crownM: 6.4,
+    trackbedHalfWidthM: 4.2,
+    walkwayM: 0.10,
+    contactWireM: 4.9,
     luminaireSpacingM: 12,
     trackOffsetsM: [0]
   },
   2: {
-    halfWidthM: 5.1,
-    springlineM: 3.0,
-    crownM: 6.1,
-    trackbedHalfWidthM: 4.1,
-    walkwayM: 0.58,
-    contactWireM: 4.9,
+    halfWidthM: 7.2,
+    springlineM: 3.8,
+    crownM: 6.7,
+    trackbedHalfWidthM: 6.2,
+    walkwayM: 0.10,
+    contactWireM: 5.15,
     luminaireSpacingM: 13,
-    trackOffsetsM: [-2.1, 2.1]
+    trackOffsetsM: [-2.3, 2.3]
   },
   4: {
-    halfWidthM: 9.8,
-    springlineM: 3.3,
-    crownM: 6.8,
-    trackbedHalfWidthM: 8.6,
-    walkwayM: 0.62,
-    contactWireM: 5.1,
+    halfWidthM: 11.8,
+    springlineM: 4.0,
+    crownM: 7.4,
+    trackbedHalfWidthM: 10.8,
+    walkwayM: 0.10,
+    contactWireM: 5.3,
     luminaireSpacingM: 15,
-    trackOffsetsM: [-6.6, -2.2, 2.2, 6.6]
+    trackOffsetsM: [-6.9, -2.3, 2.3, 6.9]
   }
 };
 
@@ -106,7 +105,8 @@ export function createTunnelMaterials() {
     map,
     color: 0x8d8a84,
     emissive: 0x1c1b18,
-    emissiveIntensity: 0.35
+    emissiveIntensity: 0.35,
+    side: THREE.DoubleSide
   });
   const portal = new THREE.MeshLambertMaterial({
     map,
@@ -119,8 +119,16 @@ export function createTunnelMaterials() {
     color: 0x7c848b
   });
   const backing = new THREE.MeshBasicMaterial({
-    color: 0x11171d,
+    color: 0x10161c,
     side: THREE.DoubleSide
+  });
+  const trench = new THREE.MeshLambertMaterial({
+    map,
+    color: 0x8f969c,
+    side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1
   });
   const luminaire = new THREE.MeshBasicMaterial({ color: 0xfff0cf });
   const fitting = new THREE.MeshLambertMaterial({ color: 0x2f3134 });
@@ -131,6 +139,7 @@ export function createTunnelMaterials() {
     portal,
     coping,
     backing,
+    trench,
     luminaire,
     fitting,
     wire,
@@ -140,6 +149,7 @@ export function createTunnelMaterials() {
       portal.dispose();
       coping.dispose();
       backing.dispose();
+      trench.dispose();
       luminaire.dispose();
       fitting.dispose();
       wire.dispose();
@@ -163,7 +173,7 @@ function sectionProfileUnits(spec, kind, worldScale, elevScale) {
   ];
 
   if (kind === 'arched') {
-    const arcSteps = 10;
+    const arcSteps = 12;
     const rise = crownY - springY;
     for (let i = 1; i < arcSteps; i++) {
       const angle = (i / arcSteps) * Math.PI;
@@ -193,7 +203,7 @@ function frameAt(curve, t, lateral, up) {
   up.crossVectors(tangent, lateral).normalize();
 }
 
-function sweepSection(curve, profile, rings, lengthM, worldScale) {
+function sweepSection(curve, profile, rings, lengthM, worldScale, isWallClearFn = null) {
   const ringCount = rings + 1;
   const profileCount = profile.length;
   const positions = new Float32Array(ringCount * profileCount * 3);
@@ -235,6 +245,31 @@ function sweepSection(curve, profile, rings, lengthM, worldScale) {
       const b = a + 1;
       const c = a + profileCount;
       const d = c + 1;
+
+      // At underground branch Y-junctions or intersecting caverns, omit panels that intrude into another track's bore
+      if (isWallClearFn && i >= 1) {
+        const a3 = a * 3, b3 = b * 3, c3 = c * 3, d3 = d * 3;
+        const ax = positions[a3], ay = positions[a3 + 1], az = positions[a3 + 2];
+        const bx = positions[b3], by = positions[b3 + 1], bz = positions[b3 + 2];
+        const cx = positions[c3], cy = positions[c3 + 1], cz = positions[c3 + 2];
+        const dx = positions[d3], dy = positions[d3 + 1], dz = positions[d3 + 2];
+        const mx = (ax + bx + cx + dx) * 0.25;
+        const my = (ay + by + cy + dy) * 0.25;
+        const mz = (az + bz + cz + dz) * 0.25;
+        if (
+          !isWallClearFn(mx, my, mz) ||
+          !isWallClearFn(ax, ay, az) ||
+          !isWallClearFn(bx, by, bz) ||
+          !isWallClearFn(cx, cy, cz) ||
+          !isWallClearFn(dx, dy, dz) ||
+          !isWallClearFn((ax + bx) * 0.5, (ay + by) * 0.5, (az + bz) * 0.5) ||
+          !isWallClearFn((cx + dx) * 0.5, (cy + dy) * 0.5, (cz + dz) * 0.5) ||
+          !isWallClearFn((ax + cx) * 0.5, (ay + cy) * 0.5, (az + cz) * 0.5) ||
+          !isWallClearFn((bx + dx) * 0.5, (by + dy) * 0.5, (bz + dz) * 0.5)
+        ) {
+          continue;
+        }
+      }
       indices.push(a, c, b, b, c, d);
     }
   }
@@ -250,9 +285,9 @@ function sweepSection(curve, profile, rings, lengthM, worldScale) {
 function buildPortalHeadwallGeometry(profile, spec, kind, worldScale, elevScale) {
   const hw = spec.halfWidthM * worldScale;
   const crownY = spec.crownM * elevScale;
-  const marginX = 3.2 * worldScale;
-  const marginTop = 2.6 * elevScale;
-  const apronBot = -1.2 * elevScale;
+  const marginX = 3.6 * worldScale;
+  const marginTop = 2.8 * elevScale;
+  const apronBot = -1.5 * elevScale;
 
   const outer = new THREE.Shape();
   outer.moveTo(-hw - marginX, apronBot);
@@ -269,13 +304,13 @@ function buildPortalHeadwallGeometry(profile, spec, kind, worldScale, elevScale)
   hole.closePath();
   outer.holes.push(hole);
 
-  const depth = 1.6 * worldScale;
+  const depth = 1.8 * worldScale;
   const geo = new THREE.ExtrudeGeometry(outer, {
     depth,
     bevelEnabled: false,
-    curveSegments: kind === 'arched' ? 10 : 1
+    curveSegments: kind === 'arched' ? 12 : 1
   });
-  geo.translate(0, 0, -depth * 0.5);
+  geo.translate(0, 0, -depth * 0.45);
   return geo;
 }
 
@@ -284,6 +319,7 @@ export function buildTunnelPortalGroup({
   uy,
   uz,
   angle,
+  slope = 0,
   trackCount = 2,
   lengthM = 600,
   materials,
@@ -300,24 +336,24 @@ export function buildTunnelPortalGroup({
 
   const hw = spec.halfWidthM * worldScale;
   const crownY = spec.crownM * elevScale;
-  const marginX = 3.2 * worldScale;
-  const marginTop = 2.6 * elevScale;
+  const marginX = 3.6 * worldScale;
+  const marginTop = 2.8 * elevScale;
 
-  // 1. Concrete headwall + flared retaining wingwalls merged into 1 single mesh!
+  // 1. Concrete headwall + outward-flared retaining wingwalls (kept strictly outside +-hw!)
   const headwallGeo = buildPortalHeadwallGeometry(profile, spec, kind, worldScale, elevScale);
-  const wingLen = 5.2 * worldScale;
-  const wingThick = 0.9 * worldScale;
-  const wingH = crownY + marginTop * 0.6;
+  const wingLen = 5.8 * worldScale;
+  const wingThick = 0.95 * worldScale;
+  const wingH = crownY + marginTop * 0.65;
   const portalParts = [headwallGeo.index ? headwallGeo.toNonIndexed() : headwallGeo];
   if (headwallGeo.index) headwallGeo.dispose();
 
   for (const side of [-1, 1]) {
     const wg = new THREE.BoxGeometry(wingThick, wingH, wingLen).toNonIndexed();
-    wg.rotateY(side * -0.24);
+    wg.rotateY(side * -0.26);
     wg.translate(
-      side * (hw + marginX * 0.85),
-      wingH * 0.5 - 0.8 * elevScale,
-      -wingLen * 0.42
+      side * (hw + marginX * 0.88),
+      wingH * 0.5 - 0.9 * elevScale,
+      -wingLen * 0.46
     );
     portalParts.push(wg);
   }
@@ -330,25 +366,24 @@ export function buildTunnelPortalGroup({
   }
 
   // 2. Top parapet coping slab
-  const copingW = (hw + marginX) * 2 + 0.8 * worldScale;
-  const copingH = 0.75 * elevScale;
-  const copingD = 2.4 * worldScale;
+  const copingW = (hw + marginX) * 2 + 0.9 * worldScale;
+  const copingH = 0.8 * elevScale;
+  const copingD = 2.6 * worldScale;
   const copingGeo = new THREE.BoxGeometry(copingW, copingH, copingD);
   copingGeo.translate(0, crownY + marginTop + copingH * 0.4, 0);
   const copingMesh = new THREE.Mesh(copingGeo, materials.coping);
   copingMesh.userData.sharedMaterials = true;
   group.add(copingMesh);
 
-  // 3. Short dark-lined throat collar extending 10m into the mountain
-  const throatLen = 10 * worldScale;
+  // 3. Compact grade-pitched dark throat collar sealing the portal headwall seamlessly into `tunnelBoreGroup`
+  const throatBack = -0.5 * worldScale;
+  const throatFwd = 2.4 * worldScale;
   const throatCurve = new THREE.LineCurve3(
-    new THREE.Vector3(0, 0, -0.5 * worldScale),
-    new THREE.Vector3(0, 0, throatLen)
+    new THREE.Vector3(0, throatBack * slope, throatBack),
+    new THREE.Vector3(0, throatFwd * slope, throatFwd)
   );
-  const throatMesh = new THREE.Mesh(
-    sweepSection(throatCurve, profile, 2, 10, worldScale),
-    materials.backing
-  );
+  const throatShellGeo = sweepSection(throatCurve, profile, 2, 2.9, worldScale);
+  const throatMesh = new THREE.Mesh(throatShellGeo, materials.backing);
   throatMesh.userData.sharedMaterials = true;
   group.add(throatMesh);
 
@@ -362,7 +397,8 @@ export function buildTunnelBoreFromPoints({
   materials,
   worldScale = 0.01,
   elevScale = 0.0128,
-  detail = 'full'
+  detail = 'full',
+  isWallClearFn = null
 }) {
   const group = new THREE.Group();
   if (!points || points.length < 2) return group;
@@ -372,9 +408,9 @@ export function buildTunnelBoreFromPoints({
   const kind = tunnelSectionKindFor(lengthM);
   const profile = sectionProfileUnits(spec, kind, worldScale, elevScale);
 
-  const rings = THREE.MathUtils.clamp(Math.ceil(lengthM / 18), 8, 220);
+  const rings = THREE.MathUtils.clamp(Math.ceil(lengthM / 9), 10, 2600);
   const lining = new THREE.Mesh(
-    sweepSection(curve, profile, rings, lengthM, worldScale),
+    sweepSection(curve, profile, rings, lengthM, worldScale, isWallClearFn),
     materials.lining
   );
   lining.userData.sharedMaterials = true;
@@ -383,25 +419,26 @@ export function buildTunnelBoreFromPoints({
   if (detail === 'full' && lengthM >= 60) {
     const count = THREE.MathUtils.clamp(Math.floor(lengthM / spec.luminaireSpacingM), 2, 180);
     const lamps = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(0.32 * worldScale, 0.12 * elevScale, 1.6 * worldScale),
+      new THREE.BoxGeometry(0.30 * worldScale, 0.12 * elevScale, 1.6 * worldScale),
       materials.luminaire,
       count
     );
     const housings = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(0.42 * worldScale, 0.18 * elevScale, 1.8 * worldScale),
+      new THREE.BoxGeometry(0.40 * worldScale, 0.18 * elevScale, 1.8 * worldScale),
       materials.fitting,
       count
     );
     const matrix = new THREE.Matrix4();
     const quaternion = new THREE.Quaternion();
     const scale = new THREE.Vector3(1, 1, 1);
+    const zeroScale = new THREE.Vector3(0, 0, 0);
     const pos = new THREE.Vector3();
     const lateral = new THREE.Vector3();
     const up = new THREE.Vector3();
     const basis = new THREE.Matrix4();
 
-    const sideOffset = (spec.halfWidthM - 0.55) * worldScale;
-    const height = (kind === 'arched' ? spec.springlineM + 0.95 : spec.crownM - 0.25) * elevScale;
+    const sideOffset = (spec.halfWidthM - 0.45) * worldScale;
+    const height = (kind === 'arched' ? spec.springlineM + 1.05 : spec.crownM - 0.25) * elevScale;
 
     for (let i = 0; i < count; i++) {
       const t = (i + 0.5) / count;
@@ -412,11 +449,12 @@ export function buildTunnelBoreFromPoints({
       quaternion.setFromRotationMatrix(basis);
 
       pos.addScaledVector(lateral, sideOffset).addScaledVector(up, height);
-      matrix.compose(pos, quaternion, scale);
+      const useScale = (!isWallClearFn || isWallClearFn(pos.x, pos.y, pos.z)) ? scale : zeroScale;
+      matrix.compose(pos, quaternion, useScale);
       lamps.setMatrixAt(i, matrix);
 
       pos.addScaledVector(up, 0.12 * elevScale);
-      matrix.compose(pos, quaternion, scale);
+      matrix.compose(pos, quaternion, useScale);
       housings.setMatrixAt(i, matrix);
     }
     lamps.instanceMatrix.needsUpdate = true;
@@ -426,23 +464,56 @@ export function buildTunnelBoreFromPoints({
     group.add(lamps, housings);
 
     // Merged wall cables & merged overhead contact wires
-    const samples = THREE.MathUtils.clamp(Math.ceil(lengthM / 26), 6, 96);
-    const offsetCurve = (latU, upU) => {
+    const wireSamples = THREE.MathUtils.clamp(Math.ceil(lengthM / 18), 8, 900);
+    const cableSamples = THREE.MathUtils.clamp(Math.ceil(lengthM / 6), 8, 3200);
+    const sampleOffsetPts = (latU, upU, numSamples) => {
       const pts = [];
-      for (let i = 0; i <= samples; i++) {
-        const t = i / samples;
+      for (let i = 0; i <= numSamples; i++) {
+        const t = i / numSamples;
         const p = curve.getPointAt(t);
         frameAt(curve, t, lateral, up);
         pts.push(p.addScaledVector(lateral, latU).addScaledVector(up, upU));
       }
-      return new THREE.CatmullRomCurve3(pts, false, 'centripetal');
+      return pts;
+    };
+
+    const flushCableRun = (run, outGeos) => {
+      if (run.length >= 2) {
+        const cCurve = new THREE.CatmullRomCurve3(run, false, 'centripetal');
+        outGeos.push(new THREE.TubeGeometry(cCurve, Math.max(2, run.length - 1), 0.055 * worldScale, 4, false));
+      }
     };
 
     const cableGeos = [];
     for (const side of [-1, 1]) {
-      for (const hM of [spec.springlineM - 0.55, spec.springlineM - 0.9]) {
-        const cable = offsetCurve(side * (spec.halfWidthM - 0.18) * worldScale, hM * elevScale);
-        cableGeos.push(new THREE.TubeGeometry(cable, samples, 0.06 * worldScale, 4, false));
+      for (const hM of [spec.springlineM - 0.45, spec.springlineM - 0.8]) {
+        const rawPts = sampleOffsetPts(side * (spec.halfWidthM - 0.14) * worldScale, hM * elevScale, cableSamples);
+        let run = [];
+        for (let i = 0; i <= rawPts.length; i++) {
+          const p = i < rawPts.length ? rawPts[i] : null;
+          const okPt = p && (!isWallClearFn || isWallClearFn(p.x, p.y, p.z));
+          if (okPt) {
+            if (run.length > 0 && isWallClearFn) {
+              const prev = run[run.length - 1];
+              let segOk = true;
+              for (const f of [0.25, 0.5, 0.75]) {
+                if (!isWallClearFn(prev.x + (p.x - prev.x) * f, prev.y + (p.y - prev.y) * f, prev.z + (p.z - prev.z) * f)) {
+                  segOk = false;
+                  break;
+                }
+              }
+              if (!segOk) {
+                flushCableRun(run, cableGeos);
+                run = [p];
+                continue;
+              }
+            }
+            run.push(p);
+          } else {
+            flushCableRun(run, cableGeos);
+            run = [];
+          }
+        }
       }
     }
     if (cableGeos.length > 0) {
@@ -459,8 +530,9 @@ export function buildTunnelBoreFromPoints({
       const wireY = spec.contactWireM * elevScale;
       const wireGeos = [];
       for (const trackOffsetM of spec.trackOffsetsM) {
-        const wireCurve = offsetCurve(trackOffsetM * worldScale, wireY);
-        wireGeos.push(new THREE.TubeGeometry(wireCurve, samples, 0.04 * worldScale, 4, false));
+        const wPts = sampleOffsetPts(trackOffsetM * worldScale, wireY, wireSamples);
+        const wireCurve = new THREE.CatmullRomCurve3(wPts, false, 'centripetal');
+        wireGeos.push(new THREE.TubeGeometry(wireCurve, wireSamples, 0.04 * worldScale, 4, false));
       }
       if (wireGeos.length > 0) {
         const mergedWires = mergeGeometries(wireGeos, false);

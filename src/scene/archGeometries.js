@@ -794,7 +794,8 @@ export function buildMultiTrackStationComplexGeometry(
   sampleTerrainY,
   worldScale,
   bldgHScale,
-  elevScale = 0.0128
+  elevScale = 0.0128,
+  trackQuery = null
 ) {
   const fPos = [];
   const fNorm = [];
@@ -971,7 +972,14 @@ export function buildMultiTrackStationComplexGeometry(
 
     const baseMinClear = sc.hasElevated ? 0.138 : isMain ? 0.098 : 0.084;
     const clearH = Math.max(baseMinClear, (maxRelElevM + 5.4) * elevScale);
-    const yEave = maxGroundY + clearH;
+    let maxArmLenU = 0.45;
+    for (let ai = 0; ai < arms.length; ai++) {
+      maxArmLenU = Math.max(maxArmLenU, (arms[ai].lenM || 85) * worldScale + 0.18);
+    }
+    const maxNearbyRailY = trackQuery?.maxRailYInRadius
+      ? trackQuery.maxRailYInRadius(cx, cz, maxArmLenU)
+      : -Infinity;
+    const yEave = Math.max(maxGroundY + clearH, Number.isFinite(maxNearbyRailY) ? maxNearbyRailY + 0.066 : -Infinity);
     const vaultRise = (isMain ? 3.2 : 2.1) * bldgHScale;
 
     // Subtle steel tint variation per station (cool architectural iron / brushed slate)
@@ -1061,9 +1069,12 @@ export function buildMultiTrackStationComplexGeometry(
           const gY = Math.max(0.003, sampleTerrainY(px, pz)) - 0.012;
 
           let colBotY = null;
-          if (isClearOfAllTrackThroats(px, pz, ai, gY, yArmEave)) {
+          const colCheckRad = Math.max(colW, colD) * 0.65 + 0.006;
+          const clearActualCol = (yB, yT) =>
+            !trackQuery?.isBoxClearOfTracks || trackQuery.isBoxClearOfTracks(px, pz, colCheckRad, yB, yT);
+          if (isClearOfAllTrackThroats(px, pz, ai, gY, yArmEave) && clearActualCol(gY, yArmEave)) {
             colBotY = gY;
-          } else if (isElevArm && isClearOfAllTrackThroats(px, pz, ai, armDeckBotY, yArmEave)) {
+          } else if (isElevArm && isClearOfAllTrackThroats(px, pz, ai, armDeckBotY, yArmEave) && clearActualCol(armDeckBotY, yArmEave)) {
             colBotY = armDeckBotY;
           }
           if (colBotY !== null && yArmEave > colBotY + 0.008) {
@@ -1138,15 +1149,24 @@ export function buildMultiTrackStationComplexGeometry(
           );
         }
 
-        // Side glass curtain walls + mid-height horizontal steel mullion (only where clear of crossing tracks)
+        // Side glass curtain walls + mid-height horizontal steel mullion (only where clear of crossing or curving tracks)
         for (const side of [-1, 1]) {
           const wGlass = side * (halfWU - colW * 0.5);
           const mx = cx + ux * dMid + rx * wGlass;
           const mz = cz + uz * dMid + rz * wGlass;
           const gY = Math.max(0.005, sampleTerrainY(mx, mz));
-          const wallBotY = isClearOfAllTrackThroats(mx, mz, ai, gY, yArmEave)
+          const bayWallClearActual = (yB, yT) => {
+            if (!trackQuery?.isBoxClearOfTracks) return true;
+            for (const dSample of [d0 + bayLenU * 0.16, dMid, d1 - bayLenU * 0.16]) {
+              const sx = cx + ux * dSample + rx * wGlass;
+              const sz = cz + uz * dSample + rz * wGlass;
+              if (!trackQuery.isBoxClearOfTracks(sx, sz, bayLenU * 0.24 + 0.005, yB, yT)) return false;
+            }
+            return true;
+          };
+          const wallBotY = (isClearOfAllTrackThroats(mx, mz, ai, gY, yArmEave) && bayWallClearActual(gY + 0.006, yArmEave))
             ? gY + 0.006
-            : (isElevArm && isClearOfAllTrackThroats(mx, mz, ai, armDeckBotY, yArmEave) ? armDeckBotY : null);
+            : (isElevArm && isClearOfAllTrackThroats(mx, mz, ai, armDeckBotY, yArmEave) && bayWallClearActual(armDeckBotY, yArmEave) ? armDeckBotY : null);
 
           if (wallBotY !== null && yArmEave > wallBotY + 0.015) {
             // Transparent glass side curtain wall

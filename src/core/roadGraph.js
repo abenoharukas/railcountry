@@ -104,7 +104,7 @@ export class PlanarRoadGraph {
     snapTolM = 5.5,
     nodeCellM = 24,
     edgeCellM = 80,
-    minIncidentAngleRad = 0.56, // ~32.1 deg: prevents acute V-wedge asphalt overlap
+    minIncidentAngleRad = 0.94, // ~53.9 deg: eliminates razor-sharp acute V-wedge street intersections
     minCurbGapM = 4.2           // >= 4.2m clear ground between outer curbs of non-incident streets
   } = {}) {
     this.snapTolM = snapTolM;
@@ -364,7 +364,7 @@ export class PlanarRoadGraph {
     }
 
     const halfW = this._halfW(isArterial);
-    const minAng = kind === 'station_loop' ? 0.48 : this.minIncidentAngleRad;
+    const minAng = kind === 'station_loop' ? 0.84 : this.minIncidentAngleRad;
 
     // 1. Check incident angles at u
     for (const eid of nu.adj) {
@@ -892,6 +892,109 @@ export class PlanarRoadGraph {
     }
 
     return { bridged, removedOrphans };
+  }
+
+  /**
+   * Smoothly rounds degree-2 sharp bends into natural Quadratic Bezier circular-arc street curves
+   * before exportNetwork() so both roads and adjacent building frontages curve organically.
+   */
+  filletSharpBends({ minTurnDeg = 12, arcSegments = 3, isPointAllowed = null } = {}) {
+    const maxInteriorRad = ((180 - minTurnDeg) * Math.PI) / 180;
+    const origNodeCount = this.nodes.length;
+    let filleted = 0;
+
+    for (let vid = 0; vid < origNodeCount; vid++) {
+      const v = this.nodes[vid];
+      if (v.adj.size !== 2) continue;
+      const [eid1, eid2] = [...v.adj];
+      const e1 = this.edges[eid1];
+      const e2 = this.edges[eid2];
+      if (!e1 || !e2 || !e1.active || !e2.active) continue;
+
+      const uid = e1.u === vid ? e1.v : e1.u;
+      const wid = e2.u === vid ? e2.v : e2.u;
+      if (uid === wid) continue;
+      const u = this.nodes[uid];
+      const w = this.nodes[wid];
+
+      const dx1 = u.x - v.x, dz1 = u.z - v.z;
+      const dx2 = w.x - v.x, dz2 = w.z - v.z;
+      const l1 = Math.hypot(dx1, dz1);
+      const l2 = Math.hypot(dx2, dz2);
+      if (l1 < 6.5 || l2 < 6.5) continue;
+
+      const ang = rayAngleBetween(dx1, dz1, dx2, dz2);
+      if (ang > maxInteriorRad) continue;
+
+      const isArt = Boolean(e1.isArterial || e2.isArterial);
+      const maxSetback = v.isPlazaLoop ? 11.5 : isArt ? 24.0 : 16.5;
+      const d1 = Math.min(l1 * 0.38, maxSetback);
+      const d2 = Math.min(l2 * 0.38, maxSetback);
+      if (d1 < 2.6 || d2 < 2.6) continue;
+
+      const ax = v.x + (dx1 / l1) * d1;
+      const az = v.z + (dz1 / l1) * d1;
+      const bx = v.x + (dx2 / l2) * d2;
+      const bz = v.z + (dz2 / l2) * d2;
+
+      const arcPts = [];
+      let validArc = true;
+      for (let s = 0; s <= arcSegments; s++) {
+        const t = s / arcSegments;
+        const omt = 1 - t;
+        const px = omt * omt * ax + 2 * omt * t * v.x + t * t * bx;
+        const pz = omt * omt * az + 2 * omt * t * v.z + t * t * bz;
+        if (s > 0 && s < arcSegments && isPointAllowed && !isPointAllowed(px, pz)) {
+          validArc = false;
+          break;
+        }
+        arcPts.push({ x: px, z: pz });
+      }
+      if (!validArc) continue;
+
+      // Ensure the rounded curve maintains clean curb separation from unrelated neighboring streets
+      const halfW = this._halfW(isArt);
+      const minX = Math.min(ax, bx, v.x), maxX = Math.max(ax, bx, v.x);
+      const minZ = Math.min(az, bz, v.z), maxZ = Math.max(az, bz, v.z);
+      const near = this.queryActiveEdgesInBox(minX, minZ, maxX, maxZ, halfW + 9.0);
+      for (let i = 0; i < near.length && validArc; i++) {
+        const o = near[i];
+        if (o.id === eid1 || o.id === eid2 || o.u === vid || o.v === vid) continue;
+        const oa = this.nodes[o.u], ob = this.nodes[o.v];
+        for (let s = 0; s < arcPts.length - 1; s++) {
+          if (segToSegDist(arcPts[s].x, arcPts[s].z, arcPts[s + 1].x, arcPts[s + 1].z, oa.x, oa.z, ob.x, ob.z) < halfW + o.halfW + 2.4) {
+            validArc = false;
+            break;
+          }
+        }
+      }
+      if (!validArc) continue;
+
+      const meta = {
+        isPlazaLoop: Boolean(v.isPlazaLoop || e1.kind === 'station_loop' || e2.kind === 'station_loop'),
+        stationId: v.stationId ?? e1.stationId ?? e2.stationId ?? null
+      };
+      const arcKind = (e1.kind === 'station_loop' || e2.kind === 'station_loop') ? 'station_loop' : e1.kind;
+      this.deactivateEdge(eid1);
+      this.deactivateEdge(eid2);
+
+      const chainIds = [uid];
+      for (let s = 0; s < arcPts.length; s++) {
+        const p = arcPts[s];
+        if (s === 0 && Math.hypot(p.x - u.x, p.z - u.z) < 3.2) continue;
+        if (s === arcPts.length - 1 && Math.hypot(p.x - w.x, p.z - w.z) < 3.2) continue;
+        chainIds.push(this._createNodeRaw(p.x, p.z, meta).id);
+      }
+      chainIds.push(wid);
+
+      for (let s = 0; s < chainIds.length - 1; s++) {
+        const segArt = s === 0 ? e1.isArterial : s === chainIds.length - 2 ? e2.isArterial : isArt;
+        const segKind = s === 0 ? e1.kind : s === chainIds.length - 2 ? e2.kind : arcKind;
+        this._insertRawEdgeUnchecked(chainIds[s], chainIds[s + 1], segArt, segKind, meta.stationId);
+      }
+      filleted++;
+    }
+    return filleted;
   }
 
   exportNetwork(allTodNodes = []) {

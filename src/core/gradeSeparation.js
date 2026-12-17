@@ -1005,6 +1005,7 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
           }
           sid.stakeIndex = bestIdx;
           sid.distM = out[bestIdx].distM;
+          sid.distKm = Number((sid.distM / 1000).toFixed(3));
         }
       }
     }
@@ -1409,19 +1410,20 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
       const h = s.terrainY;
       const z = s.designY;
       const rf = terrain.sampleRiverWorld(s.x, s.z);
-      if (h < 0.2 || rf > 0.34 || z - h >= 3.8) {
-        structs[i] = 'bridge';
-      } else if (h - z > 10.5) {
+      if (h - z > 10.5) {
         structs[i] = 'tunnel';
+      } else if (h < 0.2 || rf > 0.34 || z - h >= 3.8) {
+        structs[i] = 'bridge';
       } else {
         structs[i] = 'ground';
       }
     }
 
-    // Debounce isolated 1-stake flickers (never demote a high viaduct >= 3.8m)
+    // Debounce isolated 1-stake flickers (never demote a high viaduct >= 3.8m or deep tunnel)
     for (let i = 1; i < n - 1; i++) {
       if (structs[i - 1] === structs[i + 1] && structs[i] !== structs[i - 1]) {
         if (structs[i] === 'bridge' && stakes[i].designY - stakes[i].terrainY >= 3.8) continue;
+        if (structs[i] === 'tunnel' && stakes[i].terrainY - stakes[i].designY > 10.5) continue;
         structs[i] = structs[i - 1];
       }
     }
@@ -1487,24 +1489,32 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
     const stakes = ul.stakes;
     const n = stakes.length;
     if (n < 2) continue;
+    const uCode = ul.spec?.code || 'urban_metro';
 
     for (let i = 0; i < n; i++) {
       const s = stakes[i];
+      if (uCode === 'urban_metro') {
+        s.struct = 'tunnel';
+        continue;
+      }
       const h = s.terrainY;
       const z = s.designY;
       const rf = terrain.sampleRiverWorld(s.x, s.z);
-      if (h < 0.2 || rf > 0.34 || z - h >= 3.6) {
-        s.struct = 'bridge';
-      } else if (h - z > 10.5) {
+      if (h - z > 10.5) {
         s.struct = 'tunnel';
+      } else if (h < 0.2 || rf > 0.34 || z - h >= 3.6) {
+        s.struct = 'bridge';
       } else {
         s.struct = 'ground';
       }
     }
-    for (let i = 1; i < n - 1; i++) {
-      if (stakes[i - 1].struct === stakes[i + 1].struct && stakes[i].struct !== stakes[i - 1].struct) {
-        if (stakes[i].struct === 'bridge' && stakes[i].designY - stakes[i].terrainY >= 3.6) continue;
-        stakes[i].struct = stakes[i - 1].struct;
+    if (uCode !== 'urban_metro') {
+      for (let i = 1; i < n - 1; i++) {
+        if (stakes[i - 1].struct === stakes[i + 1].struct && stakes[i].struct !== stakes[i - 1].struct) {
+          if (stakes[i].struct === 'bridge' && stakes[i].designY - stakes[i].terrainY >= 3.6) continue;
+          if (stakes[i].struct === 'tunnel' && stakes[i].terrainY - stakes[i].designY > 10.5) continue;
+          stakes[i].struct = stakes[i - 1].struct;
+        }
       }
     }
   }
