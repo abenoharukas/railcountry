@@ -679,18 +679,16 @@ class RailCountryApp {
         : isTransfer
           ? `多线换乘站 · ${lineCount}线交汇`
           : tier === 'town'
-            ? '城际沿线町站'
+            ? '沿线观光町站'
             : raw.tier === 'tram_stop'
-              ? '高架电车站'
-              : '市内轨道站';
+              ? '路面观光电车站'
+              : '都市观光电铁站';
       const elevation = Number.isFinite(raw.elevation)
         ? raw.elevation
         : (this.terrain ? this.terrain.sampleElevationWorld(raw.x, raw.z) : 0);
-      const railRelElevM = sc?.isSubwayEntrance
-        ? -13
-        : Number.isFinite(sc?.maxRailRelElevM) && sc.maxRailRelElevM > 0
-          ? sc.maxRailRelElevM
-          : 6.2;
+      const railRelElevM = Number.isFinite(sc?.maxRailRelElevM) && sc.maxRailRelElevM > 0
+        ? sc.maxRailRelElevM
+        : 6.2;
 
       const entry = {
         id: raw.id,
@@ -699,7 +697,7 @@ class RailCountryApp {
         z: raw.z,
         elevation,
         railRelElevM,
-        isSubway: Boolean(sc?.isSubwayEntrance),
+        isSubway: false,
         isMain,
         isTransfer,
         tier,
@@ -980,9 +978,7 @@ class RailCountryApp {
 
     const statusEl = document.getElementById('hud-status');
     if (statusEl) {
-      const structDesc = st.isSubway
-        ? `地下站厅 (-13m) · 地表 +${Math.round(st.elevation)}m`
-        : `高架站台 +${st.railRelElevM.toFixed(1)}m · 海拔 +${Math.round(st.elevation)}m`;
+      const structDesc = `地上观光站台 +${st.railRelElevM.toFixed(1)}m · 海拔 +${Math.round(st.elevation)}m`;
       statusEl.textContent = structDesc;
       statusEl.title = structDesc;
     }
@@ -1061,7 +1057,7 @@ class RailCountryApp {
   _updateFollowHud(tr) {
     document.getElementById('hud-train-no').textContent = tr.trainNo;
     document.getElementById('hud-train-no').className = `hud-train-no cls-${tr.cls.code}`;
-    const trainTypeText = `${tr.cls.typeName} (${tr.cls.carCount}节编组)`;
+    const trainTypeText = `${tr.cls.typeName} (${tr.cls.carCount}両编成)`;
     const trainLineText = `${tr.routeTitle || tr.line.fullTitle} · 当前 ${tr.line.name}`;
     const typeEl = document.getElementById('hud-train-type');
     const lineEl = document.getElementById('hud-train-line');
@@ -1348,10 +1344,10 @@ class RailCountryApp {
         const xferCount = ul.stops.filter(s => s.isHub || s.ward?.isTransfer).length;
         const stopNames = ul.stops.slice(0, 4).map(s => s.name).join(' · ') + (ul.stops.length > 4 ? ' …' : '');
         const modeDesc =
-          ul.isCoastal ? '海滨观光铁道 (C列车)' :
-          ul.isLoop ? '双向环状本线 (外/内环)' :
-          ul.spec.code === 'urban_tram' ? '路面电铁本线' :
-          '双轨地铁本线';
+          ul.isCoastal ? '海岸观光电车 (海電)' :
+          ul.isLoop ? '高架环状电车 (外回/内回)' :
+          ul.spec.code === 'urban_tram' ? '路面观光电车 (都電)' :
+          '地上都市私铁电车 (電鉄)';
         card.innerHTML = `
           <div class="corr-top">
             <span class="corr-name">${ul.name}</span>
@@ -1380,14 +1376,14 @@ class RailCountryApp {
     if (!listEl) return;
 
     const TIERS = [
-      { code: 'express_emu', prefix: 'G', shortLabel: 'G 动车', title: '特快动车组 · 高速', speed: 205 },
-      { code: 'intercity', prefix: 'D', shortLabel: 'D 城际', title: '城际快速列 · 准高速', speed: 150 },
-      { code: 'regional_dmu', prefix: 'S', shortLabel: 'S 通勤', title: '地方通勤列 · 市域', speed: 110 },
-      { code: 'freight', prefix: 'H', shortLabel: 'H 货运', title: '重载货运列 · 干线', speed: 96 },
-      { code: 'metro_subway', prefix: 'M', shortLabel: 'M 地铁', title: '市内地铁 · 地下双轨', speed: 90 },
-      { code: 'metro_loop', prefix: 'Y', shortLabel: 'Y 环线', title: '环状电车 · 都市环线', speed: 85 },
-      { code: 'coastal_scenic', prefix: 'C', shortLabel: 'C 海岸', title: '海岸观光列 · 滨海', speed: 78 },
-      { code: 'urban_tram', prefix: 'T', shortLabel: 'T 电车', title: '路面电车 · 有轨电车', speed: 55 }
+      { code: 'express_emu', prefix: '特急', shortLabel: '特急电车', title: '特急观光电车 · 浪漫特快', speed: 205 },
+      { code: 'intercity', prefix: '急行', shortLabel: '急行电车', title: '本线急行电车 · 城际直通', speed: 150 },
+      { code: 'regional_dmu', prefix: '普通', shortLabel: '普通电车', title: '各停普通电车 · 沿线各停', speed: 110 },
+      { code: 'metro_subway', prefix: '電鉄', shortLabel: '都市电铁', title: '都市私铁电车 · 地上观光', speed: 90 },
+      { code: 'metro_loop', prefix: '環状', shortLabel: '环状电车', title: '环状线电车 · 外回/内回', speed: 85 },
+      { code: 'coastal_scenic', prefix: '海電', shortLabel: '海岸电车', title: '海岸观光电车 · 临海串景', speed: 78 },
+      { code: 'urban_tram', prefix: '都電', shortLabel: '路面电车', title: '路面观光电车 · 街区巡游', speed: 55 },
+      { code: 'freight', prefix: '貨物', shortLabel: '货物列车', title: '电气货物列车 · 干线临港', speed: 96 }
     ];
 
     const sortedFleet = this._getSortedTrainFleet();
@@ -1465,7 +1461,7 @@ class RailCountryApp {
 
         card.innerHTML = `
           <div class="corr-top">
-            <span class="corr-name"><b class="tr-inline-badge cls-${tr.cls.code}">${tr.trainNo}</b> ${tr.cls.typeName} (${tr.cls.carCount}辆)</span>
+            <span class="corr-name"><b class="tr-inline-badge cls-${tr.cls.code}">${tr.trainNo}</b> ${tr.cls.typeName} (${tr.cls.carCount}両)</span>
             <span class="mono-val js-tr-spd">${Math.round(tr.speedKmh)} km/h</span>
           </div>
           <div class="corr-endpoints js-tr-route">${tr.routeTitle || tr.line.fullTitle} · 当前 ${tr.line.name}</div>
@@ -1511,7 +1507,7 @@ class RailCountryApp {
       dot.classList.remove('is-active');
       const trCnt = this.scene.trainSim.trains.length;
       txt.textContent =
-        `全网贯通运营中：${this.summary.lineCount} 条铁道 (${this.summary.totalRouteKm} km)，共 ${trCnt} 列特快/城际/重载货列正在城镇与山海间真实运行`;
+        `全网贯通运营中：${this.summary.lineCount} 条干线铁道 (${this.summary.totalRouteKm} km)，共 ${trCnt} 列特急/急行/观光电车正在山海城镇间地上运行`;
       return;
     }
 

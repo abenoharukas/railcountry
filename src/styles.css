@@ -975,10 +975,12 @@ input[type="range"] {
 }
 
 .map-train-badge .tr-no {
+  font-family: var(--font-sans), var(--font-mono);
   font-weight: 700;
-  padding: 0 3px;
+  padding: 0 4px;
   border-radius: 2px;
   color: #fff;
+  letter-spacing: 0.01em;
 }
 
 .cls-express_emu .tr-no,
@@ -1006,12 +1008,14 @@ input[type="range"] {
 }
 
 .tr-inline-badge {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans), var(--font-mono);
   font-size: 10px;
+  font-weight: 700;
   color: #fff;
   padding: 1px 5px;
   border-radius: 2px;
   margin-right: 3px;
+  font-variant-numeric: tabular-nums;
 }
 
 .train-card.tr-border-express_emu { border-left-color: #c93829; }
@@ -1221,16 +1225,17 @@ input[type="range"] {
 }
 
 .hud-train-no {
-  font-family: var(--font-mono);
-  font-size: 14px;
+  font-family: var(--font-sans), var(--font-mono);
+  font-size: 13px;
   font-weight: 700;
   padding: 3px 8px;
-  min-width: 54px;
+  min-width: 64px;
   text-align: center;
   border-radius: 3px;
   color: #fff;
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .hud-meta {

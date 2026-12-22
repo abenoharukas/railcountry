@@ -57,9 +57,9 @@
     <div class="train-follow-hud hidden" id="train-follow-hud">
       <div class="hud-row hud-telemetry-row">
         <div class="hud-left">
-          <span class="hud-train-no" id="hud-train-no">G101</span>
+          <span class="hud-train-no" id="hud-train-no">特急01</span>
           <div class="hud-meta">
-            <strong id="hud-train-type">特快动车组 (8节编组)</strong>
+            <strong id="hud-train-type">特急观光电车 (8両编成)</strong>
             <span id="hud-train-line">白苍本线 · 复复线</span>
           </div>
         </div>
@@ -251,27 +251,27 @@
           </div>
           <div class="legend-item">
             <span class="lg-swatch sw-coastal"></span>
-            <span><strong>海岸观光本线+支线</strong> 贴海串景 (15–21站 + 岬角短支线)</span>
+            <span><strong>海岸观光电车+支线</strong> 贴海串景 (15–21站 + 岬角短支线)</span>
           </div>
           <div class="legend-item">
             <span class="lg-swatch sw-quad"></span>
-            <span><strong>复复线 (4轨)</strong> 内快G越行 · 外慢D停靠 2.4km 沿线町</span>
+            <span><strong>复复线 (4轨)</strong> 快线特急追越 · 缓行急行各停沿线町</span>
           </div>
           <div class="legend-item">
             <span class="lg-swatch sw-double"></span>
-            <span><strong>跨海高架与穿山隧道</strong> 3D 桥墩箱梁 · 隧道洞门真实进出</span>
+            <span><strong>全地上观光高架</strong> 立体交叉桥墩箱梁 · 仅高山穿隧</span>
           </div>
           <div class="legend-item">
             <span class="lg-swatch sw-urban-loop"></span>
-            <span><strong>高架市内环状本线</strong> 16–22 站城市高架闭环串联副都心</span>
+            <span><strong>环状观光电车</strong> 16–22 站城市高架闭环 (外回/内回)</span>
           </div>
           <div class="legend-item">
             <span class="lg-swatch sw-urban-metro"></span>
-            <span><strong>地铁本线 + 短支线</strong> 本线≥15站 · 分岐支线 2–5 站</span>
+            <span><strong>都市观光电铁+支线</strong> 全程地上高架≥15站 · 分岐2–5站</span>
           </div>
           <div class="legend-item">
             <span class="lg-swatch sw-urban-tram"></span>
-            <span><strong>路面电铁本线+支线</strong> 地方城镇主线 + 2–4 站街区支线</span>
+            <span><strong>路面观光电车+支线</strong> 街区观光主线 + 2–4 站街区支线</span>
           </div>
         </div>
       </div>
@@ -323,12 +323,12 @@
       </div>
 
       <div id="tab-pane-urban" class="tab-pane hidden">
-        <div class="corridor-list-hint">点击市内环线/地铁/电车，镜头自动放大至对应都市圈：</div>
+        <div class="corridor-list-hint">点击环状电车/都市电铁/海岸与路面观光电车，镜头飞抵对应都市圈：</div>
         <div class="corridor-list" id="urban-corridor-list"></div>
       </div>
 
       <div id="tab-pane-trains" class="tab-pane hidden">
-        <div class="corridor-list-hint">按速度等级与车种分类（G 动车 / D 城际 / S 通勤 / H 货运 / M 地铁 / Y 环线 / C 海岸 / T 电车）：</div>
+        <div class="corridor-list-hint">日式电车种别（特急 / 急行 / 普通 / 電鉄 / 環状 / 海電 / 都電 / 貨物）：</div>
         <div class="train-tier-filters" id="train-class-filters"></div>
         <div class="corridor-list" id="train-roster-list"></div>
       </div>

@@ -4,8 +4,9 @@
 export const TRAIN_CLASSES = {
   express_emu: {
     code: 'express_emu',
-    prefix: 'G',
-    typeName: '特快动车组',
+    prefix: '特急',
+    typeName: '特急观光电车',
+    shortName: '特急电车',
     carCount: 8,
     maxSpeedKmh: 205,
     accelKmhPerSec: 2.6,
@@ -18,8 +19,9 @@ export const TRAIN_CLASSES = {
   },
   intercity: {
     code: 'intercity',
-    prefix: 'D',
-    typeName: '城际快速列',
+    prefix: '急行',
+    typeName: '本线急行电车',
+    shortName: '急行电车',
     carCount: 6,
     maxSpeedKmh: 150,
     accelKmhPerSec: 2.5,
@@ -32,8 +34,9 @@ export const TRAIN_CLASSES = {
   },
   freight: {
     code: 'freight',
-    prefix: 'H',
-    typeName: '重载货运列',
+    prefix: '貨物',
+    typeName: '电气货物列车',
+    shortName: '货物列车',
     carCount: 10,
     maxSpeedKmh: 96,
     accelKmhPerSec: 1.1,
@@ -47,8 +50,9 @@ export const TRAIN_CLASSES = {
   },
   regional_dmu: {
     code: 'regional_dmu',
-    prefix: 'S',
-    typeName: '地方通勤列',
+    prefix: '普通',
+    typeName: '各停普通电车',
+    shortName: '普通电车',
     carCount: 4,
     maxSpeedKmh: 110,
     accelKmhPerSec: 2.4,
@@ -61,8 +65,9 @@ export const TRAIN_CLASSES = {
   },
   metro_loop: {
     code: 'metro_loop',
-    prefix: 'Y',
-    typeName: '环状电车',
+    prefix: '環状',
+    typeName: '环状线电车',
+    shortName: '环状电车',
     carCount: 6,
     maxSpeedKmh: 85,
     accelKmhPerSec: 3.3,
@@ -76,8 +81,9 @@ export const TRAIN_CLASSES = {
   },
   metro_subway: {
     code: 'metro_subway',
-    prefix: 'M',
-    typeName: '市内地铁',
+    prefix: '電鉄',
+    typeName: '都市私铁电车',
+    shortName: '都市电铁',
     carCount: 5,
     maxSpeedKmh: 90,
     accelKmhPerSec: 3.4,
@@ -91,8 +97,9 @@ export const TRAIN_CLASSES = {
   },
   urban_tram: {
     code: 'urban_tram',
-    prefix: 'T',
-    typeName: '路面电车',
+    prefix: '都電',
+    typeName: '路面观光电车',
+    shortName: '路面电车',
     carCount: 2,
     maxSpeedKmh: 55,
     accelKmhPerSec: 3.2,
@@ -106,8 +113,9 @@ export const TRAIN_CLASSES = {
   },
   coastal_scenic: {
     code: 'coastal_scenic',
-    prefix: 'C',
-    typeName: '海岸观光列',
+    prefix: '海電',
+    typeName: '海岸观光电车',
+    shortName: '海岸电车',
     carCount: 4,
     maxSpeedKmh: 78,
     accelKmhPerSec: 2.8,
@@ -421,7 +429,10 @@ export class TrainSimulator {
       l._passingZones = computeLinePassingZones(l, lines);
     }
     this.routes = this._buildThroughRoutes(lines);
-    let serialNum = 101;
+    let ltdSeq = 1;
+    let expSeq = 101;
+    let locSeq = 201;
+    let frtSeq = 81;
 
     for (let ri = 0; ri < this.routes.length; ri++) {
       const route = this.routes[ri];
@@ -434,8 +445,11 @@ export class TrainSimulator {
 
       const addRouteTrain = (clsCode, preferredAbsLane, routeDir, phase, roleNote = '') => {
         const cls = TRAIN_CLASSES[clsCode];
-        const codeNum = serialNum++;
-        const trainNo = `${cls.prefix}${codeNum}`;
+        const trainNo =
+          clsCode === 'express_emu' ? `${cls.prefix}${String(ltdSeq++).padStart(2, '0')}` :
+          clsCode === 'intercity' ? `${cls.prefix}${expSeq++}M` :
+          clsCode === 'regional_dmu' ? `${cls.prefix}${locSeq++}M` :
+          `${cls.prefix}${frtSeq++}`;
         const centerS = Math.max(420, Math.min(totalM - 420, phase * totalM));
 
         const stopIndices = this._buildStopSchedule(route, cls);
@@ -488,42 +502,42 @@ export class TrainSimulator {
       );
 
       if (maxTc === 4) {
-        // Quadruple-track trunk route: Inner through tracks (0.5) for non-stop express G & freight H;
-        // Outer platform tracks (1.5) for all-stops intercity D
-        addRouteTrain('express_emu', 0.5, +1, 0.16, '快线贯通特快');
-        addRouteTrain('express_emu', 0.5, -1, 0.74, '快线贯通特快');
-        addRouteTrain('intercity', 1.5, +1, 0.46, '慢线站站停');
-        addRouteTrain('freight', 0.5, -1, 0.34, '干线重载货列');
+        // Quadruple-track trunk route: Inner express tracks (0.5) for Limited Express & Freight;
+        // Outer local tracks (1.5) for Express/Local stopping Densha
+        addRouteTrain('express_emu', 0.5, +1, 0.16, '快线直通特急');
+        addRouteTrain('express_emu', 0.5, -1, 0.74, '快线直通特急');
+        addRouteTrain('intercity', 1.5, +1, 0.46, '缓行各站停车');
+        addRouteTrain('freight', 0.5, -1, 0.34, '干线货物列车');
 
         if (totalM >= 34000) {
-          addRouteTrain('express_emu', 0.5, +1, 0.66, '快线贯通特快');
-          addRouteTrain('intercity', 1.5, -1, 0.84, '慢线城际');
+          addRouteTrain('express_emu', 0.5, +1, 0.66, '快线直通特急');
+          addRouteTrain('intercity', 1.5, -1, 0.84, '缓行急行电车');
         }
         if (totalM >= 58000) {
-          addRouteTrain('express_emu', 0.5, -1, 0.24, '快线贯通特快');
-          addRouteTrain('freight', 0.5, +1, 0.88, '干线重载货列');
+          addRouteTrain('express_emu', 0.5, -1, 0.24, '快线直通特急');
+          addRouteTrain('freight', 0.5, +1, 0.88, '干线货物列车');
         }
       } else if (maxTc === 2 && minTc >= 2) {
         // Pure Double-track regional route
-        addRouteTrain('intercity', 0.5, +1, 0.20, '复线贯通城际');
-        addRouteTrain(hasPort ? 'freight' : 'intercity', 0.5, -1, 0.76, hasPort ? '临港货运列' : '复线贯通城际');
+        addRouteTrain('intercity', 0.5, +1, 0.20, '复线直通急行');
+        addRouteTrain(hasPort ? 'freight' : 'intercity', 0.5, -1, 0.76, hasPort ? '临港货物列车' : '复线直通急行');
 
         if (totalM >= 28000 || nLegs >= 2) {
-          addRouteTrain('express_emu', 0.5, +1, 0.68, '直通动车组');
-          addRouteTrain('intercity', 0.5, -1, 0.30, '复线贯通城际');
+          addRouteTrain('express_emu', 0.5, +1, 0.68, '直通浪漫特急');
+          addRouteTrain('intercity', 0.5, -1, 0.30, '复线直通急行');
         }
       } else {
         // Single-track or Mixed Double+Single branch through-route
         const isMountain = route.stations.some(st => st.elevation > 155);
         const primaryCls = isMountain ? 'regional_dmu' : 'intercity';
-        addRouteTrain(primaryCls, 0.5, +1, 0.24, '支线直通列');
+        addRouteTrain(primaryCls, 0.5, +1, 0.24, '地方各停电车');
 
         // Spawn opposing train if route has passing sidings or >=2 stations (since stations have 2-track passing loops!)
         const hasPassing =
           nLegs >= 2 ||
           route.legs.some(l => l.trackCount >= 2 || (l.line.passingSidings && l.line.passingSidings.length > 0));
         if (hasPassing) {
-          addRouteTrain(isMountain ? 'freight' : 'regional_dmu', 0.5, -1, 0.76, '支线交会列');
+          addRouteTrain(isMountain ? 'freight' : 'regional_dmu', 0.5, -1, 0.76, '单线交换电车');
         }
       }
     }
@@ -535,10 +549,10 @@ export class TrainSimulator {
   }
 
   _appendUrbanFleet(urbanLines) {
-    let loopSeq = 201;
+    let loopSeq = 1;
     let metroSeq = 301;
-    let tramSeq = 401;
-    let coastSeq = 501;
+    let tramSeq = 1;
+    let coastSeq = 51;
 
     for (const uLine of urbanLines) {
       if (!uLine.stakes || uLine.stakes.length < 4 || uLine.totalM < 350) continue;
@@ -581,12 +595,11 @@ export class TrainSimulator {
       }
 
       for (const sp of spawnSpecs) {
-        const num =
-          code === 'metro_loop' ? loopSeq++ :
-          code === 'coastal_scenic' ? coastSeq++ :
-          code === 'metro_subway' ? metroSeq++ :
-          tramSeq++;
-        const trainNo = `${cls.prefix}${num}`;
+        const trainNo =
+          code === 'metro_loop' ? `${cls.prefix}${String(loopSeq++).padStart(2, '0')}E` :
+          code === 'coastal_scenic' ? `${cls.prefix}${String(coastSeq++).padStart(2, '0')}` :
+          code === 'metro_subway' ? `${cls.prefix}${metroSeq++}` :
+          `${cls.prefix}${String(tramSeq++).padStart(2, '0')}`;
         const centerS = isLoop
           ? sp.phase * uLine.totalM
           : Math.max(80, Math.min(uLine.totalM - 80, sp.phase * uLine.totalM));
@@ -606,7 +619,7 @@ export class TrainSimulator {
           }
         }
 
-        const dirTag = isLoop ? (sp.dir === 1 ? ' (外环)' : ' (内环)') : '';
+        const dirTag = isLoop ? (sp.dir === 1 ? ' (外回)' : ' (内回)') : '';
         this.trains.push({
           id: `TR-${trainNo}`,
           trainNo,
@@ -632,8 +645,6 @@ export class TrainSimulator {
           speedKmh: cls.maxSpeedKmh * 0.65,
           targetSpeedKmh: cls.maxSpeedKmh,
           state: 'cruising',
-          inTunnel: code === 'metro_subway',
-          onBridge: isLoop,
           dwellTimer: 0,
           dwellIsTerminal: false,
           dwellStationName: '',
@@ -646,8 +657,8 @@ export class TrainSimulator {
                 : Math.max(0, (stops[nextStopIdx].distM - centerS) * sp.dir))
             : 0,
           inTunnel: false,
-          onBridge: false,
-          statusText: `${uLine.name} 市内运行`,
+          onBridge: true,
+          statusText: `${uLine.name} 观光运行`,
           headWorld: { x: 0, y: 0, z: 0, tx: 1, ty: 0, tz: 0, carW: 0.031 }
         });
       }
@@ -1053,8 +1064,8 @@ export class TrainSimulator {
         tr.speedKmh = 0;
         tr.dwellTimer -= simDt;
         tr.statusText = tr.dwellIsTerminal
-          ? `${tr.dwellStationName} 终到换端`
-          : `${tr.dwellStationName} 停站办客`;
+          ? `${tr.dwellStationName} 终着折返待发`
+          : `${tr.dwellStationName} 停站乘降中`;
         const upcomingDir = tr.dwellIsTerminal ? -tr.routeDir : tr.routeDir;
         const upcomingIdx = this._findNextStopIndex(route, tr.stopIndices, tr.centerS, upcomingDir);
         tr.nextStationName = route.stations[upcomingIdx]?.name || '';
@@ -1227,7 +1238,7 @@ export class TrainSimulator {
       } else if (tr.inTunnel) {
         tr.statusText = '穿山隧道运行';
       } else if (tr.onBridge) {
-        tr.statusText = '跨桥高架运行';
+        tr.statusText = '高架观光运行';
       } else if (signedGrade > 10) {
         tr.statusText = `爬坡运行 (${signedGrade.toFixed(0)}‰)`;
       } else {
@@ -1318,7 +1329,7 @@ export class TrainSimulator {
     if (tr.state === 'dwelling') {
       tr.speedKmh = 0;
       tr.dwellTimer -= simDt;
-      tr.statusText = `${tr.dwellStationName} 停站上下客`;
+      tr.statusText = tr.dwellIsTerminal ? `${tr.dwellStationName} 终着折返待发` : `${tr.dwellStationName} 停站乘降中`;
       const upcomingDir = (!tr.isLoop && tr.dwellIsTerminal) ? -tr.routeDir : tr.routeDir;
       const upcomingIdx = tr.isLoop
         ? (tr.nextStopIdx + upcomingDir + stops.length) % stops.length

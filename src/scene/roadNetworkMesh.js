@@ -1437,15 +1437,84 @@ export function buildUnifiedPlanarRoadGeometries({
               0.5 * ((nd.x + cur.ux * tInM + cur.lx * cur.asphW) + (nd.x + nxt.ux * sInM - nxt.lx * nxt.asphW)),
               0.5 * ((nd.z + cur.uz * tInM + cur.lz * cur.asphW) + (nd.z + nxt.uz * sInM - nxt.lz * nxt.asphW))
             ];
-            const tOutM = clamp(tOutMiter, 0, cur.trim);
-            const sOutM = clamp(sOutMiter, 0, nxt.trim);
-            const pMiterOut = [
-              0.5 * ((nd.x + cur.ux * tOutM + cur.lx * cur.totalW) + (nd.x + nxt.ux * sOutM - nxt.lx * nxt.totalW)),
-              0.5 * ((nd.z + cur.uz * tOutM + cur.lz * cur.totalW) + (nd.z + nxt.uz * sOutM - nxt.lz * nxt.totalW))
+
+            const pOutCur0 = [
+              nd.x + cur.ux * tOutMiter + cur.lx * cur.totalW,
+              nd.z + cur.uz * tOutMiter + cur.lz * cur.totalW
             ];
-            swInPts.push(pMiterIn);
-            swOutPts.push(pMiterOut);
-            perimPts.push(pMiterIn);
+            const pOutNxt0 = [
+              nd.x + nxt.ux * sOutMiter - nxt.lx * nxt.totalW,
+              nd.z + nxt.uz * sOutMiter - nxt.lz * nxt.totalW
+            ];
+
+            // Ensure strictly monotonic CCW polar sweep around pMiterIn when one arm's trim was clamped short
+            let sOutSafe = sOutMiter;
+            {
+              const uNxtCur = (pOutCur0[0] - nd.x) * nxt.ux + (pOutCur0[1] - nd.z) * nxt.uz;
+              const dPerpNxt = -((pOutCur0[0] - nd.x) * nxt.lx + (pOutCur0[1] - nd.z) * nxt.lz);
+              if (dPerpNxt > nxt.asphW + 0.05 && dPerpNxt < nxt.totalW - 1e-3 && uNxtCur > sInM) {
+                const sRay = sInM + (uNxtCur - sInM) * (nxt.totalW - nxt.asphW) / (dPerpNxt - nxt.asphW);
+                sOutSafe = clamp(Math.max(sOutMiter, sRay + 0.12), 0, nxt.trim);
+              }
+            }
+            let tOutSafe = tOutMiter;
+            {
+              const uCurNxt = (pOutNxt0[0] - nd.x) * cur.ux + (pOutNxt0[1] - nd.z) * cur.uz;
+              const dPerpCur = (pOutNxt0[0] - nd.x) * cur.lx + (pOutNxt0[1] - nd.z) * cur.lz;
+              if (dPerpCur > cur.asphW + 0.05 && dPerpCur < cur.totalW - 1e-3 && uCurNxt > tInM) {
+                const tRay = tInM + (uCurNxt - tInM) * (cur.totalW - cur.asphW) / (dPerpCur - cur.asphW);
+                tOutSafe = clamp(Math.max(tOutMiter, tRay + 0.12), 0, cur.trim);
+              }
+            }
+
+            const tLead = Math.max(tInM, tOutSafe);
+            const sLead = Math.max(sInM, sOutSafe);
+
+            if (cur.trim - tLead > 0.12) {
+              const leadSteps = Math.max(1, Math.ceil((cur.trim - tLead) / 6.5));
+              for (let ls = 1; ls <= leadSteps; ls++) {
+                const dHere = cur.trim - (cur.trim - tLead) * (ls / leadSteps);
+                const pLeadIn = [nd.x + cur.ux * dHere + cur.lx * cur.asphW, nd.z + cur.uz * dHere + cur.lz * cur.asphW];
+                const pLeadOut = [nd.x + cur.ux * dHere + cur.lx * cur.totalW, nd.z + cur.uz * dHere + cur.lz * cur.totalW];
+                swInPts.push(pLeadIn);
+                swOutPts.push(pLeadOut);
+                perimPts.push(pLeadIn);
+              }
+            }
+
+            const pOutCur = [
+              nd.x + cur.ux * tOutSafe + cur.lx * cur.totalW,
+              nd.z + cur.uz * tOutSafe + cur.lz * cur.totalW
+            ];
+            const pOutNxt = [
+              nd.x + nxt.ux * sOutSafe - nxt.lx * nxt.totalW,
+              nd.z + nxt.uz * sOutSafe - nxt.lz * nxt.totalW
+            ];
+
+            if (Math.hypot(pOutCur[0] - pOutNxt[0], pOutCur[1] - pOutNxt[1]) <= 0.08) {
+              const pMiterOut = [(pOutCur[0] + pOutNxt[0]) * 0.5, (pOutCur[1] + pOutNxt[1]) * 0.5];
+              swInPts.push(pMiterIn);
+              swOutPts.push(pMiterOut);
+              perimPts.push(pMiterIn);
+            } else {
+              swInPts.push(pMiterIn);
+              swOutPts.push(pOutCur);
+              swInPts.push(pMiterIn);
+              swOutPts.push(pOutNxt);
+              perimPts.push(pMiterIn);
+            }
+
+            if (nxt.trim - sLead > 0.12) {
+              const outSteps = Math.max(1, Math.ceil((nxt.trim - sLead) / 6.5));
+              for (let os = 0; os < outSteps; os++) {
+                const dHere = sLead + (nxt.trim - sLead) * (os / outSteps);
+                const pEndIn = [nd.x + nxt.ux * dHere - nxt.lx * nxt.asphW, nd.z + nxt.uz * dHere - nxt.lz * nxt.asphW];
+                const pEndOut = [nd.x + nxt.ux * dHere - nxt.lx * nxt.totalW, nd.z + nxt.uz * dHere - nxt.lz * nxt.totalW];
+                swInPts.push(pEndIn);
+                swOutPts.push(pEndOut);
+                perimPts.push(pEndIn);
+              }
+            }
           }
         } else {
           // Wide-angle transition (137.5°..180°), width-step T-junction back, or reflex Y-junction exterior (>180°):

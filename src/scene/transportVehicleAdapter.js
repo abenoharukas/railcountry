@@ -16,81 +16,81 @@ import { buildTransitVehicle } from '../vendor/transport-simulator/vehicles/inde
 import { MODEL_UNITS_PER_M } from './trainModels.js';
 
 const DESIGN_MAP = {
-  // G 特快动车组: El Insurgente CAF (buildSBahnVehicle 曲面前脸高速城际动车)
+  // 特急观光电车: El Insurgente CAF (曲面前脸特快浪漫观光电车)
   express_emu: {
     id: 'cdmx-insurgente-caf',
     vehicleDesignId: 'cdmx-insurgente-caf',
     vehicleKind: 's-bahn',
     modeId: 's-bahn',
-    line: 'G',
-    destination: 'EXPRESS',
+    line: 'LTD',
+    destination: 'ROMANCE',
     lineAccentColor: '#c8102e',
     templateLengthsM: [17.36, 16.23, 17.36]
   },
-  // D 城际快速列: DB BR 430 (buildSBahnVehicle 德国国铁红白城际快车)
+  // 本线急行电车: DB BR 430 (红白近郊急行电车)
   intercity: {
     id: 'db-br430-sbahn',
     vehicleDesignId: 'db-br430-sbahn',
     vehicleKind: 's-bahn',
     modeId: 's-bahn',
-    line: 'D',
-    destination: 'INTERCITY',
+    line: 'EXP',
+    destination: 'EXPRESS',
     lineAccentColor: '#d42027',
     templateLengthsM: [17.575, 16.23, 17.575]
   },
-  // S 地方通勤列: Karlsruhe AVG Citylink (procedural.ts 经典黄红双流制市域车)
+  // 各停普通电车: Karlsruhe AVG Citylink (地方各站停车普通电车)
   regional_dmu: {
     id: 'karlsruhe-avg-citylink',
     vehicleDesignId: 'karlsruhe-avg-citylink',
     vehicleKind: 'stadtbahn',
     modeId: 'stadtbahn',
-    line: 'S',
-    destination: 'REGIONAL',
+    line: 'LOC',
+    destination: 'LOCAL',
     lineAccentColor: '#0069b4',
     templateLengthsM: [12.647693, 12.02, 12.647694]
   },
-  // Y 环状电车: Stuttgart SSB DT8 Tango 黄色经典城铁
+  // 环状线电车: Stuttgart SSB DT8 Tango 环状高架观光电车
   metro_loop: {
     id: 'stuttgart-stadtbahn-dt8',
     vehicleDesignId: undefined,
     vehicleKind: 'stadtbahn',
     modeId: 'stadtbahn',
-    line: 'U1',
+    line: 'LOOP',
     destination: 'LOOP',
     lineAccentColor: '#ffd800',
     templateLengthsM: [20.22, 20.9055, 20.22]
   },
-  // M 市内地铁: Vancouver SkyTrain Mark III
+  // 都市私铁电车: Vancouver SkyTrain Mark III 高架全景都市观光电铁
   metro_subway: {
     id: 'vancouver-skytrain',
     vehicleDesignId: undefined,
     vehicleKind: 'skytrain',
     modeId: 'skytrain',
-    line: 'M',
-    destination: 'METRO',
-    lineAccentColor: '#0033a0',
+    line: 'DEN',
+    destination: 'DENTETSU',
+    lineAccentColor: '#009bbf',
     templateLengthsM: [17.22963, 17.085, 16.79463]
   },
-  // T 路面电车: Karlsruhe VBK Tram
+  // 路面观光电车: Karlsruhe VBK Tram 都电/路面观光电车
   urban_tram: {
     id: 'karlsruhe-vbk-tram',
     vehicleDesignId: 'karlsruhe-vbk-tram',
     vehicleKind: 'stadtbahn',
     modeId: 'tram',
-    line: 'T',
-    destination: 'TRAM',
-    lineAccentColor: '#e2001a',
+    line: 'TRAM',
+    destination: 'TODEN',
+    lineAccentColor: '#8b5cf6',
     templateLengthsM: [12.284101, 11.8, 12.284101]
   },
-  // C 海岸观光列: Stuttgart Zacke 黄白全景观光列车
+  // 海岸观光电车: Stuttgart Zacke 黄白江之电风海岸观光电车
   coastal_scenic: {
     id: 'stuttgart-zacke',
     vehicleDesignId: undefined,
     vehicleKind: 'zacke',
     modeId: 'zacke',
-    line: '10',
-    destination: 'COASTAL',
-    lineAccentColor: '#ffd800',
+    line: 'SEA',
+    destination: 'SEASIDE',
+    lineAccentColor: '#0b6bcb',
     templateLengthsM: [17.351476]
   }
 };

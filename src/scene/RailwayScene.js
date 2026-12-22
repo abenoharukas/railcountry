@@ -2173,10 +2173,11 @@ export class RailwayScene {
 
   _maxTrackRailYInRadius(ux, uz, radU) {
     const CELL = 0.5;
-    const c0 = Math.floor((ux - radU) / CELL);
-    const c1 = Math.floor((ux + radU) / CELL);
-    const r0 = Math.floor((uz - radU) / CELL);
-    const r1 = Math.floor((uz + radU) / CELL);
+    const pad = radU + 0.08;
+    const c0 = Math.floor((ux - pad) / CELL);
+    const c1 = Math.floor((ux + pad) / CELL);
+    const r0 = Math.floor((uz - pad) / CELL);
+    const r1 = Math.floor((uz + pad) / CELL);
     let maxY = -Infinity;
     for (let r = r0; r <= r1; r++) {
       for (let c = c0; c <= c1; c++) {
@@ -2185,10 +2186,17 @@ export class RailwayScene {
         for (let k = 0; k < bkt.length; k++) {
           const seg = bkt[k];
           if (seg.isTunnel) continue;
-          const mx = (seg.ax + seg.bx) * 0.5;
-          const mz = (seg.az + seg.bz) * 0.5;
-          if (Math.hypot(mx - ux, mz - uz) <= radU) {
-            const hi = Math.max(seg.yA, seg.yB);
+          const vx = seg.bx - seg.ax;
+          const vz = seg.bz - seg.az;
+          const lenSq = vx * vx + vz * vz;
+          const t = lenSq > 1e-9
+            ? Math.max(0, Math.min(1, ((ux - seg.ax) * vx + (uz - seg.az) * vz) / lenSq))
+            : 0;
+          const px = seg.ax + vx * t;
+          const pz = seg.az + vz * t;
+          if (Math.hypot(ux - px, uz - pz) <= seg.halfClearU + radU) {
+            const yHere = seg.yA + (seg.yB - seg.yA) * t;
+            const hi = Math.max(yHere, Math.min(seg.yA, seg.yB));
             if (hi > maxY) maxY = hi;
           }
         }
@@ -2597,12 +2605,12 @@ export class RailwayScene {
       if (!stakes || stakes.length < 3) continue;
       const isTram = uLine.spec.code === 'urban_tram';
       const isLoop = uLine.spec.code === 'urban_loop';
-      const isMetro = uLine.spec.code === 'urban_metro';
+      const isMetro = false;
       const isBranch = Boolean(uLine.isBranch);
-      const elevMode = isMetro ? 'tunnel' : 'viaduct';
+      const elevMode = 'viaduct';
       const uTotalM = stakes[stakes.length - 1].distM;
       const uFlatZones = [];
-      if (!isMetro && !isTram && Array.isArray(uLine.stops)) {
+      if (!isTram && Array.isArray(uLine.stops)) {
         for (const st of uLine.stops) {
           if (!st || !Number.isFinite(st.distM)) continue;
           if (isBranch && (st.distM < 105 || st.distM > uTotalM - 105)) continue;
@@ -2740,7 +2748,6 @@ export class RailwayScene {
           latOffsets: l.trackSpec?.trackCount >= 2 ? [-0.057, 0, +0.057] : [-0.022, 0, +0.022]
         })),
         ...urbanLines
-          .filter(u => u.spec?.code !== 'urban_metro')
           .map(u => ({
             stakes: u.stakes,
             totalM: u.stakes?.[u.stakes.length - 1]?.distM ?? 0,
@@ -2982,7 +2989,7 @@ export class RailwayScene {
         toStId: null,
         parentId: u.parentLineId || null,
         isLoop: u.spec.code === 'urban_loop',
-        isMetro: u.spec.code === 'urban_metro',
+        isMetro: false,
         halfWAt: () => 0.058,
         railOff: 0.0219
       }))
@@ -3272,7 +3279,6 @@ export class RailwayScene {
       line.segments = segs;
     }
     for (const uLine of urbanLines) {
-      if (uLine.spec?.code === 'urban_metro') continue;
       const stakes = uLine.stakes;
       const n = stakes?.length || 0;
       if (n < 2) continue;
@@ -3422,9 +3428,9 @@ export class RailwayScene {
       if (!stakes || stakes.length < 3) continue;
       const isTram = uLine.spec.code === 'urban_tram';
       const isLoop = uLine.spec.code === 'urban_loop';
-      const isMetro = uLine.spec.code === 'urban_metro';
+      const isMetro = false;
       const isCoastal = uLine.spec.code === 'coastal_rail';
-      const elevMode = isMetro ? 'tunnel' : 'viaduct';
+      const elevMode = 'viaduct';
       const physSpacing = isTram ? 0.034 : isCoastal ? 0.042 : 0.040;
       const halfClearU = isTram ? 0.0176 : 0.0192;
       const lanes = uLine.trackCount >= 2 ? [-0.5, 0.5] : [0.0];
@@ -6990,7 +6996,6 @@ export class RailwayScene {
     }
 
     for (const uLine of urbanRailData?.urbanLines || []) {
-      if (uLine.spec?.code === 'urban_metro') continue;
       const stakes = uLine.stakes;
       if (!stakes || stakes.length < 2) continue;
       const isTram = uLine.spec?.code === 'urban_tram';
@@ -8829,10 +8834,10 @@ export class RailwayScene {
       if (!stakes || stakes.length < 3) continue;
       const isTram = uLine.spec.code === 'urban_tram';
       const isLoop = uLine.spec.code === 'urban_loop';
-      const isMetro = uLine.spec.code === 'urban_metro';
+      const isMetro = false;
       const isCoastal = uLine.spec.code === 'coastal_rail';
       const isBranch = Boolean(uLine.isBranch);
-      const elevMode = isMetro ? 'tunnel' : 'viaduct';
+      const elevMode = 'viaduct';
       const uTotalM = stakes[stakes.length - 1].distM;
       if (!Number.isFinite(stakes[0]?.renderY)) {
         const uFlatZones = [];
@@ -8925,7 +8930,7 @@ export class RailwayScene {
 
       uTrussRanges.sort((a, b) => a.i0 - b.i0);
 
-      if (isLoop || isTram || isCoastal) {
+      if (isLoop || isTram || isCoastal || !isMetro) {
         const caseGeo = this._createZoomRibbonGeometry3D(stakes, 0, stakes.length - 1, minL, maxL, 0.0176, { elevMode });
         const caseMat = this._createZoomRibbonMaterial({
           colorHex: isLoop ? 0xcad0d6 : 0xb0aba1,

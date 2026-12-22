@@ -715,7 +715,6 @@ function runAuditCase(cfg) {
   let levelCrossViolations = 0;
   let sampleLevelCross = '';
   for (const c of allCorridors) {
-    if (c.kind === 'urban_metro') continue;
     const sts = c.stakes;
     for (let i = 0; i < sts.length; i++) {
       const s = sts[i];
@@ -745,10 +744,8 @@ function runAuditCase(cfg) {
   let sampleCoplanar = '';
   for (let i = 0; i < allCorridors.length; i++) {
     const cA = allCorridors[i];
-    if (cA.kind === 'urban_metro') continue;
     for (let j = i + 1; j < allCorridors.length; j++) {
       const cB = allCorridors[j];
-      if (cB.kind === 'urban_metro') continue;
       if (cA.bbox.maxX + 6 < cB.bbox.minX || cB.bbox.maxX + 6 < cA.bbox.minX ||
           cA.bbox.maxZ + 6 < cB.bbox.minZ || cB.bbox.maxZ + 6 < cA.bbox.minZ) continue;
       for (let a = 0; a < cA.stakes.length - 1; a++) {
@@ -800,7 +797,6 @@ function runAuditCase(cfg) {
   for (const st of allCheckStations) {
     const hits = [];
     for (const c of allCorridors) {
-      if (c.kind === 'urban_metro') continue;
       let bestD = Infinity, bestY = 0;
       for (const s of c.stakes) {
         if (s.struct === 'tunnel') continue;
@@ -849,7 +845,6 @@ function runAuditCase(cfg) {
   const sampleTerrU = (ux, uz) => Math.max(0.003, terrain.sampleElevationWorld(ux / WORLD_S, uz / WORLD_S) * ELEV_S);
   const railSegs3D = [];
   for (const c of allCorridors) {
-    if (c.kind === 'urban_metro') continue;
     const hwU = (c.halfW - 1.2) * WORLD_S;
     const sts = c.stakes;
     for (let i = 0; i < sts.length - 1; i++) {
@@ -866,12 +861,17 @@ function runAuditCase(cfg) {
   const trackQuery = {
     maxRailYInRadius(ux, uz, radU) {
       let maxY = -Infinity;
-      const r2 = radU * radU;
       for (let i = 0; i < railSegs3D.length; i++) {
         const s = railSegs3D[i];
-        const mx = (s.x0 + s.x1) * 0.5, mz = (s.z0 + s.z1) * 0.5;
-        if ((mx - ux) * (mx - ux) + (mz - uz) * (mz - uz) <= r2) {
-          const y = Math.max(s.y0, s.y1);
+        const pad = radU + s.hwU;
+        if (ux + pad < Math.min(s.x0, s.x1) || ux - pad > Math.max(s.x0, s.x1) ||
+            uz + pad < Math.min(s.z0, s.z1) || uz - pad > Math.max(s.z0, s.z1)) continue;
+        const vx = s.x1 - s.x0, vz = s.z1 - s.z0;
+        const l2 = vx * vx + vz * vz;
+        const t = l2 > 1e-12 ? Math.max(0, Math.min(1, ((ux - s.x0) * vx + (uz - s.z0) * vz) / l2)) : 0;
+        const dx = ux - (s.x0 + vx * t), dz = uz - (s.z0 + vz * t);
+        if (dx * dx + dz * dz <= pad * pad) {
+          const y = s.y0 + (s.y1 - s.y0) * t;
           if (y > maxY) maxY = y;
         }
       }
@@ -1111,6 +1111,32 @@ function runAuditCase(cfg) {
   }
   if (floatingStations > 0 || danglingColumns > 0) {
     failures.push(`[STATION_FLOATING_IN_AIR] floatingStations=${floatingStations}, danglingColumns=${danglingColumns} (${sampleFloating})`);
+  }
+
+  // 17. [UNDERGROUND_TRACK_OR_STATION] Zero underground stakes on urban/coastal/tram lines & zero underground stations
+  let undergroundUrbanStakes = 0;
+  let sampleUnderground = '';
+  for (const ul of urbanRailData.urbanLines) {
+    for (const s of ul.stakes) {
+      if (s.struct === 'tunnel' || s.designY < s.terrainY + 3.5) {
+        undergroundUrbanStakes++;
+        if (!sampleUnderground) {
+          sampleUnderground = `${ul.name}(${ul.spec?.code}) @ (${s.x.toFixed(0)},${s.z.toFixed(0)}) struct=${s.struct} relY=${(s.designY - s.terrainY).toFixed(2)}m`;
+        }
+      }
+    }
+  }
+  const undergroundStations = allComplexes.filter(sc => sc.isSubwayEntrance);
+  if (undergroundUrbanStakes > 0 || undergroundStations.length > 0) {
+    failures.push(
+      `[UNDERGROUND_TRACK_OR_STATION] undergroundUrbanStakes=${undergroundUrbanStakes}, undergroundStations=${undergroundStations.length} (${sampleUnderground || undergroundStations[0]?.stationId})`
+    );
+  }
+
+  // 18. [NON_DENSHA_TRAIN_NAMING] Verify 100% Japanese Densha train numbering & terminology
+  const badTrain = sim.trains.find(t => !/^(特急|急行|普通|貨物|環状|電鉄|海電|都電)\d/.test(t.trainNo));
+  if (badTrain) {
+    failures.push(`[NON_DENSHA_TRAIN_NAMING] invalid trainNo=${badTrain.trainNo} (${badTrain.cls?.typeName})`);
   }
 
   console.log(`\n=== Case seed=${cfg.seed} policy=${cfg.policy} preset=${cfg.preset}: ${failures.length} issues ===`);

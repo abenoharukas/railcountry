@@ -17,8 +17,8 @@ export const URBAN_LINE_SPECS = {
   urban_loop: {
     code: 'urban_loop',
     trackCount: 2,
-    label: '市内环状本线',
-    shortLabel: '环状线',
+    label: '市内环状电车',
+    shortLabel: '环状电车',
     maxGradePermille: 30,
     minRadiusM: 240,
     designSpeedKmh: 85,
@@ -27,8 +27,8 @@ export const URBAN_LINE_SPECS = {
   coastal_rail: {
     code: 'coastal_rail',
     trackCount: 2,
-    label: '海岸观光本线',
-    shortLabel: '海岸线',
+    label: '海岸观光电车',
+    shortLabel: '海岸电车',
     maxGradePermille: 36,
     minRadiusM: 160,
     designSpeedKmh: 78,
@@ -47,48 +47,48 @@ export const URBAN_LINE_SPECS = {
   urban_metro_a: {
     code: 'urban_metro',
     trackCount: 2,
-    label: '市内地铁本线',
-    shortLabel: '地铁本线',
+    label: '都市观光电铁',
+    shortLabel: '都市电铁',
     maxGradePermille: 35,
     minRadiusM: 200,
     designSpeedKmh: 90,
-    colorHex: '#009bbf' // Tozai sky cyan
+    colorHex: '#009bbf' // Sky cyan
   },
   urban_metro_b: {
     code: 'urban_metro',
     trackCount: 2,
-    label: '市内地铁本线',
-    shortLabel: '地铁本线',
+    label: '都市观光电铁',
+    shortLabel: '都市电铁',
     maxGradePermille: 35,
     minRadiusM: 200,
     designSpeedKmh: 90,
-    colorHex: '#f08c00' // Ginza amber orange
+    colorHex: '#f08c00' // Amber orange
   },
   urban_metro_c: {
     code: 'urban_metro',
     trackCount: 2,
-    label: '市内地铁本线',
-    shortLabel: '地铁本线',
+    label: '都市观光电铁',
+    shortLabel: '都市电铁',
     maxGradePermille: 35,
     minRadiusM: 200,
     designSpeedKmh: 90,
-    colorHex: '#e02424' // Marunouchi crimson
+    colorHex: '#e02424' // Crimson
   },
   urban_metro_d: {
     code: 'urban_metro',
     trackCount: 2,
-    label: '横贯联络本线',
-    shortLabel: '联络本线',
+    label: '横贯观光电铁',
+    shortLabel: '联络电铁',
     maxGradePermille: 35,
     minRadiusM: 200,
     designSpeedKmh: 88,
-    colorHex: '#0d9488' // Chiyoda / Namboku emerald teal
+    colorHex: '#0d9488' // Emerald teal
   },
   urban_tram: {
     code: 'urban_tram',
     trackCount: 2,
-    label: '路面电车本线',
-    shortLabel: '电铁本线',
+    label: '路面观光电车',
+    shortLabel: '路面电车',
     maxGradePermille: 45,
     minRadiusM: 90,
     designSpeedKmh: 55,
@@ -426,6 +426,118 @@ export class UrbanRailPlanner {
 
     // Keep all per-city drafts first so we can also run coastal lines & cross-line transfer injection cleanly
     const allCityBundles = [];
+    const mainHubUrbanClaimedIds = new Set();
+    const plazaSeqByCity = new Map();
+
+    const countGlobalStopLines = stopId => {
+      let cnt = 0;
+      for (const b of allCityBundles) {
+        for (const d of b.cityLineDrafts) {
+          if (d.stops.some(s => s.id === stopId)) cnt++;
+        }
+      }
+      for (const jr of railwayLines) {
+        if (jr.commuterStops && jr.commuterStops.some(cs => cs.id === stopId)) cnt++;
+      }
+      return cnt;
+    };
+
+    const resolveMainCityAnchor = (targetSt, theta, colorHex, registerWardFn, isCoastal = false) => {
+      if (!mainHubUrbanClaimedIds.has(targetSt.id)) {
+        mainHubUrbanClaimedIds.add(targetSt.id);
+        return {
+          id: targetSt.id,
+          name: targetSt.name,
+          x: targetSt.x,
+          z: targetSt.z,
+          isHub: true,
+          isPlazaHub: false,
+          ward: null
+        };
+      }
+      const cShort = targetSt.name.replace(/(中央|新都|港)$/, '') || targetSt.name.slice(0, 2);
+      const suffixes = isCoastal
+        ? ['海岸口', '临海站前', '海滨口', '栈桥前']
+        : ['站前', '中央口', '电铁口', '南口', '北口', '东口', '西口'];
+      const seqIdx = plazaSeqByCity.get(targetSt.id) || 0;
+      plazaSeqByCity.set(targetSt.id, seqIdx + 1);
+      let customName = null;
+      for (let si = 0; si < suffixes.length; si++) {
+        const cand = `${cShort}${suffixes[(seqIdx + si) % suffixes.length]}`;
+        if (!globalUsedNames.has(cand)) {
+          globalUsedNames.add(cand);
+          customName = cand;
+          break;
+        }
+      }
+      if (!customName) {
+        customName = `${cShort}电铁${seqIdx + 1}站`;
+        globalUsedNames.add(customName);
+      }
+
+      let bestSite = null;
+      let bestSc = -Infinity;
+      const perpAngles = [
+        theta + Math.PI * 0.5,
+        theta - Math.PI * 0.5,
+        theta + Math.PI * 0.34,
+        theta - Math.PI * 0.34,
+        theta + Math.PI * 0.66,
+        theta - Math.PI * 0.66,
+        theta + Math.PI * 0.22,
+        theta - Math.PI * 0.22,
+        theta + Math.PI * 0.78,
+        theta - Math.PI * 0.78
+      ];
+      for (const rad of [295, 350, 410, 250, 470]) {
+        for (const ang of perpAngles) {
+          const wx = targetSt.x + Math.sin(ang) * rad;
+          const wz = targetSt.z + Math.cos(ang) * rad;
+          const ok = isDryBuildPoint(wx, wz, targetSt.elevation, 185, 72);
+          if (!ok) continue;
+          if (stations.some(ms => Math.hypot(ms.x - wx, ms.z - wz) < 230)) continue;
+          if (wardStations.some(ws => Math.hypot(ws.x - wx, ws.z - wz) < 195)) continue;
+          const dJr = distToIntercityRail(wx, wz, null);
+          const jrPen = dJr < 115 ? 95 : dJr < 185 ? 32 : 0;
+          const sc = 140 - jrPen - Math.abs(rad - 325) * 0.12 - ok.sl * 0.5;
+          if (sc > bestSc) {
+            bestSc = sc;
+            bestSite = { x: wx, z: wz, elevation: Math.round(ok.h), customName };
+          }
+        }
+        if (bestSite && bestSc > 95) break;
+      }
+      if (!bestSite) {
+        for (let a = 0; a < 24; a++) {
+          const ang = (a / 24) * Math.PI * 2;
+          for (const rad of [285, 365, 445, 525]) {
+            const wx = targetSt.x + Math.sin(ang) * rad;
+            const wz = targetSt.z + Math.cos(ang) * rad;
+            const ok = isDryBuildPoint(wx, wz, targetSt.elevation, 220, 80);
+            if (!ok) continue;
+            if (stations.some(ms => Math.hypot(ms.x - wx, ms.z - wz) < 215)) continue;
+            if (wardStations.some(ws => Math.hypot(ws.x - wx, ws.z - wz) < 175)) continue;
+            bestSite = { x: wx, z: wz, elevation: Math.round(ok.h), customName };
+            break;
+          }
+          if (bestSite) break;
+        }
+      }
+      if (bestSite) {
+        const pw = registerWardFn(bestSite, 'subcenter', colorHex, isCoastal);
+        pw.isPlazaHub = true;
+        return { id: pw.id, name: pw.name, x: pw.x, z: pw.z, isHub: false, isPlazaHub: true, ward: pw };
+      }
+      return {
+        id: targetSt.id,
+        name: targetSt.name,
+        x: targetSt.x,
+        z: targetSt.z,
+        isHub: true,
+        isPlazaHub: false,
+        ward: null
+      };
+    };
 
     for (const st of stations) {
       const pop = st.populationWan;
@@ -529,12 +641,14 @@ export class UrbanRailPlanner {
         const maxSlp = tier === 'tram_stop' ? 84 : 64;
 
         for (let step = 0; step < maxStops; step++) {
-          // 1. Snap to existing ward station in forward cone -> Multi-Line Transfer Hub!
+          // 1. Snap to existing ward station in forward cone -> 2-Line Transfer Hub (cap at <= 2 lines!)
           if (allowTransferSnap) {
             let snapped = null;
             let bestSnapSc = -Infinity;
             for (const w of cityWards) {
               if (usedIdsOnLine.has(w.id)) continue;
+              const existingCnt = countGlobalStopLines(w.id) + cityLineDrafts.filter(dr => dr.stops.some(s => s.id === w.id)).length;
+              if (existingCnt >= 2) continue;
               const d = Math.hypot(w.x - curX, w.z - curZ);
               if (d < stepM * 0.54 || d > stepM * 1.45) continue;
               const angToW = Math.atan2(w.x - curX, w.z - curZ);
@@ -576,7 +690,7 @@ export class UrbanRailPlanner {
 
               const ok = isDryBuildPoint(wx, wz, st.elevation, maxRise, maxSlp);
               if (!ok) continue;
-              if (Math.hypot(wx - st.x, wz - st.z) < stepM * 0.58) continue;
+              if (Math.hypot(wx - st.x, wz - st.z) < Math.max(255, stepM * 0.46)) continue;
               if (isNearOtherMainCity(wx, wz, 1200)) continue;
               if (!isChordNavigable(curX, curZ, wx, wz)) continue;
 
@@ -729,10 +843,11 @@ export class UrbanRailPlanner {
         const tStops = trunkDraft.stops;
         if (tStops.length < 10) return null;
 
-        // Candidate junction stops away from both terminals and central hub
+        // Candidate junction stops away from both terminals and central hub (strictly < 2 existing lines)
         const candIndices = [];
         for (let i = 3; i <= tStops.length - 4; i++) {
-          if (!tStops[i].isHub && tStops[i].ward) candIndices.push(i);
+          const existCnt = countGlobalStopLines(tStops[i].id) + cityLineDrafts.filter(dr => dr.stops.some(s => s.id === tStops[i].id)).length;
+          if (!tStops[i].isHub && tStops[i].ward && existCnt < 2) candIndices.push(i);
         }
         // Shuffle candidates deterministically
         for (let i = candIndices.length - 1; i > 0; i--) {
@@ -921,6 +1036,7 @@ export class UrbanRailPlanner {
             orderedStops = ensureMinTrunkStops(orderedStops, 16, 560, 350, 'ward', spec.colorHex, true);
             if (orderedStops.length >= 15) {
               hasLoop = true;
+              mainHubUrbanClaimedIds.add(st.id);
               cityLineDrafts.push({
                 id: lineId,
                 name: `${cityShort}环状本线`,
@@ -960,17 +1076,18 @@ export class UrbanRailPlanner {
         const stepM = isMetropolis ? 640 : 590;
         const minSepM = 380;
         const theta = pickHubCorridorAxis(baseAxis + cfg.offsetAngle, usedHubAxes, stepM);
-        const usedIds = new Set([st.id]);
+        const hubAnchor = resolveMainCityAnchor(st, theta, cfg.spec.colorHex, registerWard, false);
+        const usedIds = new Set([st.id, hubAnchor.id]);
 
         const halfGoal = Math.ceil((cfg.targetStops - 1) * 0.5);
-        const armPos = traceArmFrom(st.x, st.z, theta, halfGoal, stepM, minSepM, 'ward', cfg.spec.colorHex, usedIds);
+        const armPos = traceArmFrom(hubAnchor.x, hubAnchor.z, theta, halfGoal, stepM, minSepM, 'ward', cfg.spec.colorHex, usedIds);
         const remNeg = Math.max(halfGoal, cfg.targetStops - 1 - armPos.length);
-        const armNeg = traceArmFrom(st.x, st.z, theta + Math.PI, remNeg, stepM, minSepM, 'ward', cfg.spec.colorHex, usedIds);
+        const armNeg = traceArmFrom(hubAnchor.x, hubAnchor.z, theta + Math.PI, remNeg, stepM, minSepM, 'ward', cfg.spec.colorHex, usedIds);
 
         if (1 + armPos.length + armNeg.length < cfg.targetStops && armPos.length > 0) {
           const extra = cfg.targetStops - (1 + armPos.length + armNeg.length);
           const tail = armPos[armPos.length - 1];
-          const prev = armPos.length >= 2 ? armPos[armPos.length - 2] : st;
+          const prev = armPos.length >= 2 ? armPos[armPos.length - 2] : hubAnchor;
           const tailAng = Math.atan2(tail.x - prev.x, tail.z - prev.z);
           const more = traceArmFrom(tail.x, tail.z, tailAng, extra, stepM, minSepM, 'ward', cfg.spec.colorHex, usedIds);
           armPos.push(...more);
@@ -978,7 +1095,7 @@ export class UrbanRailPlanner {
 
         let stops = [
           ...armNeg.slice().reverse(),
-          { id: st.id, name: st.name, x: st.x, z: st.z, isHub: true, ward: null },
+          hubAnchor,
           ...armPos
         ];
         stops = ensureMinTrunkStops(stops, 15, stepM, minSepM, 'ward', cfg.spec.colorHex, false);
@@ -1018,13 +1135,18 @@ export class UrbanRailPlanner {
         const dB = builtHubMetroDrafts[1];
 
         const pickAnchorOnDraft = (draft, preferFirstHalf = true) => {
-          const hubIdx = draft.stops.findIndex(s => s.isHub);
+          const hubIdx = draft.stops.findIndex(s => s.isHub || s.isPlazaHub);
           const sideA = hubIdx > 0 ? draft.stops.slice(0, hubIdx).reverse() : [];
           const sideB = hubIdx >= 0 ? draft.stops.slice(hubIdx + 1) : draft.stops;
           const ordered = preferFirstHalf ? [sideB, sideA] : [sideA, sideB];
           for (const arm of ordered) {
-            if (arm.length >= 2) {
-              return arm[Math.min(arm.length - 1, arm.length >= 5 ? 3 : 2)];
+            const valid = arm.filter(s => {
+              if (!s.ward) return false;
+              const cnt = countGlobalStopLines(s.id) + cityLineDrafts.filter(dr => dr.stops.some(x => x.id === s.id)).length;
+              return cnt < 2;
+            });
+            if (valid.length >= 2) {
+              return valid[Math.min(valid.length - 1, valid.length >= 5 ? 3 : 2)];
             }
           }
           return null;
@@ -1098,16 +1220,17 @@ export class UrbanRailPlanner {
           usedHubAxes,
           stepM
         );
-        const usedIds = new Set([st.id]);
+        const tramHubAnchor = resolveMainCityAnchor(st, theta, spec.colorHex, registerWard, false);
+        const usedIds = new Set([st.id, tramHubAnchor.id]);
         const halfGoal = Math.ceil((targetTramStops - 1) * 0.5);
 
-        const armPos = traceArmFrom(st.x, st.z, theta, halfGoal, stepM, minSepM, 'tram_stop', spec.colorHex, usedIds);
+        const armPos = traceArmFrom(tramHubAnchor.x, tramHubAnchor.z, theta, halfGoal, stepM, minSepM, 'tram_stop', spec.colorHex, usedIds);
         const remNeg = Math.max(halfGoal, targetTramStops - 1 - armPos.length);
-        const armNeg = traceArmFrom(st.x, st.z, theta + Math.PI, remNeg, stepM, minSepM, 'tram_stop', spec.colorHex, usedIds);
+        const armNeg = traceArmFrom(tramHubAnchor.x, tramHubAnchor.z, theta + Math.PI, remNeg, stepM, minSepM, 'tram_stop', spec.colorHex, usedIds);
 
         let stops = [
           ...armNeg.slice().reverse(),
-          { id: st.id, name: st.name, x: st.x, z: st.z, isHub: true, ward: null },
+          tramHubAnchor,
           ...armPos
         ];
         stops = ensureMinTrunkStops(stops, 15, stepM, minSepM, 'tram_stop', spec.colorHex, false);
@@ -1174,8 +1297,30 @@ export class UrbanRailPlanner {
           if (!ok || ok.h > 34) continue;
           const sea = measureSeaProximity(sx, sz);
           if (sea.seaDistM >= 95 && sea.seaDistM <= 290) {
-            // Skip shoreline segments already served by an earlier coastal line
+            // Skip shoreline segments already served by an earlier coastal line or occupied by an existing urban corridor
             if (coveredCoastPts.some(cp => Math.hypot(cp.x - sx, cp.z - sz) < 1100)) continue;
+            if (wardStations.some(w => Math.hypot(w.x - sx, w.z - sz) < 260)) continue;
+            let nearExistingChord = false;
+            for (const b of allCityBundles) {
+              for (const dr of b.cityLineDrafts) {
+                const lim = dr.isLoop ? dr.stops.length : dr.stops.length - 1;
+                for (let si = 0; si < lim; si++) {
+                  const p0 = dr.stops[si];
+                  const p1 = dr.stops[(si + 1) % dr.stops.length];
+                  const vx = p1.x - p0.x;
+                  const vz = p1.z - p0.z;
+                  const l2 = vx * vx + vz * vz || 1;
+                  const t = Math.max(0, Math.min(1, ((sx - p0.x) * vx + (sz - p0.z) * vz) / l2));
+                  if (Math.hypot(p0.x + vx * t - sx, p0.z + vz * t - sz) < 165) {
+                    nearExistingChord = true;
+                    break;
+                  }
+                }
+                if (nearExistingChord) break;
+              }
+              if (nearExistingChord) break;
+            }
+            if (nearExistingChord) continue;
             if (rad < bestShoreDist) {
               bestShoreDist = rad;
               bestShore = { x: sx, z: sz, elevation: Math.round(ok.h), ...sea };
@@ -1204,7 +1349,7 @@ export class UrbanRailPlanner {
           let bestSnapSc = -Infinity;
 
           for (const otherSt of stations) {
-            if (usedIds.has(otherSt.id)) continue;
+            if (usedIds.has(otherSt.id) || mainHubUrbanClaimedIds.has(otherSt.id)) continue;
             const d = Math.hypot(otherSt.x - curX, otherSt.z - curZ);
             if (d >= stepM * 0.55 && d <= stepM * 1.45) {
               const ang = Math.atan2(otherSt.x - curX, otherSt.z - curZ);
@@ -1218,7 +1363,7 @@ export class UrbanRailPlanner {
 
           if (!snapTarget) {
             for (const w of wardStations) {
-              if (usedIds.has(w.id)) continue;
+              if (usedIds.has(w.id) || countGlobalStopLines(w.id) >= 2) continue;
               const d = Math.hypot(w.x - curX, w.z - curZ);
               if (d < stepM * 0.55 || d > stepM * 1.38) continue;
               const sea = measureSeaProximity(w.x, w.z);
@@ -1238,6 +1383,7 @@ export class UrbanRailPlanner {
           if (snapTarget) {
             if (snapTarget.isMainSt) {
               const ost = snapTarget.stObj;
+              mainHubUrbanClaimedIds.add(ost.id);
               usedIds.add(ost.id);
               arm.push({ id: ost.id, name: ost.name, x: ost.x, z: ost.z, isHub: true, ward: null });
               curX = ost.x;
@@ -1328,8 +1474,9 @@ export class UrbanRailPlanner {
 
       let centerStop;
       if (bestShoreDist <= 780) {
+        centerStop = resolveMainCityAnchor(st, tanA, coastSpec.colorHex, registerWard, true);
         usedCoastIds.add(st.id);
-        centerStop = { id: st.id, name: st.name, x: st.x, z: st.z, isHub: true, ward: null };
+        usedCoastIds.add(centerStop.id);
       } else {
         const anchorWard = registerWard(
           { x: bestShore.x, z: bestShore.z, elevation: bestShore.elevation },
@@ -1422,10 +1569,11 @@ export class UrbanRailPlanner {
         cityLineDrafts.push(coastTrunk);
 
         // If `st` was inland of `centerStop`, link `st` <-> `centerStop` with a 2-4 stop Harbour Connector Branch!
-        if (!centerStop.isHub && centerStop.ward && bestShoreDist > 780 && bestShoreDist <= 2800) {
+        if (!centerStop.isHub && centerStop.ward && countGlobalStopLines(centerStop.id) < 2 && bestShoreDist > 780 && bestShoreDist <= 2800) {
           centerStop.ward.isTransfer = true;
           centerStop.ward.tier = 'subcenter';
-          const connStops = [{ id: st.id, name: st.name, x: st.x, z: st.z, isHub: true, ward: null }];
+          const connOrigin = resolveMainCityAnchor(st, Math.atan2(centerStop.x - st.x, centerStop.z - st.z), '#228be6', registerWard, true);
+          const connStops = [connOrigin];
           const segs = Math.max(2, Math.min(4, Math.round(bestShoreDist / 560)));
           for (let k = 1; k < segs; k++) {
             const t = k / segs;
@@ -1482,7 +1630,9 @@ export class UrbanRailPlanner {
         cityWards,
         railwayLines,
         registerWard,
-        isDryBuildPoint
+        isDryBuildPoint,
+        allCityBundles,
+        stations
       );
 
       for (const draft of cityLineDrafts) {
@@ -1709,7 +1859,9 @@ export class UrbanRailPlanner {
       const tx = anchorA.x + chordDx * t + bowX * arcPush;
       const tz = anchorA.z + chordDz * t + bowZ * arcPush;
 
-      const nearW = cityWards.find(w => !usedIds.has(w.id) && Math.hypot(w.x - tx, w.z - tz) < 380);
+      const nearW = cityWards.find(
+        w => !usedIds.has(w.id) && (!w.isTransfer && !w.isPlazaHub) && Math.hypot(w.x - tx, w.z - tz) < 380
+      );
       if (nearW) {
         nearW.isTransfer = true;
         nearW.tier = 'subcenter';
@@ -1758,9 +1910,56 @@ export class UrbanRailPlanner {
     cityWards,
     railwayLines,
     registerWard,
-    isDryBuildPoint
+    isDryBuildPoint,
+    allCityBundles = [],
+    allMainStations = []
   ) {
-    // 1. Urban/Coastal Line x Urban/Coastal Line crossings
+    const ptSegDist = (px, pz, ax, az, bx, bz) => {
+      const vx = bx - ax;
+      const vz = bz - az;
+      const l2 = vx * vx + vz * vz || 1;
+      const t = Math.max(0, Math.min(1, ((px - ax) * vx + (pz - az) * vz) / l2));
+      return Math.hypot(ax + vx * t - px, az + vz * t - pz);
+    };
+
+    const allDraftsGlobal = [];
+    for (const b of allCityBundles) {
+      for (const d of b.cityLineDrafts) allDraftsGlobal.push(d);
+    }
+    for (const d of cityLineDrafts) {
+      if (!allDraftsGlobal.includes(d)) allDraftsGlobal.push(d);
+    }
+
+    const countLinesNear = (wx, wz, rad = 68) => {
+      let cnt = 0;
+      for (const d of allDraftsGlobal) {
+        let hit = d.stops.some(s => Math.hypot(s.x - wx, s.z - wz) < rad);
+        if (!hit && d.stops.length >= 2) {
+          const lim = d.isLoop ? d.stops.length : d.stops.length - 1;
+          for (let si = 0; si < lim; si++) {
+            const p0 = d.stops[si];
+            const p1 = d.stops[(si + 1) % d.stops.length];
+            if (ptSegDist(wx, wz, p0.x, p0.z, p1.x, p1.z) < rad) {
+              hit = true;
+              break;
+            }
+          }
+        }
+        if (hit) cnt++;
+      }
+      for (const jr of railwayLines) {
+        const stks = jr.stakes || [];
+        for (let k = 0; k < stks.length; k += 2) {
+          if (stks[k].struct !== 'tunnel' && Math.hypot(stks[k].x - wx, stks[k].z - wz) < rad) {
+            cnt++;
+            break;
+          }
+        }
+      }
+      return cnt;
+    };
+
+    // 1. Urban/Coastal Line x Urban/Coastal Line crossings (strictly 2-line grade-separated hubs only)
     for (let a = 0; a < cityLineDrafts.length; a++) {
       for (let b = a + 1; b < cityLineDrafts.length; b++) {
         const dA = cityLineDrafts[a];
@@ -1779,33 +1978,27 @@ export class UrbanRailPlanner {
 
             const hit = segIntersect2D(a0.x, a0.z, a1.x, a1.z, b0.x, b0.z, b1.x, b1.z);
             if (!hit) continue;
-            if (Math.hypot(hit.x - citySt.x, hit.z - citySt.z) < 400) continue;
+            if (Math.hypot(hit.x - citySt.x, hit.z - citySt.z) < 420) continue;
+            if (allMainStations.some(ms => Math.hypot(hit.x - ms.x, hit.z - ms.z) < 420)) continue;
 
-            const nearStopA = [a0, a1].find(s => !s.isHub && Math.hypot(s.x - hit.x, s.z - hit.z) < 340);
-            const nearStopB = [b0, b1].find(s => !s.isHub && Math.hypot(s.x - hit.x, hit.z - s.z) < 340);
+            const nearStopA = [a0, a1].find(s => !s.isHub && Math.hypot(s.x - hit.x, s.z - hit.z) < 300);
+            const nearStopB = [b0, b1].find(s => !s.isHub && Math.hypot(s.x - hit.x, hit.z - s.z) < 300);
 
-            const countLinesAt = (wx, wz, rad = 45) => {
-              let cnt = 0;
-              for (const d of cityLineDrafts) {
-                if (d.stops.some(s => Math.hypot(s.x - wx, s.z - wz) < rad)) cnt++;
-              }
-              return cnt;
-            };
-            if (nearStopA && nearStopA.ward && countLinesAt(nearStopA.x, nearStopA.z) < 2) {
+            if (nearStopA && nearStopA.ward && countLinesNear(nearStopA.x, nearStopA.z, 72) < 2) {
               nearStopA.ward.isTransfer = true;
               nearStopA.ward.tier = 'subcenter';
               if (!dB.stops.some(s => s.id === nearStopA.id) && (!dB.isBranch || dB.stops.length < 6)) {
                 dB.stops.splice(j + 1, 0, { ...nearStopA });
               }
               resolvedPair = true;
-            } else if (nearStopB && nearStopB.ward && countLinesAt(nearStopB.x, nearStopB.z) < 2) {
+            } else if (nearStopB && nearStopB.ward && countLinesNear(nearStopB.x, nearStopB.z, 72) < 2) {
               nearStopB.ward.isTransfer = true;
               nearStopB.ward.tier = 'subcenter';
               if (!dA.stops.some(s => s.id === nearStopB.id) && (!dA.isBranch || dA.stops.length < 6)) {
                 dA.stops.splice(i + 1, 0, { ...nearStopB });
               }
               resolvedPair = true;
-            } else {
+            } else if (countLinesNear(hit.x, hit.z, 78) <= 2 && !cityWards.some(w => Math.hypot(w.x - hit.x, w.z - hit.z) < 175)) {
               const ok = isDryBuildPoint(hit.x, hit.z, citySt.elevation, 185, 62);
               if (ok) {
                 const xferWard = registerWard(
@@ -1833,7 +2026,7 @@ export class UrbanRailPlanner {
       }
     }
 
-    // 2. Urban/Coastal Line x Intercity JR Railway crossings -> Outer JR + Metro/Coastal Transfer Hubs!
+    // 2. Urban/Coastal Line x Intercity JR Railway crossings -> Outer 2-Line Transfer Hubs (1 JR + 1 Urban max)
     for (const draft of cityLineDrafts) {
       if (draft.isBranch && draft.stops.length >= 6) continue;
       for (const jrLine of railwayLines) {
@@ -1853,9 +2046,19 @@ export class UrbanRailPlanner {
             const s1 = stakes[k + 1];
             if (s0.struct !== 'ground' && s0.struct !== 'bridge') continue;
             if (Math.hypot(s0.x - citySt.x, s0.z - citySt.z) < 760) continue;
+            if (allMainStations.some(ms => Math.hypot(s0.x - ms.x, s0.z - ms.z) < 760)) continue;
 
             const hit = segIntersect2D(u0.x, u0.z, u1.x, u1.z, s0.x, s0.z, s1.x, s1.z);
             if (!hit) continue;
+
+            // If an existing JR transfer stop already sits within 420m, it already serves 2 lines (JR + 1 urban):
+            // do NOT pile a 3rd line onto that stop; let this urban line cross on its own staggered viaduct!
+            const existingJrStop = jrLine.commuterStops.find(cs => Math.hypot(cs.x - hit.x, cs.z - hit.z) < 420);
+            if (existingJrStop) {
+              addedJrXfer = true;
+              break;
+            }
+            if (countLinesNear(hit.x, hit.z, 78) > 2) break;
 
             const ok = isDryBuildPoint(hit.x, hit.z, citySt.elevation, 185, 62);
             if (!ok) break;
@@ -1863,25 +2066,14 @@ export class UrbanRailPlanner {
             const hitDistM = s0.distM + (s1.distM - s0.distM) * hit.u;
             const jrAngle = Math.atan2(s0.tx, s0.tz);
 
-            const existingJrStop = jrLine.commuterStops.find(cs => Math.hypot(cs.x - hit.x, cs.z - hit.z) < 400);
-            if (existingJrStop) {
-              existingJrStop.isTransfer = true;
-              if (!draft.stops.some(s => s.id === existingJrStop.id)) {
-                draft.stops.splice(i + 1, 0, {
-                  id: existingJrStop.id,
-                  name: existingJrStop.name,
-                  x: existingJrStop.x,
-                  z: existingJrStop.z,
-                  isHub: false,
-                  ward: existingJrStop
-                });
-              }
-              addedJrXfer = true;
-              break;
-            }
-
             const snapStop = [u0, u1].find(
-              s => !s.isHub && s.ward && !s.ward.isTransfer && Math.hypot(s.x - hit.x, s.z - hit.z) < 250
+              s =>
+                !s.isHub &&
+                s.ward &&
+                !s.ward.isTransfer &&
+                !s.ward.isPlazaHub &&
+                Math.hypot(s.x - hit.x, s.z - hit.z) < 220 &&
+                countLinesNear(s.x, s.z, 72) <= 2
             );
             let xferWard;
             if (snapStop) {
@@ -1890,7 +2082,7 @@ export class UrbanRailPlanner {
               xferWard.z = hit.z;
               snapStop.x = hit.x;
               snapStop.z = hit.z;
-            } else {
+            } else if (!cityWards.some(w => Math.hypot(w.x - hit.x, w.z - hit.z) < 175)) {
               xferWard = registerWard(
                 { x: hit.x, z: hit.z, elevation: Math.round(ok.h) },
                 'subcenter',
@@ -1905,6 +2097,8 @@ export class UrbanRailPlanner {
                 isHub: false,
                 ward: xferWard
               });
+            } else {
+              break;
             }
 
             xferWard.tier = 'subcenter';
@@ -1930,6 +2124,7 @@ export class UrbanRailPlanner {
     const isCoastal = Boolean(draft.isCoastal || spec.code === 'coastal_rail');
     let deepSeaCount = 0;
 
+    // 100% open-air above-ground sightseeing elevation for ALL urban/coastal/tram lines (ZERO underground tunnels)
     for (let i = 0; i < stakes.length; i++) {
       const h = this.terrain.sampleElevationWorld(stakes[i].x, stakes[i].z);
       const rf = this.terrain.sampleRiverWorld(stakes[i].x, stakes[i].z);
@@ -1937,25 +2132,17 @@ export class UrbanRailPlanner {
       if (h < -12) deepSeaCount++;
 
       if (isLoopViaduct) {
-        // Elevated Japanese urban loop viaduct (+6.2m above streets & rivers)
         stakes[i].designY = Math.max(8.5, (h < 0 ? 5.0 : h) + 6.2);
-        stakes[i].struct = 'bridge';
       } else if (isCoastal) {
         stakes[i].designY = h < 0.2 ? 9.5 : rf > 0.34 ? h + 6.4 : Math.max(6.2, h + 6.0);
-        stakes[i].struct = 'bridge';
       } else {
-        const isHillTunnel = h > cityStation.elevation + 68;
-        stakes[i].designY =
-          h < 0.2 ? 8.2 :
-          rf > 0.34 ? h + 6.2 :
-          isHillTunnel ? cityStation.elevation + 54 :
-          Math.max(6.2, h + 6.0);
-        stakes[i].struct = isHillTunnel ? 'tunnel' : 'bridge';
+        stakes[i].designY = h < 0.2 ? 8.2 : rf > 0.34 ? h + 6.2 : Math.max(6.2, h + 6.0);
       }
+      stakes[i].struct = 'bridge';
     }
     if (deepSeaCount > Math.max(4, stakes.length * 0.16)) return null;
 
-    // Smooth vertical profile across 5 passes so 3D urban trains glide without vertical kinks
+    // Smooth vertical profile across 5 passes while strictly keeping >= +5.6m above-ground viaduct clearance
     const nSt = stakes.length;
     for (let pass = 0; pass < 5; pass++) {
       const nextY = new Float32Array(nSt);
@@ -1967,10 +2154,8 @@ export class UrbanRailPlanner {
         const iPrev = isLoop ? (i - 1 + nSt - 1) % (nSt - 1) : i - 1;
         const iNext = isLoop ? (i + 1) % (nSt - 1) : i + 1;
         let avg = (stakes[iPrev].designY + stakes[i].designY * 2 + stakes[iNext].designY) * 0.25;
-        if (stakes[i].struct !== 'tunnel') {
-          const minClear = isLoopViaduct ? Math.max(7.8, stakes[i].terrainY + 5.2) : Math.max(2.0, stakes[i].terrainY + 0.55);
-          avg = Math.max(minClear, avg);
-        }
+        const minClear = isLoopViaduct ? Math.max(7.8, stakes[i].terrainY + 5.6) : Math.max(6.0, stakes[i].terrainY + 5.6);
+        avg = Math.max(minClear, avg);
         nextY[i] = avg;
       }
       if (isLoop) nextY[nSt - 1] = nextY[0];

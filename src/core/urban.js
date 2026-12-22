@@ -579,12 +579,10 @@ export class UrbanWorldGenerator {
     if (urbanRailData && urbanRailData.urbanLines) {
       for (const uLine of urbanRailData.urbanLines) {
         const code = uLine.spec.code;
-        // Underground Tier L-1 subways (-13..-29m) have ZERO surface footprint — never carve invisible surface road barriers!
-        if (code === 'urban_metro') continue;
         const isSingle = (uLine.trackCount || 2) < 2;
         const rowHalfM =
           code === 'urban_loop' ? 9.5 :
-          code === 'coastal_rail' ? (isSingle ? 8.0 : 9.5) :
+          code === 'coastal_rail' || code === 'urban_metro' ? (isSingle ? 8.0 : 9.5) :
           (isSingle ? 7.0 : 8.2); // urban_tram
         const stakes = uLine.stakes;
         for (let i = 0; i < stakes.length - 1; i++) {
@@ -965,7 +963,7 @@ export class UrbanWorldGenerator {
         const servesExplicitly = Boolean(uLine.stops?.some((s) => s.id === id));
         const hit = closestOnStakes(uLine.stakes, false);
         if (hit.bestI < 0 || (!servesExplicitly && hit.bestD > 18)) continue;
-        if (hit.bestD > 28) continue;
+        if (hit.bestD > (servesExplicitly ? 58 : 28)) continue;
 
         matchedLineCount++;
         const code = uLine.spec?.code || 'urban_metro';
@@ -1049,7 +1047,7 @@ export class UrbanWorldGenerator {
         }
       }
 
-      const isSubwayEntrance = !isMain && rawArms.length === 0 && tier !== 'tram_stop';
+      const isSubwayEntrance = false;
       if (isSubwayEntrance) {
         // Pure underground subway station: build a compact modern metro entrance pavilion
         // instead of a giant 58m empty glass train hall with no surface tracks!
