@@ -1290,9 +1290,37 @@ export class RailwayScene {
     }
   }
 
-  followTrain(trainId, mode = null) {
+  focusStation(stEntry) {
+    if (!stEntry) {
+      this.focusedStationId = null;
+      this.followTrain(null);
+      return;
+    }
+    this.followTrain(null, null, { keepStationHud: true });
+    this.focusedStationId = stEntry.id;
+    const ux = stEntry.x * WORLD_SCALE;
+    const uz = stEntry.z * WORLD_SCALE;
+    const terrY = Math.max(0, this._sampleTerrainMeshY(ux, uz));
+    const relM = Number.isFinite(stEntry.railRelElevM) ? stEntry.railRelElevM : 6.0;
+    const deckY = terrY + Math.max(0, relM) * ELEV_SCALE;
+
+    this._ensureImmediateDetailAroundPoint(ux, uz);
+    this.desiredTarget.x = ux;
+    this.desiredTarget.y = deckY;
+    this.desiredTarget.z = uz;
+    const closeDist = stEntry.isMain ? 1.85 : stEntry.isTransfer ? 1.32 : 1.02;
+    this.desiredDistance = Math.max(this.minDistance, Math.min(this.maxDistance, closeDist));
+    if (this.desiredPitch > 48 * DEG2RAD || this.desiredPitch < 18 * DEG2RAD) {
+      this.desiredPitch = 34 * DEG2RAD;
+    }
+  }
+
+  followTrain(trainId, mode = null, opts = {}) {
     const prevId = this.followedTrainId;
     this.followedTrainId = trainId;
+    if (trainId || !opts.keepStationHud) {
+      this.focusedStationId = null;
+    }
 
     if (mode === 'track' || mode === 'ride') {
       this.followMode = mode;
@@ -1346,7 +1374,7 @@ export class RailwayScene {
     this._syncFollowedTrainDetail();
 
     if (this.callbacks.onSelectTrain) {
-      this.callbacks.onSelectTrain(found, this.followMode, this.rideSeat);
+      this.callbacks.onSelectTrain(found, this.followMode, this.rideSeat, opts);
     }
   }
 
@@ -10380,9 +10408,18 @@ export class RailwayScene {
     });
 
     window.addEventListener('keydown', e => {
-      if (e.key === 'Escape' && this.followedTrainId) {
-        this.followTrain(null);
+      if (e.key === 'Escape' && (this.followedTrainId || this.focusedStationId)) {
+        if (this.callbacks.onExitHud) this.callbacks.onExitHud();
+        else this.followTrain(null);
         return;
+      }
+      if ((this.followedTrainId || this.focusedStationId) && (e.code === 'BracketLeft' || e.code === 'BracketRight')) {
+        const activeTag = document.activeElement?.tagName;
+        if (activeTag !== 'INPUT' && activeTag !== 'TEXTAREA') {
+          e.preventDefault();
+          this.callbacks.onStepStation?.(e.code === 'BracketLeft' ? -1 : 1);
+          return;
+        }
       }
       const tag = document.activeElement?.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;

@@ -1055,6 +1055,118 @@ input[type="range"] {
   background: #182229;
 }
 
+.station-locator-hero-btn {
+  border: 1px solid #1f5c68;
+  background: #236d7a;
+  color: #f6fbfc;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 6px 11px;
+  border-radius: 4px;
+  cursor: pointer;
+  box-shadow: 0 2px 6px rgba(27, 94, 107, 0.25);
+  white-space: nowrap;
+}
+
+.station-locator-hero-btn:hover {
+  background: #1b5863;
+}
+
+.station-locator-hero-btn.is-locating {
+  background: #24313a;
+  border-color: #f2b705;
+  color: #ffe38f;
+}
+
+.hud-train-no.cls-st-main {
+  background: #c93829;
+}
+.hud-train-no.cls-st-transfer {
+  background: #237480;
+}
+.hud-train-no.cls-st-town {
+  background: #2e6b56;
+}
+.hud-train-no.cls-st-ward {
+  background: #5b4b7a;
+}
+
+.hud-next-stop.is-clickable {
+  cursor: pointer;
+  border-radius: 4px;
+  transition: background 0.14s ease;
+}
+.hud-next-stop.is-clickable:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.hud-station-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(13, 20, 27, 0.62);
+}
+
+.hud-station-filters {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.hud-station-filters .pill-btn {
+  color: #cfdbe3;
+  border-color: rgba(255, 255, 255, 0.2);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  padding: 2px 7px;
+  white-space: nowrap;
+}
+
+.hud-station-filters .pill-btn.active {
+  background: #27a3ad;
+  color: #ffffff;
+  border-color: #3cc0cb;
+  font-weight: 700;
+}
+
+.hud-station-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: flex-end;
+  padding-left: 10px;
+  border-left: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.hud-station-actions .pill-btn {
+  color: #f6f2e8;
+  border-color: rgba(255, 255, 255, 0.26);
+  font-family: var(--font-sans);
+  padding: 3px 8px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.hud-station-select {
+  min-width: 170px;
+}
+
+.hud-station-actions .hud-catch-train-btn {
+  background: rgba(39, 163, 173, 0.24);
+  border-color: rgba(94, 219, 228, 0.58);
+  color: #d9fbff;
+}
+
+.hud-station-actions .hud-catch-train-btn:hover {
+  background: rgba(39, 163, 173, 0.42);
+}
+
 .train-follow-hud {
   position: absolute;
   top: 76px;

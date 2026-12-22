@@ -38,7 +38,8 @@
 
       <!-- 3D Google Earth Layer, Tilt, Zoom & Train Tracking Mode Toggle -->
       <div class="view-controls">
-        <button class="follow-hero-btn" id="btn-follow-random" title="进入或退出列车追踪模式（进入后可在顶部子菜单切换车次与空中/车内视角）">🚁 追踪列车</button>
+        <button class="follow-hero-btn" id="btn-follow-random" title="进入或退出列车追踪模式（进入后可在顶部子菜单切换车次、站点与空中/车内视角）">🚁 追踪列车</button>
+        <button class="station-locator-hero-btn" id="btn-station-locator" title="打开站点定位器：在全网主城枢纽、多线换乘站与沿途站间连续切换巡览">📍 站点定位</button>
         <div class="segmented-toggle" id="contour-mode-toggle">
           <button class="seg-btn active" data-contours="on">地形等高线</button>
           <button class="seg-btn" data-contours="off">纯净底图</button>
@@ -78,9 +79,10 @@
       </div>
 
       <div class="hud-row hud-controls-row">
-        <div class="hud-mode-group" title="切换空中直升机追踪 / 车厢内游览视角">
+        <div class="hud-mode-group" title="切换空中追踪 / 车厢内游览 / 站点定点巡览">
           <button class="pill-btn hud-mode-btn active" id="btn-hud-mode-track">🚁 空中追踪</button>
           <button class="pill-btn hud-mode-btn" id="btn-hud-mode-ride">🪟 车内游览</button>
+          <button class="pill-btn hud-mode-btn" id="btn-hud-mode-station" title="切换至站点定点观察模式，可连续切换上下站">📍 站点巡览</button>
         </div>
         <div class="hud-actions">
           <button class="pill-btn hud-sound-btn active" id="btn-hud-sound" title="开关车内轮轨滚动声与阿尔斯通 ONIX VVVF 牵引电机音">
@@ -90,6 +92,22 @@
           <select class="hud-train-select" id="hud-train-select" title="按速度等级和车种选择要追踪的列车"></select>
           <button class="pill-btn" id="btn-next-train">换乘下一列</button>
           <button class="pill-btn hud-exit-btn" id="btn-exit-follow">退出 (ESC)</button>
+        </div>
+      </div>
+
+      <div class="hud-row hud-station-row" id="hud-station-row">
+        <div class="hud-station-filters" id="hud-station-filters" title="筛选站点定位范围">
+          <span class="hud-seat-label">站点定位</span>
+          <button type="button" class="pill-btn hud-st-scope-btn active" data-st-scope="all">全部</button>
+          <button type="button" class="pill-btn hud-st-scope-btn" data-st-scope="main">主城枢纽</button>
+          <button type="button" class="pill-btn hud-st-scope-btn" data-st-scope="transfer">多线换乘</button>
+          <button type="button" class="pill-btn hud-st-scope-btn" data-st-scope="route">本线沿途</button>
+        </div>
+        <div class="hud-station-actions">
+          <button type="button" class="pill-btn" id="btn-prev-station" title="定位至上一站 (快捷键 [ )">◀ 上一站</button>
+          <select class="hud-train-select hud-station-select" id="hud-station-select" title="选择任意站点立即飞抵近景观察站厅与交汇轨道"></select>
+          <button type="button" class="pill-btn" id="btn-next-station" title="定位至下一站 (快捷键 ] )">下一站 ▶</button>
+          <button type="button" class="pill-btn hud-catch-train-btn" id="btn-station-catch-train" title="锁定追踪该站正在停靠或最接近的列车">🚁 追本站车</button>
         </div>
       </div>
 
