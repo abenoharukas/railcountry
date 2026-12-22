@@ -12,6 +12,7 @@ import { createRNG } from './noise.js';
 import { createForestField } from './vegetation.js';
 import { PlanarRoadGraph, segToSegDist } from './roadGraph.js';
 import { computeLinePassingZones, PASSING_TURNOUT_HALF_M } from './trains.js';
+import { planarizeRoadSegments } from '../scene/roadNetworkMesh.js';
 
 function buildConvexPlazaPolygon(cx, cz, rawPoints) {
   // Deduplicate input points within 5m
@@ -46,16 +47,16 @@ function buildConvexPlazaPolygon(cx, cz, rawPoints) {
   upper.pop();
   let hull = lower.concat(upper);
 
-  // Merge any tiny hull edge (< 10m) so every polygon side is a clean straight street
+  // Merge any short hull bevel (< 22m) so every polygon side is a full straight boulevard (zero micro-chords!)
   if (hull.length > 4) {
     const cleaned = [];
     for (let i = 0; i < hull.length; i++) {
       const cur = hull[i];
-      if (cleaned.length === 0 || Math.hypot(cur.x - cleaned[cleaned.length - 1].x, cur.z - cleaned[cleaned.length - 1].z) >= 10.0) {
+      if (cleaned.length === 0 || Math.hypot(cur.x - cleaned[cleaned.length - 1].x, cur.z - cleaned[cleaned.length - 1].z) >= 22.0) {
         cleaned.push(cur);
       }
     }
-    if (cleaned.length >= 4 && Math.hypot(cleaned[0].x - cleaned[cleaned.length - 1].x, cleaned[0].z - cleaned[cleaned.length - 1].z) < 10.0) {
+    if (cleaned.length >= 4 && Math.hypot(cleaned[0].x - cleaned[cleaned.length - 1].x, cleaned[0].z - cleaned[cleaned.length - 1].z) < 22.0) {
       cleaned.pop();
     }
     if (cleaned.length >= 3) hull = cleaned;
@@ -103,6 +104,55 @@ function pointToSegDistSq(px, pz, x0, z0, x1, z1) {
   const rx = px - (x0 + dx * t);
   const rz = pz - (z0 + dz * t);
   return rx * rx + rz * rz;
+}
+
+/**
+ * Exact 2D Euclidean distance from an oriented rectangle (bx, bz, halfW along sin/cos(angle), halfD across)
+ * to line segment (x0, z0) -> (x1, z1). Guarantees buildings NEVER encroach onto sidewalks or corners!
+ */
+function obbToSegDist(bx, bz, halfW, halfD, sa, ca, x0, z0, x1, z1) {
+  const dx0 = x0 - bx, dz0 = z0 - bz;
+  const dx1 = x1 - bx, dz1 = z1 - bz;
+  const u0 = dx0 * sa + dz0 * ca, v0 = -dx0 * ca + dz0 * sa;
+  const u1 = dx1 * sa + dz1 * ca, v1 = -dx1 * ca + dz1 * sa;
+
+  // Liang-Barsky segment-vs-AABB intersection check
+  const du = u1 - u0, dv = v1 - v0;
+  let tMin = 0, tMax = 1;
+  const clip1D = (p, q) => {
+    if (Math.abs(p) < 1e-9) return q >= 0;
+    const r = q / p;
+    if (p < 0) {
+      if (r > tMax) return false;
+      if (r > tMin) tMin = r;
+    } else {
+      if (r < tMin) return false;
+      if (r < tMax) tMax = r;
+    }
+    return true;
+  };
+  if (
+    clip1D(-du, u0 + halfW) &&
+    clip1D(du, halfW - u0) &&
+    clip1D(-dv, v0 + halfD) &&
+    clip1D(dv, halfD - v0)
+  ) {
+    return 0;
+  }
+
+  const ptBoxSq = (u, v) => {
+    const eu = Math.max(0, Math.abs(u) - halfW);
+    const ev = Math.max(0, Math.abs(v) - halfD);
+    return eu * eu + ev * ev;
+  };
+  let bestSq = Math.min(ptBoxSq(u0, v0), ptBoxSq(u1, v1));
+  for (const cu of [-halfW, halfW]) {
+    for (const cv of [-halfD, halfD]) {
+      const d2 = pointToSegDistSq(cu, cv, u0, v0, u1, v1);
+      if (d2 < bestSq) bestSq = d2;
+    }
+  }
+  return Math.sqrt(bestSq);
 }
 
 function isInsideConvexPlaza(px, pz, plaza, shrinkM = 0) {
@@ -1357,7 +1407,7 @@ export class UrbanWorldGenerator {
         const maxX = Math.max(a.x, b.x);
         const minZ = Math.min(a.z, b.z);
         const maxZ = Math.max(a.z, b.z);
-        allHwySegs.push({ x0: a.x, z0: a.z, x1: b.x, z1: b.z, minX, maxX, minZ, maxZ });
+        allHwySegs.push({ x0: a.x, z0: a.z, x1: b.x, z1: b.z, minX, maxX, minZ, maxZ, isBridge: Boolean(a.isBridge && b.isBridge) });
 
         const c0 = Math.floor((minX - 32) / hwyCellM);
         const c1 = Math.floor((maxX + 32) / hwyCellM);
@@ -1783,9 +1833,68 @@ export class UrbanWorldGenerator {
         }
       }
 
+      // Project hull points onto station's corridor frame (ax, px) so single-corridor stations get
+      // a crisp 4-sided orthogonal boulevard rectangle (zero chamfered micro-bevels!), and all stations
+      // expose exact loopBounds for 100% aligned arterial & local block lattices!
+      const axX = Math.sin(nd.angle);
+      const axZ = Math.cos(nd.angle);
+      const pxX = -axZ;
+      const pxZ = axX;
+      const isSingleAxisStation = railRays.every((ga) => Math.abs(Math.sin(ga - nd.angle)) < 0.22);
+      if (isSingleAxisStation && hullInput.length >= 4) {
+        let minU = -24, maxU = 24, minV = -flankGateW, maxV = flankGateW;
+        for (let hi = 0; hi < hullInput.length; hi++) {
+          const dx = hullInput[hi].x - nd.x;
+          const dz = hullInput[hi].z - nd.z;
+          const u = dx * axX + dz * axZ;
+          const v = dx * pxX + dz * pxZ;
+          if (u < minU) minU = u;
+          if (u > maxU) maxU = u;
+          if (v < minV) minV = v;
+          if (v > maxV) maxV = v;
+        }
+        for (let expand = 0; expand < 3; expand++) {
+          const rectPts = [
+            { x: nd.x + axX * minU + pxX * minV, z: nd.z + axZ * minU + pxZ * minV },
+            { x: nd.x + axX * minU + pxX * maxV, z: nd.z + axZ * minU + pxZ * maxV },
+            { x: nd.x + axX * maxU + pxX * maxV, z: nd.z + axZ * maxU + pxZ * maxV },
+            { x: nd.x + axX * maxU + pxX * minV, z: nd.z + axZ * maxU + pxZ * minV }
+          ];
+          if (rectPts.every((p) => isPointClearOfRails(p.x, p.z, 6.8) && isPointClearOfHighways(p.x, p.z, 13.0))) {
+            hullInput.length = 0;
+            hullInput.push(...rectPts);
+            break;
+          }
+          minV -= 4.5;
+          maxV += 4.5;
+        }
+      }
+
       const plaza = buildConvexPlazaPolygon(nd.x, nd.z, hullInput);
       if (!plaza) continue;
       plaza.stationId = nd.id;
+
+      let bMinU = -24, bMaxU = 24, bMinV = -flankGateW, bMaxV = flankGateW;
+      for (let vi = 0; vi < plaza.vertices.length; vi++) {
+        const dx = plaza.vertices[vi].x - nd.x;
+        const dz = plaza.vertices[vi].z - nd.z;
+        const u = dx * axX + dz * axZ;
+        const v = dx * pxX + dz * pxZ;
+        if (u < bMinU) bMinU = u;
+        if (u > bMaxU) bMaxU = u;
+        if (v < bMinV) bMinV = v;
+        if (v > bMaxV) bMaxV = v;
+      }
+      nd.loopBounds = {
+        axX,
+        axZ,
+        pxX,
+        pxZ,
+        uNeg: Math.max(22, -bMinU),
+        uPos: Math.max(22, bMaxU),
+        vNeg: Math.max(flankGateW, -bMinV),
+        vPos: Math.max(flankGateW, bMaxV)
+      };
 
       // Guarantee 100% closed polygon ring on dry land (never reject own station_loop side against own box!)
       const verts = plaza.vertices;
@@ -1815,8 +1924,8 @@ export class UrbanWorldGenerator {
           isArterial: true,
           kind: 'station_loop',
           stationId: nd.id,
-          snapEndRadiusM: 7.5,
-          minLenM: 5.5,
+          snapEndRadiusM: 6.5,
+          minLenM: 8.0,
           nodeMeta: { isPlazaLoop: true, stationId: nd.id },
           isSubSegAllowed: (ax, az, bx, bz) =>
             isPointClearOfHighways((ax + bx) * 0.5, (az + bz) * 0.5, 10.5)
@@ -2211,126 +2320,172 @@ export class UrbanWorldGenerator {
       return rCross;
     };
 
-    // Only build primary arterial ring boulevards & radial avenues around cities, subcenters & major commuter towns!
+    // Precompute unified corridor-aligned (u, v) street lattice per active station node so macro arterial
+    // boulevards & per-chunk local block streets share ONE 100% aligned coordinate grid anchored at station_loop!
+    const STEP_V_M = 64;
+    const STEP_U_M = 96;
+    const belongsToDistrictNode = (nd, wx, wz) => {
+      const tod = evaluateTodAtPoint(wx, wz);
+      if (!tod) return false;
+      return tod.node.id === nd.id || tod.node.sharedPlazaId === nd.id;
+    };
+
     for (let ni = 0; ni < activePlazaNodes.length; ni++) {
       const nd = activePlazaNodes[ni];
-      const isMain = nd.nodeType === 'main_city';
-      const isSub = nd.nodeType === 'subcenter';
-      const isTown = nd.nodeType === 'commuter_town';
-      if (!isMain && !isSub && !isTown && nd.coreR < 110) continue;
+      const rB = nd.boundCatchR || nd.catchR;
+      const axX = Math.sin(nd.angle);
+      const axZ = Math.cos(nd.angle);
+      const pxX = -axZ;
+      const pxZ = axX;
+      const lb = nd.loopBounds || { axX, axZ, pxX, pxZ, uNeg: 40, uPos: 40, vNeg: 18, vPos: 18 };
 
-      const plaza = nd.plazaPoly;
-      const poly = nd.districtPoly;
-      const uVerts = poly.vertices;
-      const M = uVerts.length;
-      const refElev = nd.elevation + 65;
-
-      // 1-2 wide arterial boulevard rings defining urban superblocks (no 56m micro-alley rings at startup!)
-      const ringLevels = [];
-      const r0 = Math.min(nd.catchR * 0.86, Math.max(plaza.rBound + 75, nd.coreR > 0 ? nd.coreR : 185));
-      if (r0 <= nd.catchR * 0.92) ringLevels.push(r0);
-      if (isMain && nd.catchR >= 560) {
-        const r1 = Math.min(nd.catchR * 0.88, r0 + 280);
-        if (r1 - r0 >= 165) ringLevels.push(r1);
+      const uList = [-lb.uNeg, lb.uPos];
+      const artUList = [-lb.uNeg, lb.uPos];
+      const innerSpan = lb.uPos + lb.uNeg;
+      const innerDivs = Math.max(1, Math.round(innerSpan / STEP_U_M));
+      for (let d = 1; d < innerDivs; d++) {
+        uList.push(-lb.uNeg + (innerSpan * d) / innerDivs);
       }
-      if (ringLevels.length === 0) continue;
+      for (let k = 1; lb.uPos + k * STEP_U_M <= rB + 20; k++) {
+        const uVal = lb.uPos + k * STEP_U_M;
+        uList.push(uVal);
+        if (k % 2 === 0) artUList.push(uVal);
+      }
+      for (let k = 1; lb.uNeg + k * STEP_U_M <= rB + 20; k++) {
+        const uVal = -(lb.uNeg + k * STEP_U_M);
+        uList.push(uVal);
+        if (k % 2 === 0) artUList.push(uVal);
+      }
+      uList.sort((a, b) => a - b);
 
-      const V = Array.from({ length: ringLevels.length }, () => new Array(M));
-      for (let di = 0; di < ringLevels.length; di++) {
-        const R = ringLevels[di];
-        const vorCaps = new Float32Array(M);
-        const effRs = new Float32Array(M);
-        const clampedFlags = new Uint8Array(M);
-        for (let k = 0; k < M; k++) {
-          const uv = uVerts[k];
-          const rawR = R * uv.rad;
-          const vorCap = maxVoronoiRayReach(nd, uv.ux, uv.uz, rawR);
-          vorCaps[k] = vorCap;
-          clampedFlags[k] = rawR > vorCap + 18 ? 1 : 0;
-          effRs[k] = clampedFlags[k] ? vorCap + 16 : rawR;
-        }
-        const tmpR = new Float32Array(M);
-        for (let pass = 0; pass < 2; pass++) {
-          for (let k = 0; k < M; k++) {
-            const prevR = effRs[(k - 1 + M) % M];
-            const nextR = effRs[(k + 1) % M];
-            tmpR[k] = Math.min(vorCaps[k] + 16, 0.22 * prevR + 0.56 * effRs[k] + 0.22 * nextR);
+      const vPosList = [];
+      const vNegList = [];
+      for (let m = 0; lb.vPos + m * STEP_V_M <= rB + 20; m++) vPosList.push(lb.vPos + m * STEP_V_M);
+      for (let m = 0; lb.vNeg + m * STEP_V_M <= rB + 20; m++) vNegList.push(-(lb.vNeg + m * STEP_V_M));
+
+      const hasMacroGrid = Boolean(
+        nd.nodeType === 'main_city' ||
+        nd.nodeType === 'subcenter' ||
+        nd.nodeType === 'commuter_town' ||
+        nd.coreR >= 100
+      );
+      const artMSet = new Set();
+      if (hasMacroGrid) {
+        artMSet.add(2);
+        if (nd.nodeType === 'main_city' && nd.catchR >= 520) artMSet.add(4);
+      }
+      nd._gridSpec = {
+        axX,
+        axZ,
+        pxX,
+        pxZ,
+        uList,
+        artUSet: new Set(artUList.map((v) => Math.round(v * 10))),
+        vPosList,
+        vNegList,
+        artMSet,
+        hasMacroGrid
+      };
+    }
+
+    // 8. Build Coherent Corridor-Aligned Arterial Superblock Boulevards & Cross-Avenues (ZERO crooked polygon-vs-grid clashes!)
+    for (let ni = 0; ni < activePlazaNodes.length; ni++) {
+      const nd = activePlazaNodes[ni];
+      const gs = nd._gridSpec;
+      if (!gs || !gs.hasMacroGrid) continue;
+      const refElev = nd.elevation + 72;
+      const { axX, axZ, pxX, pxZ, uList, artUSet, vPosList, vNegList, artMSet } = gs;
+
+      // 8a. Parallel Arterial Boulevards (m = 2, 4 parallel to railway corridor)
+      for (const vArr of [vPosList, vNegList]) {
+        for (const m of artMSet) {
+          if (m >= vArr.length) continue;
+          const vOff = vArr[m];
+          for (let j = 0; j < uList.length - 1; j++) {
+            const u0 = uList[j];
+            const u1 = uList[j + 1];
+            const x0 = nd.x + axX * u0 + pxX * vOff;
+            const z0 = nd.z + axZ * u0 + pxZ * vOff;
+            const x1 = nd.x + axX * u1 + pxX * vOff;
+            const z1 = nd.z + axZ * u1 + pxZ * vOff;
+            const mx = (x0 + x1) * 0.5;
+            const mz = (z0 + z1) * 0.5;
+            if (!belongsToDistrictNode(nd, mx, mz)) continue;
+            roadGraph.addSegment(x0, z0, x1, z1, {
+              isArterial: true,
+              kind: 'block_chord',
+              stationId: nd.id,
+              stopAtFirstHit: false,
+              snapEndRadiusM: 10.0,
+              allowLateralSnap: false,
+              minLenM: 12.0,
+              isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, true, refElev)
+            });
           }
-          effRs.set(tmpR);
-        }
-        for (let k = 0; k < M; k++) {
-          const uv = uVerts[k];
-          const effR = effRs[k];
-          const nudged = nudgePointClearOfInfra(nd.x + uv.ux * effR, nd.z + uv.uz * effR, nd.x, nd.z);
-          V[di][k] = {
-            x: nudged.x,
-            z: nudged.z,
-            eucR: effR,
-            clamped: clampedFlags[k] === 1
-          };
         }
       }
 
-      // 8a. Primary Arterial Boulevard Rings
-      for (let di = 0; di < ringLevels.length; di++) {
-        for (let k = 0; k < M; k++) {
-          const kn = (k + 1) % M;
-          if (di > 0 && V[di - 1][k].clamped && V[di - 1][kn].clamped) continue;
-          const pA = V[di][k];
-          const pB = V[di][kn];
-          const facetLen = Math.hypot(pB.x - pA.x, pB.z - pA.z);
-          const subCount = facetLen > 280 ? 2 : 1;
-          let prev = pA;
-          for (let s = 1; s <= subCount; s++) {
-            const u = s / subCount;
-            const cur = s === subCount
-              ? pB
-              : nudgePointClearOfInfra(pA.x + (pB.x - pA.x) * u, pA.z + (pB.z - pA.z) * u, nd.x, nd.z);
-            connectRingEdgeAcrossInfra(prev, cur, nd.id, refElev);
-            prev = cur;
+      // 8b. Perpendicular Arterial Cross-Avenues (shooting DEAD STRAIGHT at 90° from station_loop corners & every 2*STEP_U_M!)
+      for (let j = 0; j < uList.length; j++) {
+        const uOff = uList[j];
+        if (!artUSet.has(Math.round(uOff * 10))) continue;
+
+        // Cross underneath elevated viaduct / across ground track corridor when outside station plaza
+        if (vNegList.length > 0 && vPosList.length > 0) {
+          const cX0 = nd.x + axX * uOff + pxX * vNegList[0];
+          const cZ0 = nd.z + axZ * uOff + pxZ * vNegList[0];
+          const cX1 = nd.x + axX * uOff + pxX * vPosList[0];
+          const cZ1 = nd.z + axZ * uOff + pxZ * vPosList[0];
+          const cmx = (cX0 + cX1) * 0.5;
+          const cmz = (cZ0 + cZ1) * 0.5;
+          if (!isInsideAnyPlaza(cmx, cmz, 2.0) && belongsToDistrictNode(nd, cmx, cmz)) {
+            roadGraph.addSegment(cX0, cZ0, cX1, cZ1, {
+              isArterial: true,
+              kind: 'corridor_cross',
+              stationId: nd.id,
+              stopAtFirstHit: false,
+              snapEndRadiusM: 10.0,
+              allowLateralSnap: false,
+              minLenM: 14.0,
+              isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, true, refElev)
+            });
           }
         }
-      }
 
-      // 8b. Primary Arterial Radial Avenues (4-8 clean avenues per city/subcenter)
-      const railRays = poly.rays;
-      for (let k = 0; k < M; k++) {
-        if (!isMain && k % 2 !== 0) continue;
-        const uv = uVerts[k];
-        let minRailDiff = Math.PI;
-        for (let ri = 0; ri < railRays.length; ri++) {
-          const diff = Math.abs(Math.atan2(Math.sin(uv.ang - railRays[ri]), Math.cos(uv.ang - railRays[ri])));
-          if (diff < minRailDiff) minRailDiff = diff;
-        }
-        if (minRailDiff < 0.24) continue;
-
-        const plazaExitPt = rayExitOnConvexPlaza(nd.x, nd.z, uv.ux, uv.uz, plaza);
-        let prevPt = plazaExitPt;
-        for (let di = 0; di < ringLevels.length; di++) {
-          if (di > 0 && V[di - 1][k].clamped) break;
-          const cur = V[di][k];
-          const res = roadGraph.addSegment(prevPt.x, prevPt.z, cur.x, cur.z, {
-            isArterial: true,
-            kind: 'spoke',
-            stationId: nd.id,
-            stopAtFirstHit: false,
-            snapEndRadiusM: 15.0,
-            minLenM: 10.0,
-            isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, true, refElev)
-          });
-          prevPt = res.added ? { x: res.endX, z: res.endZ } : { x: cur.x, z: cur.z };
+        for (const vArr of [vPosList, vNegList]) {
+          for (let m = 0; m < vArr.length - 1; m++) {
+            const v0 = vArr[m];
+            const v1 = vArr[m + 1];
+            const x0 = nd.x + axX * uOff + pxX * v0;
+            const z0 = nd.z + axZ * uOff + pxZ * v0;
+            const x1 = nd.x + axX * uOff + pxX * v1;
+            const z1 = nd.z + axZ * uOff + pxZ * v1;
+            const mx = (x0 + x1) * 0.5;
+            const mz = (z0 + z1) * 0.5;
+            if (!belongsToDistrictNode(nd, mx, mz)) continue;
+            roadGraph.addSegment(x0, z0, x1, z1, {
+              isArterial: true,
+              kind: 'spoke',
+              stationId: nd.id,
+              stopAtFirstHit: false,
+              snapEndRadiusM: 10.0,
+              allowLateralSnap: false,
+              minLenM: 12.0,
+              isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, true, refElev)
+            });
+          }
         }
       }
     }
 
-    // 8c. FOURTH: Inter-District Gabriel Collector Avenues connecting neighboring cities & towns across plains!
+    // 8c. FOURTH: Inter-District Gabriel Collector Avenues connecting outer arterial edges of neighboring cities & towns!
     const gabrielEdges = [];
     for (let i = 0; i < activePlazaNodes.length; i++) {
       const a = activePlazaNodes[i];
       for (let j = i + 1; j < activePlazaNodes.length; j++) {
         const b = activePlazaNodes[j];
         const dist = Math.hypot(b.x - a.x, b.z - a.z);
-        if (dist < 280 || dist > 4200) continue;
+        if (dist < 420 || dist > 4200) continue;
         const mx = (a.x + b.x) * 0.5;
         const mz = (a.z + b.z) * 0.5;
         const radSq = (dist * 0.5) * (dist * 0.5) * 0.96;
@@ -2353,27 +2508,38 @@ export class UrbanWorldGenerator {
       const { a, b, dist } = gabrielEdges[gi];
       const dirX = (b.x - a.x) / dist;
       const dirZ = (b.z - a.z) / dist;
-      const startPt = rayExitOnConvexPlaza(a.x, a.z, dirX, dirZ, a.plazaPoly);
-      const endPt = rayExitOnConvexPlaza(b.x, b.z, -dirX, -dirZ, b.plazaPoly);
+      const offA = a._gridSpec?.hasMacroGrid
+        ? Math.min(a.catchR * 0.72, Math.max(a.plazaPoly.rBound + 72, 132))
+        : a.plazaPoly.rBound + 6;
+      const offB = b._gridSpec?.hasMacroGrid
+        ? Math.min(b.catchR * 0.72, Math.max(b.plazaPoly.rBound + 72, 132))
+        : b.plazaPoly.rBound + 6;
+      const startPt = a._gridSpec?.hasMacroGrid
+        ? { x: a.x + dirX * offA, z: a.z + dirZ * offA }
+        : rayExitOnConvexPlaza(a.x, a.z, dirX, dirZ, a.plazaPoly);
+      const endPt = b._gridSpec?.hasMacroGrid
+        ? { x: b.x - dirX * offB, z: b.z - dirZ * offB }
+        : rayExitOnConvexPlaza(b.x, b.z, -dirX, -dirZ, b.plazaPoly);
       const span = Math.hypot(endPt.x - startPt.x, endPt.z - startPt.z);
-      if (span < 45) continue;
-      const steps = Math.max(3, Math.round(span / 120));
+      if (span < 65) continue;
+      const steps = Math.max(3, Math.round(span / 150));
       const perpX = -dirZ;
       const perpZ = dirX;
-      const bowAmp = Math.min(58, span * 0.048) * (gi % 2 === 0 ? 1 : -1);
+      const bowAmp = Math.min(48, span * 0.038) * (gi % 2 === 0 ? 1 : -1);
 
       let prevX = startPt.x;
       let prevZ = startPt.z;
       for (let s = 1; s <= steps; s++) {
         const t = s / steps;
-        const bow = (Math.sin(t * Math.PI) + 0.25 * Math.sin(t * Math.PI * 2)) * bowAmp;
+        const bow = Math.sin(t * Math.PI) * bowAmp;
         const nxPt = startPt.x + (endPt.x - startPt.x) * t + perpX * bow;
         const nzPt = startPt.z + (endPt.z - startPt.z) * t + perpZ * bow;
         roadGraph.addSegment(prevX, prevZ, nxPt, nzPt, {
           isArterial: true,
           kind: 'district_connector',
-          snapEndRadiusM: 18.0,
-          minLenM: 12.0,
+          snapEndRadiusM: 14.0,
+          allowLateralSnap: false,
+          minLenM: 16.0,
           isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, true, 210)
         });
         prevX = nxPt;
@@ -2381,7 +2547,7 @@ export class UrbanWorldGenerator {
       }
     }
 
-    // 8e. Connect Intercity Highway Forecourt Anchors into Station Plaza Loops & Heal Arterial Skeleton
+    // 8e. Connect Intercity Highway Outer Anchors into City Arterial Skeleton
     const nodeById = new Map(allTodNodes.map((n) => [n.id, n]));
     for (let hi = 0; hi < highways.length; hi++) {
       const hwy = highways[hi];
@@ -2403,8 +2569,9 @@ export class UrbanWorldGenerator {
           kind: 'highway_spur',
           stationId: stNd.id,
           stopAtFirstHit: true,
-          snapEndRadiusM: 16.0,
-          minLenM: 7.5,
+          snapEndRadiusM: 14.0,
+          allowLateralSnap: false,
+          minLenM: 10.0,
           isSubSegAllowed: (ax, az, bx, bz) => {
             const mx = (ax + bx) * 0.5, mz = (az + bz) * 0.5;
             if (isInsideAnyPlaza(mx, mz, 1.5)) return false;
@@ -2416,9 +2583,9 @@ export class UrbanWorldGenerator {
     }
 
     const canArterialBridge = (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, true, 320);
-    roadGraph.connectPlazaLoopsToSurroundingStreets(165, canArterialBridge);
-    roadGraph.stitchDeadEnds(85, canArterialBridge);
-    roadGraph.pruneDanglingStubs(95, 3);
+    roadGraph.connectPlazaLoopsToSurroundingStreets(115, canArterialBridge);
+    roadGraph.stitchDeadEnds(38, canArterialBridge);
+    roadGraph.pruneDanglingStubs(88, 3);
     roadGraph.bridgeAndCleanComponents({
       maxBridgeDistM: 320,
       minComponentEdges: 4,
@@ -2427,6 +2594,8 @@ export class UrbanWorldGenerator {
     roadGraph.ensureArterialContinuity(420);
 
     // Promote all surviving macro skeleton bridges/connectors to arterial so 100% of the macro skeleton renders globally
+    // (Note: NO roadGraph.filletSharpBends here — `roadNetworkMesh.js` renders exact smooth concentric circular
+    //  `stroke-linejoin: round` bends and outward-flared bellmouth intersections directly without 8m chord collisions!)
     for (let i = 0; i < roadGraph.edges.length; i++) {
       const e = roadGraph.edges[i];
       if (e.active && !e.isArterial) {
@@ -2434,15 +2603,6 @@ export class UrbanWorldGenerator {
         e.halfW = 5.6;
       }
     }
-
-    roadGraph.filletSharpBends({
-      minTurnDeg: 18,
-      arcSegments: 2,
-      isPointAllowed: (px, pz) =>
-        isBuildable(px, pz, 320) &&
-        isPointClearOfStationBoxes(px, pz, 4.8) &&
-        isPointClearOfHighways(px, pz, 6.5)
-    });
 
     const { avenues, topologyReport } = roadGraph.exportNetwork(allTodNodes);
     const localStreets = [];
@@ -2503,35 +2663,158 @@ export class UrbanWorldGenerator {
     const macroBldgHash = new Map();
     const buildings = [];
 
-    const isClearOfMacroAvenues = (px, pz, bldgRadM) => {
-      const pad = bldgRadM + 8.0;
-      const c0 = Math.floor((px - pad) / macroSegCellM);
-      const c1 = Math.floor((px + pad) / macroSegCellM);
-      const r0 = Math.floor((pz - pad) / macroSegCellM);
-      const r1 = Math.floor((pz + pad) / macroSegCellM);
+    // Collect macro roadGraph junction & bend keep-out circles so macro landmarks never sit on arterial corners/bends
+    const macroJunctionNodes = [];
+    const macroJuncHash = new Map();
+    for (let i = 0; i < roadGraph.nodes.length; i++) {
+      const mnd = roadGraph.nodes[i];
+      if (!mnd || mnd.adj.size < 2) continue;
+      const actEdges = [];
+      let maxHW = 5.6;
+      for (const eid of mnd.adj) {
+        const e = roadGraph.edges[eid];
+        if (e && e.active) {
+          actEdges.push(e);
+          if (e.halfW > maxHW) maxHW = e.halfW;
+        }
+      }
+      if (actEdges.length < 2) continue;
+      if (actEdges.length === 2) {
+        const e0 = actEdges[0], e1 = actEdges[1];
+        const o0 = roadGraph.nodes[e0.u === mnd.id ? e0.v : e0.u];
+        const o1 = roadGraph.nodes[e1.u === mnd.id ? e1.v : e1.u];
+        const l0 = Math.hypot(o0.x - mnd.x, o0.z - mnd.z) || 1;
+        const l1 = Math.hypot(o1.x - mnd.x, o1.z - mnd.z) || 1;
+        const u0x = (o0.x - mnd.x) / l0, u0z = (o0.z - mnd.z) / l0;
+        const u1x = (o1.x - mnd.x) / l1, u1z = (o1.z - mnd.z) / l1;
+        const insideGap = Math.acos(Math.max(-0.999, Math.min(0.999, u0x * u1x + u0z * u1z)));
+        const turn = Math.PI - insideGap;
+        if (turn <= 0.20) continue;
+        const bisL = Math.hypot(u0x + u1x, u0z + u1z);
+        if (bisL > 1e-4) {
+          const bxu = (u0x + u1x) / bisL, bzu = (u0z + u1z) / bisL;
+          const tanHalf = Math.max(0.18, Math.tan(insideGap * 0.5));
+          const dBend = Math.min(Math.min(l0, l1) * 0.48, (maxHW + 2.6) / tanHalf);
+          const Rc = dBend * tanHalf;
+          const distO = Math.hypot(dBend, Rc);
+          const apexX = mnd.x + bxu * (distO - Rc);
+          const apexZ = mnd.z + bzu * (distO - Rc);
+          const ji = macroJunctionNodes.length;
+          macroJunctionNodes.push({ x: apexX, z: apexZ, clearR: maxHW * 1.25 + 2.2 });
+          const kA = packGridKey(Math.floor(apexX / macroSegCellM), Math.floor(apexZ / macroSegCellM));
+          let bktA = macroJuncHash.get(kA);
+          if (!bktA) { bktA = []; macroJuncHash.set(kA, bktA); }
+          bktA.push(ji);
+        }
+      }
+      const ji = macroJunctionNodes.length;
+      macroJunctionNodes.push({ x: mnd.x, z: mnd.z, clearR: maxHW * 1.65 + 2.4 });
+      const k = packGridKey(Math.floor(mnd.x / macroSegCellM), Math.floor(mnd.z / macroSegCellM));
+      let bkt = macroJuncHash.get(k);
+      if (!bkt) { bkt = []; macroJuncHash.set(k, bkt); }
+      bkt.push(ji);
+    }
+
+    const isObbClearOfMacroRoads = (bx, bz, w, d, angle = 0) => {
+      const sa = Math.sin(angle);
+      const ca = Math.cos(angle);
+      const hw = w * 0.5 + 1.35;
+      const hd = d * 0.5 + 1.35;
+      const reach = Math.hypot(hw, hd) + 12.0;
+      const c0 = Math.floor((bx - reach) / macroSegCellM);
+      const c1 = Math.floor((bx + reach) / macroSegCellM);
+      const r0 = Math.floor((bz - reach) / macroSegCellM);
+      const r1 = Math.floor((bz + reach) / macroSegCellM);
       for (let cx = c0; cx <= c1; cx++) {
         for (let cz = r0; cz <= r1; cz++) {
           const bkt = macroSegHash.get(packGridKey(cx, cz));
+          if (bkt) {
+            for (let i = 0; i < bkt.length; i++) {
+              const s = avenues[bkt[i]];
+              if (bx < s.minX - reach || bx > s.maxX + reach || bz < s.minZ - reach || bz > s.maxZ + reach) continue;
+              if (obbToSegDist(bx, bz, hw, hd, sa, ca, s.x0, s.z0, s.x1, s.z1) < 5.6) return false;
+            }
+          }
+          const jbkt = macroJuncHash.get(packGridKey(cx, cz));
+          if (jbkt) {
+            for (let i = 0; i < jbkt.length; i++) {
+              const jn = macroJunctionNodes[jbkt[i]];
+              const dx = jn.x - bx, dz = jn.z - bz;
+              if (Math.abs(dx) > reach || Math.abs(dz) > reach) continue;
+              const eu = Math.max(0, Math.abs(dx * sa + dz * ca) - w * 0.5);
+              const ev = Math.max(0, Math.abs(-dx * ca + dz * sa) - d * 0.5);
+              if (eu * eu + ev * ev < jn.clearR * jn.clearR) return false;
+            }
+          }
+        }
+      }
+      const hc0 = Math.floor((bx - reach) / hwyCellM);
+      const hc1 = Math.floor((bx + reach) / hwyCellM);
+      const hr0 = Math.floor((bz - reach) / hwyCellM);
+      const hr1 = Math.floor((bz + reach) / hwyCellM);
+      for (let cx = hc0; cx <= hc1; cx++) {
+        for (let cz = hr0; cz <= hr1; cz++) {
+          const bkt = hwyHash.get(packGridKey(cx, cz));
           if (!bkt) continue;
           for (let i = 0; i < bkt.length; i++) {
-            const s = avenues[bkt[i]];
-            const thresh = s.streetHalfPlus1 + bldgRadM;
-            if (px < s.minX - thresh || px > s.maxX + thresh || pz < s.minZ - thresh || pz > s.maxZ + thresh) continue;
-            if (pointToSegDistSq(px, pz, s.x0, s.z0, s.x1, s.z1) < thresh * thresh) return false;
+            const h = allHwySegs[bkt[i]];
+            if (bx < h.minX - reach || bx > h.maxX + reach || bz < h.minZ - reach || bz > h.maxZ + reach) continue;
+            if (obbToSegDist(bx, bz, hw + 1.5, hd + 1.5, sa, ca, h.x0, h.z0, h.x1, h.z1) < 6.8) return false;
+          }
+        }
+      }
+      // Also reserve precomputed local block street corridors (nd._gridSpec) so macro landmarks never block local streets!
+      const nc0 = Math.floor((bx - reach - 900) / nodeCellM);
+      const nc1 = Math.floor((bx + reach + 900) / nodeCellM);
+      const nr0 = Math.floor((bz - reach - 900) / nodeCellM);
+      const nr1 = Math.floor((bz + reach + 900) / nodeCellM);
+      const seenGridNd = new Set();
+      for (let cx = nc0; cx <= nc1; cx++) {
+        for (let cz = nr0; cz <= nr1; cz++) {
+          const nbkt = nodeHash.get(packGridKey(cx, cz));
+          if (!nbkt) continue;
+          for (let ni = 0; ni < nbkt.length; ni++) {
+            const nd = nbkt[ni];
+            if (nd.sharedPlazaId || !nd._gridSpec || seenGridNd.has(nd.id)) continue;
+            seenGridNd.add(nd.id);
+            const rB = (nd.boundCatchR || nd.catchR) + 30;
+            if (Math.abs(bx - nd.x) > rB + reach || Math.abs(bz - nd.z) > rB + reach) continue;
+            const { axX, axZ, pxX, pxZ, uList, vPosList, vNegList } = nd._gridSpec;
+            if (uList.length < 2) continue;
+            const uStart = uList[0], uEnd = uList[uList.length - 1];
+            for (const vArr of [vPosList, vNegList]) {
+              for (let m = 0; m < vArr.length; m++) {
+                const vOff = vArr[m];
+                const x0 = nd.x + axX * uStart + pxX * vOff;
+                const z0 = nd.z + axZ * uStart + pxZ * vOff;
+                const x1 = nd.x + axX * uEnd + pxX * vOff;
+                const z1 = nd.z + axZ * uEnd + pxZ * vOff;
+                if (obbToSegDist(bx, bz, hw, hd, sa, ca, x0, z0, x1, z1) < 4.5) return false;
+              }
+              if (vArr.length >= 2) {
+                const v0 = vArr[0], v1 = vArr[vArr.length - 1];
+                for (let j = 0; j < uList.length; j++) {
+                  const uOff = uList[j];
+                  const x0 = nd.x + axX * uOff + pxX * v0;
+                  const z0 = nd.z + axZ * uOff + pxZ * v0;
+                  const x1 = nd.x + axX * uOff + pxX * v1;
+                  const z1 = nd.z + axZ * uOff + pxZ * v1;
+                  if (obbToSegDist(bx, bz, hw, hd, sa, ca, x0, z0, x1, z1) < 4.5) return false;
+                }
+              }
+            }
           }
         }
       }
       return true;
     };
 
-    const canPlaceMacroBuilding = (bx, bz, w, d, padGapM = 2.0) => {
+    const canPlaceMacroBuilding = (bx, bz, w, d, padGapM = 2.0, angle = 0) => {
       const footRad = Math.hypot(w * 0.5, d * 0.5);
-      const roadRad = Math.min(w, d) * 0.5 + 0.6;
-      if (isInsideAnyPlaza(bx, bz, -(5.8 + roadRad))) return false;
+      if (isInsideAnyPlaza(bx, bz, -(6.0 + footRad))) return false;
       if (!isPointClearOfRails(bx, bz, footRad + 3.5)) return false;
       if (!isPointClearOfStationBoxes(bx, bz, footRad + 2.0)) return false;
-      if (!isPointClearOfHighways(bx, bz, 11.5 + footRad)) return false;
-      if (!isClearOfMacroAvenues(bx, bz, roadRad)) return false;
+      if (!isObbClearOfMacroRoads(bx, bz, w, d, angle)) return false;
       const checkR = footRad + padGapM + 0.5;
       const c0 = Math.floor((bx - checkR) / bldgCellM);
       const c1 = Math.floor((bx + checkR) / bldgCellM);
@@ -2695,22 +2978,47 @@ export class UrbanWorldGenerator {
         minCurbGapM: 3.6
       });
 
-      const haloM = 160;
-      const nearAvenues = queryMacroAvenuesInBox(minX - haloM, minZ - haloM, maxX + haloM, maxZ + haloM, 20);
+      const haloM = 200;
+      const nearAvenues = queryMacroAvenuesInBox(minX - haloM, minZ - haloM, maxX + haloM, maxZ + haloM, 0);
       for (let i = 0; i < nearAvenues.length; i++) {
         const av = nearAvenues[i];
-        const uId = localGraph.getOrCreateNode(av.x0, av.z0, 3.5, {
+        const uId = localGraph.getOrCreateNode(av.x0, av.z0, 3.2, {
           isPlazaLoop: av.kind === 'station_loop',
           stationId: av.stationId
         });
-        const vId = localGraph.getOrCreateNode(av.x1, av.z1, 3.5, {
+        const vId = localGraph.getOrCreateNode(av.x1, av.z1, 3.2, {
           isPlazaLoop: av.kind === 'station_loop',
           stationId: av.stationId
         });
-        localGraph._insertRawEdgeUnchecked(uId, vId, true, av.kind || 'arterial', av.stationId || null);
+        const eAv = localGraph._insertRawEdgeUnchecked(uId, vId, true, av.kind || 'arterial', av.stationId || null);
+        if (eAv) eAv.keepLocked = true;
       }
 
-      // 2. Clean Corridor-Aligned Orthogonal Urban Block Streets inside each Voronoi-owned Station District overlapping this chunk!
+      // Also seed ground national highways in halo so local streets & buildings strictly yield to highway corridors!
+      const hc0 = Math.floor((minX - haloM - 24) / hwyCellM);
+      const hc1 = Math.floor((maxX + haloM + 24) / hwyCellM);
+      const hr0 = Math.floor((minZ - haloM - 24) / hwyCellM);
+      const hr1 = Math.floor((maxZ + haloM + 24) / hwyCellM);
+      const seenHwy = new Set();
+      for (let cx = hc0; cx <= hc1; cx++) {
+        for (let cz = hr0; cz <= hr1; cz++) {
+          const bkt = hwyHash.get(packGridKey(cx, cz));
+          if (!bkt) continue;
+          for (let i = 0; i < bkt.length; i++) {
+            const idx = bkt[i];
+            if (seenHwy.has(idx)) continue;
+            seenHwy.add(idx);
+            const h = allHwySegs[idx];
+            if (h.maxX < minX - haloM || h.minX > maxX + haloM || h.maxZ < minZ - haloM || h.minZ > maxZ + haloM) continue;
+            const uId = localGraph.getOrCreateNode(h.x0, h.z0, 3.2);
+            const vId = localGraph.getOrCreateNode(h.x1, h.z1, 3.2);
+            const eHw = localGraph._insertRawEdgeUnchecked(uId, vId, true, 'highway_seed', null, 6.8);
+            if (eHw) eHw.keepLocked = true;
+          }
+        }
+      }
+
+      // 2. Clean Corridor-Aligned Orthogonal Urban Block Streets sharing the EXACT station_loop (u, v) lattice!
       const nc0 = Math.floor((minX - haloM - 1200) / nodeCellM);
       const nc1 = Math.floor((maxX + haloM + 1200) / nodeCellM);
       const nr0 = Math.floor((minZ - haloM - 1200) / nodeCellM);
@@ -2744,10 +3052,11 @@ export class UrbanWorldGenerator {
         const nd = chunkNodes[ni];
         const refElev = nd.elevation + 75;
         const rB = nd.boundCatchR || nd.catchR;
-        const axX = Math.sin(nd.angle);
-        const axZ = Math.cos(nd.angle);
-        const pxX = -axZ;
-        const pxZ = axX;
+        const gs = nd._gridSpec;
+        const axX = gs ? gs.axX : Math.sin(nd.angle);
+        const axZ = gs ? gs.axZ : Math.cos(nd.angle);
+        const pxX = gs ? gs.pxX : -axZ;
+        const pxZ = gs ? gs.pxZ : axX;
 
         const clipMinX = Math.max(minX - haloM, nd.x - rB);
         const clipMaxX = Math.min(maxX + haloM, nd.x + rB);
@@ -2773,22 +3082,33 @@ export class UrbanWorldGenerator {
         vMin = Math.max(-rB, vMin);
         vMax = Math.min(rB, vMax);
 
-        const stepV = 62; // 2-row residential / compact urban block depth
-        const stepU = 96; // clean rectangular block length
-        const flankBase = nd.nodeType === 'main_city' ? 24 : 16;
+        let uList, vPosList, vNegList, artUSet, artMSet;
+        if (gs) {
+          ({ uList, vPosList, vNegList, artUSet, artMSet } = gs);
+        } else {
+          const flankBase = nd.nodeType === 'main_city' ? 24 : 16;
+          uList = [];
+          for (let iu = Math.floor(-rB / STEP_U_M); iu <= Math.ceil(rB / STEP_U_M); iu++) uList.push(iu * STEP_U_M);
+          vPosList = [];
+          vNegList = [];
+          for (let m = 0; flankBase + m * STEP_V_M <= rB + 20; m++) {
+            vPosList.push(flankBase + m * STEP_V_M);
+            vNegList.push(-(flankBase + m * STEP_V_M));
+          }
+          artUSet = new Set();
+          artMSet = new Set();
+        }
 
-        const maxM = Math.ceil(Math.max(Math.abs(vMin), Math.abs(vMax)) / stepV);
-        const iU0 = Math.floor(uMin / stepU);
-        const iU1 = Math.ceil(uMax / stepU);
-
-        // 2a. Parallel block streets
-        for (let m = 1; m <= maxM; m++) {
-          for (const side of [1, -1]) {
-            const vOff = side * (flankBase + m * stepV);
-            if (vOff < vMin - 8 || vOff > vMax + 8) continue;
-            for (let iu = iU0; iu < iU1; iu++) {
-              const u0 = iu * stepU;
-              const u1 = (iu + 1) * stepU;
+        // 2a. Parallel block streets (strictly straight along corridor axis, skipping m already laid as macro boulevards)
+        for (const vArr of [vPosList, vNegList]) {
+          for (let m = 1; m < vArr.length; m++) {
+            if (artMSet.has(m)) continue;
+            const vOff = vArr[m];
+            if (vOff < vMin - 12 || vOff > vMax + 12) continue;
+            for (let j = 0; j < uList.length - 1; j++) {
+              const u0 = uList[j];
+              const u1 = uList[j + 1];
+              if (u1 < uMin - 12 || u0 > uMax + 12) continue;
               const x0 = nd.x + axX * u0 + pxX * vOff;
               const z0 = nd.z + axZ * u0 + pxZ * vOff;
               const x1 = nd.x + axX * u1 + pxX * vOff;
@@ -2802,29 +3122,31 @@ export class UrbanWorldGenerator {
                 kind: 'local_block',
                 stationId: nd.id,
                 stopAtFirstHit: false,
-                snapEndRadiusM: 15.0,
-                minLenM: 10.0,
+                snapEndRadiusM: 10.0,
+                allowLateralSnap: false,
+                minLenM: 12.0,
                 isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, refElev)
               });
             }
           }
         }
 
-        // 2b. Perpendicular cross-streets (every stepU = 96m along corridor, forming natural 90° intersections!)
-        for (let iu = iU0; iu <= iU1; iu++) {
-          const uOff = iu * stepU;
-          for (const side of [1, -1]) {
-            let prevV = side * flankBase;
-            for (let m = 1; m <= maxM; m++) {
-              const nextV = side * (flankBase + m * stepV);
-              const vLo = Math.min(prevV, nextV);
-              const vHi = Math.max(prevV, nextV);
-              prevV = nextV;
-              if (vHi < vMin - 8 || vLo > vMax + 8) continue;
-              const x0 = nd.x + axX * uOff + pxX * (side > 0 ? vLo : vHi);
-              const z0 = nd.z + axZ * uOff + pxZ * (side > 0 ? vLo : vHi);
-              const x1 = nd.x + axX * uOff + pxX * (side > 0 ? vHi : vLo);
-              const z1 = nd.z + axZ * uOff + pxZ * (side > 0 ? vHi : vLo);
+        // 2b. Perpendicular cross-streets (starting at exact outer edge vArr[0] of station_loop — NEVER inside plaza!)
+        for (let j = 0; j < uList.length; j++) {
+          const uOff = uList[j];
+          if (uOff < uMin - 12 || uOff > uMax + 12) continue;
+          if (gs && gs.hasMacroGrid && artUSet.has(Math.round(uOff * 10))) continue;
+          for (const vArr of [vPosList, vNegList]) {
+            for (let m = 0; m < vArr.length - 1; m++) {
+              const v0 = vArr[m];
+              const v1 = vArr[m + 1];
+              const vLo = Math.min(v0, v1);
+              const vHi = Math.max(v0, v1);
+              if (vHi < vMin - 12 || vLo > vMax + 12) continue;
+              const x0 = nd.x + axX * uOff + pxX * v0;
+              const z0 = nd.z + axZ * uOff + pxZ * v0;
+              const x1 = nd.x + axX * uOff + pxX * v1;
+              const z1 = nd.z + axZ * uOff + pxZ * v1;
               const mx = (x0 + x1) * 0.5;
               const mz = (z0 + z1) * 0.5;
               if (mx < minX - haloM || mx > maxX + haloM || mz < minZ - haloM || mz > maxZ + haloM) continue;
@@ -2834,8 +3156,9 @@ export class UrbanWorldGenerator {
                 kind: 'local_cross',
                 stationId: nd.id,
                 stopAtFirstHit: false,
-                snapEndRadiusM: 15.0,
-                minLenM: 10.0,
+                snapEndRadiusM: 10.0,
+                allowLateralSnap: false,
+                minLenM: 12.0,
                 isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, refElev)
               });
             }
@@ -2872,7 +3195,8 @@ export class UrbanWorldGenerator {
             localGraph.addSegment(prevX, prevZ, nxPt, nzPt, {
               isArterial: false,
               kind: 'rural_road',
-              snapEndRadiusM: 20.0,
+              snapEndRadiusM: 18.0,
+              allowLateralSnap: true,
               minLenM: 14.0,
               isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, 140)
             });
@@ -2891,15 +3215,16 @@ export class UrbanWorldGenerator {
       }
 
       const canLocalBridge = (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, 240);
-      localGraph.stitchDeadEnds(46, canLocalBridge);
-      localGraph.pruneDanglingStubs(62, 2);
+      localGraph.stitchDeadEnds(28, canLocalBridge);
+      localGraph.pruneDanglingStubs(58, 2);
 
-      // Extract finalized local streets inside [minX, maxX) x [minZ, maxZ) + all chunk roads for building clearance
+      // Extract local streets, then run SSOT `planarizeRoadSegments` across [nearAvenues + groundHighways + haloLocalStreets]
+      // so building OBB placement checks 100% the EXACT finalized 3D road segments, bellmouths, and circular bends!
       const chunkLocalStreets = [];
-      const allChunkRoads = [];
+      const haloLocalStreets = [];
       for (let i = 0; i < localGraph.edges.length; i++) {
         const e = localGraph.edges[i];
-        if (!e.active) continue;
+        if (!e.active || e.isArterial) continue;
         const a = localGraph.nodes[e.u];
         const b = localGraph.nodes[e.v];
         const seg = {
@@ -2907,22 +3232,132 @@ export class UrbanWorldGenerator {
           z0: a.z,
           x1: b.x,
           z1: b.z,
-          isArterial: e.isArterial,
-          halfW: e.halfW,
+          isArterial: false,
+          halfW: 3.4,
+          tier: 1.0,
           kind: e.kind,
           stationId: e.stationId,
           minX: Math.min(a.x, b.x),
           maxX: Math.max(a.x, b.x),
           minZ: Math.min(a.z, b.z),
           maxZ: Math.max(a.z, b.z),
-          streetHalfPlus1: (e.isArterial ? 5.6 : 3.4) + 1.0
+          streetHalfPlus1: 4.5
         };
-        allChunkRoads.push(seg);
-        if (!e.isArterial) {
-          const mx = (a.x + b.x) * 0.5;
-          const mz = (a.z + b.z) * 0.5;
-          if (mx >= minX && mx < maxX && mz >= minZ && mz < maxZ) {
-            chunkLocalStreets.push(seg);
+        haloLocalStreets.push(seg);
+        const mx = (a.x + b.x) * 0.5;
+        const mz = (a.z + b.z) * 0.5;
+        if (mx >= minX && mx < maxX && mz >= minZ && mz < maxZ) {
+          chunkLocalStreets.push(seg);
+        }
+      }
+
+      const combinedForPlanar = [];
+      for (let i = 0; i < nearAvenues.length; i++) {
+        const av = nearAvenues[i];
+        combinedForPlanar.push({ x0: av.x0, z0: av.z0, x1: av.x1, z1: av.z1, tier: 2.0 });
+      }
+      for (const idx of seenHwy) {
+        const h = allHwySegs[idx];
+        if (h.isBridge) continue;
+        if (h.maxX < minX - haloM || h.minX > maxX + haloM || h.maxZ < minZ - haloM || h.minZ > maxZ + haloM) continue;
+        combinedForPlanar.push({ x0: h.x0, z0: h.z0, x1: h.x1, z1: h.z1, tier: 3.0 });
+      }
+      for (let i = 0; i < haloLocalStreets.length; i++) {
+        const ls = haloLocalStreets[i];
+        combinedForPlanar.push({ x0: ls.x0, z0: ls.z0, x1: ls.x1, z1: ls.z1, tier: 1.0 });
+      }
+
+      const planar = planarizeRoadSegments(combinedForPlanar);
+      const pNodes = planar.nodes;
+      const pEdges = planar.edges;
+      const allChunkRoads = [];
+      const chunkJunctionNodes = [];
+
+      for (let i = 0; i < pEdges.length; i++) {
+        const e = pEdges[i];
+        if (!e.active) continue;
+        const a = pNodes[e.u];
+        const b = pNodes[e.v];
+        allChunkRoads.push({
+          x0: a.x,
+          z0: a.z,
+          x1: b.x,
+          z1: b.z,
+          isArterial: e.tier >= 1.5,
+          halfW: e.totalHalfW,
+          minX: Math.min(a.x, b.x),
+          maxX: Math.max(a.x, b.x),
+          minZ: Math.min(a.z, b.z),
+          maxZ: Math.max(a.z, b.z),
+          streetHalfPlus1: e.totalHalfW + 1.2
+        });
+      }
+
+      for (let i = 0; i < pNodes.length; i++) {
+        const nd = pNodes[i];
+        if (!nd.active || nd.arms.length < 2) continue;
+        let maxHW = 3.4;
+        for (const eid of nd.arms) {
+          const e = pEdges[eid];
+          if (e && e.active && e.totalHalfW > maxHW) maxHW = e.totalHalfW;
+        }
+        if (nd.arms.length === 2) {
+          const e0 = pEdges[nd.arms[0]], e1 = pEdges[nd.arms[1]];
+          if (!e0?.active || !e1?.active) continue;
+          const o0 = pNodes[e0.u === nd.id ? e0.v : e0.u];
+          const o1 = pNodes[e1.u === nd.id ? e1.v : e1.u];
+          const l0 = Math.hypot(o0.x - nd.x, o0.z - nd.z) || 1;
+          const l1 = Math.hypot(o1.x - nd.x, o1.z - nd.z) || 1;
+          const u0x = (o0.x - nd.x) / l0, u0z = (o0.z - nd.z) / l0;
+          const u1x = (o1.x - nd.x) / l1, u1z = (o1.z - nd.z) / l1;
+          const insideGap = Math.acos(Math.max(-0.999, Math.min(0.999, u0x * u1x + u0z * u1z)));
+          const turn = Math.PI - insideGap;
+          if (turn <= 0.14) continue;
+          chunkJunctionNodes.push({ x: nd.x, z: nd.z, clearR: maxHW * 1.35 + 1.8 });
+          const bisL = Math.hypot(u0x + u1x, u0z + u1z);
+          if (bisL > 1e-4) {
+            const bxu = (u0x + u1x) / bisL, bzu = (u0z + u1z) / bisL;
+            const tanHalf = Math.max(0.14, Math.min(14.5, Math.tan(Math.max(0.24, insideGap) * 0.5)));
+            const dBend = Math.min(Math.min(l0, l1) * 0.48, (maxHW + 2.6) / tanHalf);
+            const Rc = dBend * tanHalf;
+            const distO = Math.hypot(dBend, Rc);
+            const ox = nd.x + bxu * distO, oz = nd.z + bzu * distO;
+            const t0x = nd.x + u0x * dBend, t0z = nd.z + u0z * dBend;
+            const t1x = nd.x + u1x * dBend, t1z = nd.z + u1z * dBend;
+            const a0 = Math.atan2(t0z - oz, t0x - ox);
+            let da = Math.atan2(t1z - oz, t1x - ox) - a0;
+            while (da > Math.PI) da -= Math.PI * 2;
+            while (da < -Math.PI) da += Math.PI * 2;
+            for (const tau of [0.25, 0.5, 0.75]) {
+              const ang = a0 + da * tau;
+              chunkJunctionNodes.push({
+                x: ox + Math.cos(ang) * Rc,
+                z: oz + Math.sin(ang) * Rc,
+                clearR: maxHW * 1.22 + 1.8
+              });
+            }
+          }
+        } else {
+          chunkJunctionNodes.push({ x: nd.x, z: nd.z, clearR: maxHW * 1.65 + 2.3 });
+          const armDirs = nd.arms.map((eid) => {
+            const e = pEdges[eid];
+            const on = pNodes[e.u === nd.id ? e.v : e.u];
+            return Math.atan2(on.z - nd.z, on.x - nd.x);
+          }).sort((a, b) => a - b);
+          for (let k = 0; k < armDirs.length; k++) {
+            const aCur = armDirs[k];
+            const aNxt = armDirs[(k + 1) % armDirs.length];
+            let gap = (aNxt - aCur) % (Math.PI * 2);
+            if (gap <= 0) gap += Math.PI * 2;
+            if (gap < 1.45) {
+              const midA = aCur + gap * 0.5;
+              const shift = Math.min(maxHW * 1.65, maxHW / Math.max(0.28, Math.sin(gap * 0.5)) * 0.58);
+              chunkJunctionNodes.push({
+                x: nd.x + Math.cos(midA) * shift,
+                z: nd.z + Math.sin(midA) * shift,
+                clearR: maxHW * 1.40 + 1.9
+              });
+            }
           }
         }
       }
@@ -2937,7 +3372,9 @@ export class UrbanWorldGenerator {
         minZ,
         maxZ,
         localStreets: chunkLocalStreets,
+        haloLocalStreets,
         allChunkRoads,
+        chunkJunctionNodes,
         nearAvenues,
         chunkNodes,
         cRng
@@ -2964,12 +3401,13 @@ export class UrbanWorldGenerator {
         maxZ,
         localStreets: chunkLocalStreets,
         allChunkRoads,
+        chunkJunctionNodes = [],
         nearAvenues,
         chunkNodes,
         cRng
       } = roadState;
 
-      // 4. Populate Street-Fronting Buildings along both Macro Avenues & Local Streets inside this chunk!
+      // 4. Populate Street-Fronting Buildings STRICTLY AFTER Roads, checking exact rotated OBB against ALL roads & bellmouth intersections!
       const cSegCellM = 90;
       const cSegHash = new Map();
       for (let si = 0; si < allChunkRoads.length; si++) {
@@ -2991,6 +3429,18 @@ export class UrbanWorldGenerator {
         }
       }
 
+      const cJuncHash = new Map();
+      for (let ji = 0; ji < chunkJunctionNodes.length; ji++) {
+        const jn = chunkJunctionNodes[ji];
+        const k = packGridKey(Math.floor(jn.x / cSegCellM), Math.floor(jn.z / cSegCellM));
+        let bkt = cJuncHash.get(k);
+        if (!bkt) {
+          bkt = [];
+          cJuncHash.set(k, bkt);
+        }
+        bkt.push(ji);
+      }
+
       const isClearOfChunkStreets = (px, pz, bldgRadM) => {
         const pad = bldgRadM + 8.0;
         const sc0 = Math.floor((px - pad) / cSegCellM);
@@ -3006,6 +3456,44 @@ export class UrbanWorldGenerator {
               const thresh = s.streetHalfPlus1 + bldgRadM;
               if (px < s.minX - thresh || px > s.maxX + thresh || pz < s.minZ - thresh || pz > s.maxZ + thresh) continue;
               if (pointToSegDistSq(px, pz, s.x0, s.z0, s.x1, s.z1) < thresh * thresh) return false;
+            }
+          }
+        }
+        return true;
+      };
+
+      const isObbClearOfChunkRoadsAndBellmouths = (bx, bz, w, d, angle = 0) => {
+        const sa = Math.sin(angle);
+        const ca = Math.cos(angle);
+        const hw = w * 0.5 + 1.15;
+        const hd = d * 0.5 + 1.15;
+        const reach = Math.hypot(hw, hd) + 18.0;
+        const sc0 = Math.floor((bx - reach) / cSegCellM);
+        const sc1 = Math.floor((bx + reach) / cSegCellM);
+        const sr0 = Math.floor((bz - reach) / cSegCellM);
+        const sr1 = Math.floor((bz + reach) / cSegCellM);
+        for (let cx = sc0; cx <= sc1; cx++) {
+          for (let cz = sr0; cz <= sr1; cz++) {
+            const bkt = cSegHash.get(packGridKey(cx, cz));
+            if (bkt) {
+              for (let i = 0; i < bkt.length; i++) {
+                const s = allChunkRoads[bkt[i]];
+                const req = s.halfW || (s.isArterial ? 5.6 : 3.4);
+                if (bx < s.minX - reach || bx > s.maxX + reach || bz < s.minZ - reach || bz > s.maxZ + reach) continue;
+                if (obbToSegDist(bx, bz, hw, hd, sa, ca, s.x0, s.z0, s.x1, s.z1) < req) return false;
+              }
+            }
+            const jbkt = cJuncHash.get(packGridKey(cx, cz));
+            if (jbkt) {
+              for (let i = 0; i < jbkt.length; i++) {
+                const jn = chunkJunctionNodes[jbkt[i]];
+                const dx = jn.x - bx;
+                const dz = jn.z - bz;
+                if (Math.abs(dx) > reach || Math.abs(dz) > reach) continue;
+                const eu = Math.max(0, Math.abs(dx * sa + dz * ca) - w * 0.5);
+                const ev = Math.max(0, Math.abs(-dx * ca + dz * sa) - d * 0.5);
+                if (eu * eu + ev * ev < jn.clearR * jn.clearR) return false;
+              }
             }
           }
         }
@@ -3045,15 +3533,14 @@ export class UrbanWorldGenerator {
         }
       }
 
-      const canPlaceChunkBuilding = (bx, bz, w, d, padGapM = 2.0) => {
+      const canPlaceChunkBuilding = (bx, bz, w, d, padGapM = 2.0, angle = 0) => {
         if (bx < minX || bx >= maxX || bz < minZ || bz >= maxZ) return false;
         const footRad = Math.hypot(w * 0.5, d * 0.5);
-        const roadRad = Math.min(w, d) * 0.5 + 0.6;
-        if (isInsideAnyPlaza(bx, bz, -(5.8 + roadRad))) return false;
+        if (isInsideAnyPlaza(bx, bz, -(5.8 + footRad))) return false;
         if (!isPointClearOfRails(bx, bz, footRad + 3.5)) return false;
         if (!isPointClearOfStationBoxes(bx, bz, footRad + 2.0)) return false;
         if (!isPointClearOfHighways(bx, bz, 11.5 + footRad)) return false;
-        if (!isClearOfChunkStreets(bx, bz, roadRad)) return false;
+        if (!isObbClearOfChunkRoadsAndBellmouths(bx, bz, w, d, angle)) return false;
 
         const checkR = footRad + padGapM + 0.5;
         const bc0 = Math.floor((bx - checkR) / bldgCellM);
@@ -3438,7 +3925,8 @@ export class UrbanWorldGenerator {
             const fz = pz + nz * side * fOff + (rng() - 0.5) * 1.2;
             const fElev = this.terrain.sampleElevationWorld(fx, fz);
             if (fElev < 1.8 || fElev > 98 || this.terrain.sampleRiverWorld(fx, fz) > 0.26) continue;
-            if (canPlaceBuilding(fx, fz, fw, fd, 2.2)) {
+            const fAngle = fShape === 'euro_row_gables' ? segAngle : segAngle + (rng() < 0.5 ? 0 : Math.PI * 0.5);
+            if (canPlaceBuilding(fx, fz, fw, fd, 2.2, fAngle)) {
               const rr = rng();
               registerBuilding({
                 x: fx,
@@ -3448,7 +3936,7 @@ export class UrbanWorldGenerator {
                 d: fd,
                 h: fh,
                 shape: fShape,
-                angle: fShape === 'euro_row_gables' ? segAngle : segAngle + (rng() < 0.5 ? 0 : Math.PI * 0.5),
+                angle: fAngle,
                 colorHex: PAL_WALL_HOUSE[Math.floor(rng() * PAL_WALL_HOUSE.length)],
                 roofColorHex:
                   rr < 0.48
@@ -3643,7 +4131,7 @@ export class UrbanWorldGenerator {
               const czTry = pz + nz * side * off;
               const eTry = this.terrain.sampleElevationWorld(cxTry, czTry);
               if (eTry < 1.8 || this.terrain.sampleRiverWorld(cxTry, czTry) > 0.28) break;
-              if (canPlaceBuilding(cxTry, czTry, tw, td, 1.3)) {
+              if (canPlaceBuilding(cxTry, czTry, tw, td, 1.3, segAngle)) {
                 placedW = tw;
                 placedD = td;
                 placedH = h * scaleTry;
@@ -3745,7 +4233,10 @@ export class UrbanWorldGenerator {
 
             const elev = this.terrain.sampleElevationWorld(fx, fz);
             if (elev < 1.8 || this.terrain.sampleRiverWorld(fx, fz) > 0.28) continue;
-            if (canPlaceBuilding(fx, fz, w, d, 0.9)) {
+            const hAngle1 = (shape === 'euro_row_gables' || shape === 'jp_balcony_mansion')
+              ? segAngle
+              : segAngle + (rng() < 0.5 ? 0 : Math.PI * 0.5) + (rng() - 0.5) * 0.05;
+            if (canPlaceBuilding(fx, fz, w, d, 0.9, hAngle1)) {
               const cHex = PAL_WALL_HOUSE[Math.floor(rng() * PAL_WALL_HOUSE.length)];
               registerBuilding({
                 x: fx,
@@ -3755,9 +4246,7 @@ export class UrbanWorldGenerator {
                 d,
                 h,
                 shape,
-                angle: (shape === 'euro_row_gables' || shape === 'jp_balcony_mansion')
-                  ? segAngle
-                  : segAngle + (rng() < 0.5 ? 0 : Math.PI * 0.5) + (rng() - 0.5) * 0.05,
+                angle: hAngle1,
                 colorHex: cHex,
                 roofColorHex: roofHex,
                 category: 'house',
@@ -3775,7 +4264,8 @@ export class UrbanWorldGenerator {
               const tod2 = evaluateTodAtPoint(fx2, fz2);
               if (tod2 && tod2.zone === 1) {
                 const elev2 = this.terrain.sampleElevationWorld(fx2, fz2);
-                if (elev2 >= 1.8 && this.terrain.sampleRiverWorld(fx2, fz2) <= 0.28 && canPlaceBuilding(fx2, fz2, w2, d2, 0.9)) {
+                const hAngle2 = segAngle + (rng() < 0.5 ? 0 : Math.PI * 0.5) + (rng() - 0.5) * 0.06;
+                if (elev2 >= 1.8 && this.terrain.sampleRiverWorld(fx2, fz2) <= 0.28 && canPlaceBuilding(fx2, fz2, w2, d2, 0.9, hAngle2)) {
                   const rr2 = rng();
                   const sr2 = rng();
                   const shape2 = sr2 < 0.46 ? 'ikkodate_gable' : sr2 < 0.80 ? 'ikkodate_hip' : 'ikkodate_shed';
@@ -3787,7 +4277,7 @@ export class UrbanWorldGenerator {
                     d: d2,
                     h: 5.4 + rng() * 3.0,
                     shape: shape2,
-                    angle: segAngle + (rng() < 0.5 ? 0 : Math.PI * 0.5) + (rng() - 0.5) * 0.06,
+                    angle: hAngle2,
                     colorHex: PAL_WALL_HOUSE[Math.floor(rng() * PAL_WALL_HOUSE.length)],
                     roofColorHex:
                       rr2 < 0.52
@@ -3810,30 +4300,32 @@ export class UrbanWorldGenerator {
   _placeTodCoreFunctionalAnchors(st, citySegments, todPois, canPlaceBuilding, registerBuilding, rng) {
     const slots = [];
     for (const seg of citySegments) {
-      const mx = (seg.x0 + seg.x1) * 0.5;
-      const mz = (seg.z0 + seg.z1) * 0.5;
-      const dist = Math.hypot(mx - st.x, mz - st.z);
-      if (dist < 65 || dist > 350) continue;
-
       const dx = seg.x1 - seg.x0;
       const dz = seg.z1 - seg.z0;
       const len = Math.hypot(dx, dz) || 1;
+      if (len < 18) continue;
       const nx = -dz / len;
       const nz = dx / len;
       const angle = Math.atan2(dx, dz);
       const streetHalf = seg.isArterial ? 5.6 : 3.4;
-
-      for (const side of [1, -1]) {
-        slots.push({
-          mx,
-          mz,
-          nx: nx * side,
-          nz: nz * side,
-          streetHalf,
-          r: dist,
-          angle,
-          score: rng() + (seg.isArterial ? 0.25 : 0)
-        });
+      const tSamples = len >= 84 ? [0.28, 0.5, 0.72] : [0.5];
+      for (const t of tSamples) {
+        const mx = seg.x0 + dx * t;
+        const mz = seg.z0 + dz * t;
+        const dist = Math.hypot(mx - st.x, mz - st.z);
+        if (dist < 62 || dist > 355) continue;
+        for (const side of [1, -1]) {
+          slots.push({
+            mx,
+            mz,
+            nx: nx * side,
+            nz: nz * side,
+            streetHalf,
+            r: dist,
+            angle,
+            score: rng() + (seg.isArterial ? 0.25 : 0)
+          });
+        }
       }
     }
 
@@ -3849,7 +4341,7 @@ export class UrbanWorldGenerator {
         if (r < 60 || r > 365) continue;
         const h = this.terrain.sampleElevationWorld(bx, bz);
         if (h <= 1.6 || this.terrain.sampleRiverWorld(bx, bz) >= 0.25) continue;
-        if (!canPlaceBuilding(bx, bz, spec.w, spec.d, 2.5)) continue;
+        if (!canPlaceBuilding(bx, bz, spec.w, spec.d, 2.5, slot.angle)) continue;
 
         registerBuilding({
           x: bx,
@@ -3993,17 +4485,21 @@ export class UrbanWorldGenerator {
     const dotN = dx * stMeta.nx + dz * stMeta.nz;
     const preferredSign = dotN >= 0 ? 1 : -1;
 
-    for (const sign of [preferredSign, -preferredSign]) {
-      const off = (sign > 0 ? stMeta.frontClearOff : stMeta.backClearOff) + 12;
-      const ax = st.x + stMeta.nx * sign * off;
-      const az = st.z + stMeta.nz * sign * off;
-      if (this.terrain.sampleElevationWorld(ax, az) > 1.0) {
-        return { x: ax, z: az };
+    // Prefer outer arterial boulevard perimeter (~136m+) so intercity highways don't plough raw A* steps into the station plaza
+    for (const extraOff of [76, 18]) {
+      for (const sign of [preferredSign, -preferredSign]) {
+        const baseClear = sign > 0 ? stMeta.frontClearOff : stMeta.backClearOff;
+        const off = extraOff > 40 ? Math.max(baseClear + extraOff, 136) : baseClear + extraOff;
+        const ax = st.x + stMeta.nx * sign * off;
+        const az = st.z + stMeta.nz * sign * off;
+        if (this.terrain.sampleElevationWorld(ax, az) > 1.2 && this.terrain.sampleRiverWorld(ax, az) < 0.30) {
+          return { x: ax, z: az };
+        }
       }
     }
     return {
-      x: st.x + stMeta.nx * preferredSign * (stMeta.frontClearOff + 12),
-      z: st.z + stMeta.nz * preferredSign * (stMeta.frontClearOff + 12)
+      x: st.x + stMeta.nx * preferredSign * (stMeta.frontClearOff + 24),
+      z: st.z + stMeta.nz * preferredSign * (stMeta.frontClearOff + 24)
     };
   }
 
@@ -4040,21 +4536,94 @@ export class UrbanWorldGenerator {
       }
     }
 
+    const closestOnExistingHighways = (px, pz, existing) => {
+      let best = null;
+      let bestD2 = 54.0 * 54.0;
+      for (let hi = 0; hi < existing.length; hi++) {
+        const pts = existing[hi].points;
+        for (let i = 0; i < pts.length; i++) {
+          const p = pts[i];
+          const d2 = (px - p.x) * (px - p.x) + (pz - p.z) * (pz - p.z);
+          if (d2 <= bestD2) {
+            bestD2 = d2;
+            best = p;
+          }
+        }
+        for (let i = 0; i < pts.length - 1; i++) {
+          const a = pts[i], b = pts[i + 1];
+          const d2 = pointToSegDistSq(px, pz, a.x, a.z, b.x, b.z);
+          if (d2 <= bestD2) {
+            bestD2 = d2;
+            const da = (px - a.x) * (px - a.x) + (pz - a.z) * (pz - a.z);
+            const db = (px - b.x) * (px - b.x) + (pz - b.z) * (pz - b.z);
+            best = da <= db ? a : b;
+          }
+        }
+      }
+      return best;
+    };
+
     const highways = [];
     for (const edge of chosen) {
       const stA = stations[edge.u];
       const stB = stations[edge.v];
       const anchorA = this._pickForecourtAnchor(stA, stB, stationTrackDirs.get(stA.id));
       const anchorB = this._pickForecourtAnchor(stB, stA, stationTrackDirs.get(stB.id));
-      const pts = this._findHighwayPath(anchorA, anchorB, sampleRailGrid);
-      if (pts && pts.length >= 3) {
+      const rawPts = this._findHighwayPath(anchorA, anchorB, sampleRailGrid);
+      if (!rawPts || rawPts.length < 3) continue;
+
+      // Decimate micro-steps (< 24m) so highway curves stay sweeping & clean
+      const decimated = [rawPts[0]];
+      for (let i = 1; i < rawPts.length - 1; i++) {
+        const prev = decimated[decimated.length - 1];
+        if (Math.hypot(rawPts[i].x - prev.x, rawPts[i].z - prev.z) >= 24.0) {
+          decimated.push(rawPts[i]);
+        }
+      }
+      decimated.push(rawPts[rawPts.length - 1]);
+      if (decimated.length < 2) continue;
+
+      // Trim shared prefix/suffix trunks that ride within 26m of an already-built highway -> clean Y/T highway interchange!
+      let iStart = 0;
+      let startSnap = null;
+      while (iStart < decimated.length - 1) {
+        const hit = closestOnExistingHighways(decimated[iStart].x, decimated[iStart].z, highways);
+        if (!hit) break;
+        startSnap = hit;
+        iStart++;
+      }
+      let iEnd = decimated.length - 1;
+      let endSnap = null;
+      while (iEnd > iStart) {
+        const hit = closestOnExistingHighways(decimated[iEnd].x, decimated[iEnd].z, highways);
+        if (!hit) break;
+        endSnap = hit;
+        iEnd--;
+      }
+
+      const pts = [];
+      if (startSnap) pts.push({ ...startSnap });
+      for (let i = iStart; i <= iEnd; i++) {
+        const cur = decimated[i];
+        if (pts.length > 0 && Math.hypot(cur.x - pts[pts.length - 1].x, cur.z - pts[pts.length - 1].z) < 12.0) continue;
+        pts.push(cur);
+      }
+      if (endSnap) {
+        if (pts.length > 0 && Math.hypot(endSnap.x - pts[pts.length - 1].x, endSnap.z - pts[pts.length - 1].z) < 12.0) {
+          pts[pts.length - 1] = { ...endSnap };
+        } else {
+          pts.push({ ...endSnap });
+        }
+      }
+
+      if (pts.length >= 2) {
         highways.push({
-          from: stA.id,
-          to: stB.id,
+          from: startSnap ? null : stA.id,
+          to: endSnap ? null : stB.id,
           points: pts
         });
         for (let i = 0; i < pts.length - 1; i++) {
-          markGlobalSeg(pts[i].x, pts[i].z, pts[i + 1].x, pts[i + 1].z, 14, 2);
+          markGlobalSeg(pts[i].x, pts[i].z, pts[i + 1].x, pts[i + 1].z, 16, 2);
         }
       }
     }

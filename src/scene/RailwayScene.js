@@ -53,6 +53,7 @@ import {
   addLevelCrossings3DToTrackChunks,
   RoadTrafficSystem
 } from './viaductCrossings.js';
+import { buildUnifiedPlanarRoadGeometries } from './roadNetworkMesh.js';
 import { TrainSoundEngine } from '../audio/TrainSoundEngine.js';
 import {
   TrainSimulator,
@@ -608,11 +609,11 @@ export class RailwayScene {
       side: THREE.DoubleSide,
       depthWrite: false
     });
-    this._streetCaseMat = this._createCityRtSidewalkMaterial(-1);
-    this._streetFillMat = this._createCityRtRoadFillMaterial(-4);
+    this._streetCaseMat = this._createCityRtSidewalkMaterial(-2);
+    this._streetFillMat = this._createCityRtRoadFillMaterial(-2);
     this._avenueCaseMat = this._createCityRtSidewalkMaterial(-2);
-    this._avenueFillMat = this._createCityRtRoadFillMaterial(-5);
-    this._hwyGroundFillMat = this._createCityRtRoadFillMaterial(-6);
+    this._avenueFillMat = this._createCityRtRoadFillMaterial(-2);
+    this._hwyGroundFillMat = this._createCityRtRoadFillMaterial(-2);
     this._coastLineMat = new THREE.LineBasicMaterial({
       color: 0x4f88b0,
       transparent: true,
@@ -3706,25 +3707,11 @@ export class RailwayScene {
               vec2 wpM = vTerrainWorldPos.xz * 100.0;
               float fwM = max(fwidth(wpM.x), fwidth(wpM.y));
               float closeVis = 1.0 - smoothstep(0.45, 1.85, fwM);
-              vec2 cellId = floor(wpM / 24.0);
-              vec2 cellUv = fract(wpM / 24.0) - 0.5;
-              float cRand = fract(sin(dot(cellId, vec2(127.1, 311.7))) * 43758.5453);
-              if (cRand > 0.46) {
-                vec2 boxHalf = vec2(0.26 + 0.10 * fract(cRand * 13.7), 0.24 + 0.10 * fract(cRand * 29.3));
-                vec2 q = abs(cellUv) - boxHalf;
-                float sdf = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.055;
-                float aaG = max(0.012, (fwM / 24.0) * 1.25);
-                float inLawn = 1.0 - smoothstep(-aaG, aaG, sdf);
-                float lawnBorder = (1.0 - smoothstep(0.0, aaG * 1.6, abs(sdf))) * closeVis;
-                vec3 turfCol = mix(vec3(0.165, 0.295, 0.086), vec3(0.225, 0.355, 0.112), fract(cRand * 47.0));
-                diffuseColor.rgb = mix(diffuseColor.rgb, turfCol, inLawn * urbanPlazaMask * 0.90);
-                diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.030, 0.024, 0.020), lawnBorder * urbanPlazaMask * 0.44);
-              }
               if (closeVis > 0.01) {
-                vec2 pv = abs(fract(wpM / 3.6) - 0.5);
-                float pAa = max(0.015, fwM / 3.6);
-                float pLine = smoothstep(0.47 - pAa, 0.495, max(pv.x, pv.y));
-                diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 0.86, pLine * closeVis * urbanPlazaMask * 0.42);
+                vec2 pv = abs(fract(wpM / 3.8) - 0.5);
+                float pAa = max(0.015, fwM / 3.8);
+                float pLine = smoothstep(0.475 - pAa, 0.496, max(pv.x, pv.y));
+                diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 0.90, pLine * closeVis * urbanPlazaMask * 0.36);
               }
             }
           }`
@@ -4118,14 +4105,7 @@ export class RailwayScene {
       }/*.*/
     }
 
-    // 3. Global Ground Arterial Avenues (all casings strictly below all fills so every junction fuses seamlessly!)
-    if (roadAnalysis.avenueGroundSegs.length > 0) {
-      const casingMesh = this._buildDraped3DSegmentQuads(roadAnalysis.avenueGroundSegs, 0.056, 0.0145, 0xd9d1c3, 5, -2, this._avenueCaseMat);
-      const fillMesh = this._buildDraped3DSegmentQuads(roadAnalysis.avenueGroundSegs, 0.044, 0.022, 0x5c5753, 8, -5, this._avenueFillMat);
-      casingMesh.receiveShadow = true;
-      fillMesh.receiveShadow = true;
-      this.urbanGroup.add(casingMesh, fillMesh);
-    }
+    // 3. Ground Arterial Avenues & Ground National Highways are mounted per-chunk via non-overlapping dedicated-intersection meshes!
 
     // 4. Global 3D Intercity National Highways + 3D Road-Over-Rail Overpasses + Arched Overpass Piers + Smooth 3D Automobile Traffic!
     if (this._hwyCaseMat) this._hwyCaseMat.dispose();
@@ -4422,13 +4402,47 @@ export class RailwayScene {
       }
     }
 
-    if (hwyGroundSegs.length > 0) {
-      const hwyGroundCase = this._buildDraped3DSegmentQuads(hwyGroundSegs, 0.068, 0.016, 0xb5afa2, 6, -3, this._avenueCaseMat);
-      const hwyGroundFill = this._buildDraped3DSegmentQuads(hwyGroundSegs, 0.054, 0.024, 0x5e6164, 9, -6, this._hwyGroundFillMat);
-      hwyGroundCase.receiveShadow = true;
-      hwyGroundFill.receiveShadow = true;
-      this.urbanGroup.add(hwyGroundCase, hwyGroundFill);
-    }
+    // Index all macro ground avenues (tier 2) & ground national highways (tier 3) into a 500m spatial grid for unified per-chunk planar intersection meshes!
+    this._macroRoadHashCellM = 500;
+    this._macroGroundRoadList = [];
+    this._macroGroundRoadHash = new Map();
+    const addMacroGroundRoad = (s, tier) => {
+      const idx = this._macroGroundRoadList.length;
+      const item = {
+        x0: s.x0,
+        z0: s.z0,
+        x1: s.x1,
+        z1: s.z1,
+        tier,
+        minX: Math.min(s.x0, s.x1),
+        maxX: Math.max(s.x0, s.x1),
+        minZ: Math.min(s.z0, s.z1),
+        maxZ: Math.max(s.z0, s.z1)
+      };
+      this._macroGroundRoadList.push(item);
+      const c0 = Math.floor((item.minX - 20) / this._macroRoadHashCellM);
+      const c1 = Math.floor((item.maxX + 20) / this._macroRoadHashCellM);
+      const r0 = Math.floor((item.minZ - 20) / this._macroRoadHashCellM);
+      const r1 = Math.floor((item.maxZ + 20) / this._macroRoadHashCellM);
+      for (let cx = c0; cx <= c1; cx++) {
+        for (let cz = r0; cz <= r1; cz++) {
+          const k = packChunkKey(cx, cz);
+          let bkt = this._macroGroundRoadHash.get(k);
+          if (!bkt) {
+            bkt = [];
+            this._macroGroundRoadHash.set(k, bkt);
+          }
+          bkt.push(idx);
+        }
+      }
+      const mx = (s.x0 + s.x1) * 0.5 * WORLD_SCALE;
+      const mz = (s.z0 + s.z1) * 0.5 * WORLD_SCALE;
+      const my = this._sampleTerrainMeshY(mx, mz);
+      const ch = getOrCreateChunk(mx, mz);
+      expandChunkBounds(ch, mx, my, my + 0.05, mz, Math.hypot(s.x1 - s.x0, s.z1 - s.z0) * 0.5 * WORLD_SCALE + 0.1);
+    };
+    for (let i = 0; i < roadAnalysis.avenueGroundSegs.length; i++) addMacroGroundRoad(roadAnalysis.avenueGroundSegs[i], 2.0);
+    for (let i = 0; i < hwyGroundSegs.length; i++) addMacroGroundRoad(hwyGroundSegs[i], 3.0);
 
     const overpassBuilt = build3DRoadOverpassesAndPiers({
       overpassSegments: [...roadAnalysis.avenueOverpassSegs, ...roadAnalysis.localOverpassSegs],
@@ -4748,6 +4762,9 @@ export class RailwayScene {
         lod1Group: null,
         lod2Group: null,
         localFillMesh: null,
+        arterialFillMesh: null,
+        sidewalkMesh: null,
+        _macroRoadGroup: null,
         wardShedGroup: null,
         treeMeshes: [],
         sphere,
@@ -4768,10 +4785,13 @@ export class RailwayScene {
         }
       }
       if (!hasLazyChunkGen) {
-        this._mountChunkRoadMeshes(worldCh, worldCh.localStreets, this._roadCrossingAnalysis);
+        this._mountChunkRoadMeshes(worldCh, worldCh.localStreets, this._roadCrossingAnalysis, false);
         this._mountChunkBuildingAndTreeMeshes(worldCh);
-      } else if (hasMacroBldgs) {
-        this._mountChunkMacroLandmarks(worldCh);
+      } else {
+        this._mountChunkRoadMeshes(worldCh, [], this._roadCrossingAnalysis, true);
+        if (hasMacroBldgs) {
+          this._mountChunkMacroLandmarks(worldCh);
+        }
       }
     }
   }
@@ -4855,21 +4875,163 @@ export class RailwayScene {
     ch.root.add(macroGroup);
   }
 
-  _mountChunkRoadMeshes(ch, groundSegs, analysis) {
-    if (groundSegs && groundSegs.length > 0) {
-      const caseMesh = this._buildDraped3DSegmentQuads(groundSegs, 0.034, 0.013, 0xb5afa2, 4, -1, this._streetCaseMat, analysis);
-      caseMesh.frustumCulled = false;
-      caseMesh.receiveShadow = true;
-      ch.lod0Group.add(caseMesh);
+  _queryMacroGroundRoadsInBox(minX, minZ, maxX, maxZ) {
+    if (!this._macroGroundRoadHash || !this._macroGroundRoadList) return [];
+    const cell = this._macroRoadHashCellM || 500;
+    const c0 = Math.floor(minX / cell);
+    const c1 = Math.floor(maxX / cell);
+    const r0 = Math.floor(minZ / cell);
+    const r1 = Math.floor(maxZ / cell);
+    const seen = new Set();
+    const out = [];
+    for (let cx = c0; cx <= c1; cx++) {
+      for (let cz = r0; cz <= r1; cz++) {
+        const bkt = this._macroGroundRoadHash.get(packChunkKey(cx, cz));
+        if (!bkt) continue;
+        for (let i = 0; i < bkt.length; i++) {
+          const idx = bkt[i];
+          if (seen.has(idx)) continue;
+          seen.add(idx);
+          const it = this._macroGroundRoadList[idx];
+          if (it.maxX < minX || it.minX > maxX || it.maxZ < minZ || it.minZ > maxZ) continue;
+          out.push(it);
+        }
+      }
+    }
+    return out;
+  }
 
-      const localFillMesh = this._buildDraped3DSegmentQuads(groundSegs, 0.026, 0.020, 0x5e6164, 7, -4, this._streetFillMat, analysis);
-      localFillMesh.frustumCulled = false;
-      localFillMesh.receiveShadow = true;
-      ch.localFillMesh = localFillMesh;
-      ch.root.add(localFillMesh);
+  _evalUnifiedRoadSurfaceY(vx, vz, localAnalysis = null) {
+    const yLift = 0.018;
+    const globalAn = this._roadCrossingAnalysis;
+    const nearLocal = localAnalysis ? localAnalysis.isNearLevelCrossing(vx, vz, vx, vz) : false;
+    const nearGlobal = !nearLocal && globalAn ? globalAn.isNearLevelCrossing(vx, vz, vx, vz) : false;
+    let y;
+    if (nearLocal) {
+      y = localAnalysis.evalGroundRoadY(vx, vz, yLift, 1.0);
+    } else if (nearGlobal) {
+      y = globalAn.evalGroundRoadY(vx, vz, yLift, 1.0);
+    } else {
+      y = Math.max(0.005, this._sampleTerrainMeshY(vx, vz)) + yLift;
+    }
+    const c0 = Math.floor((vx - 0.05) / 0.5), c1 = Math.floor((vx + 0.05) / 0.5);
+    const r0 = Math.floor((vz - 0.05) / 0.5), r1 = Math.floor((vz + 0.05) / 0.5);
+    for (let r = r0; r <= r1; r++) {
+      for (let c = c0; c <= c1; c++) {
+        const bkt = this._trackClearGrid.get(packChunkKey(c, r));
+        if (!bkt) continue;
+        for (let bi = 0; bi < bkt.length; bi++) {
+          const ts = bkt[bi];
+          if (ts.isTunnel) continue;
+          const dx = ts.bx - ts.ax, dz = ts.bz - ts.az;
+          const l2 = dx * dx + dz * dz;
+          const t = l2 > 1e-9 ? Math.max(0, Math.min(1, ((vx - ts.ax) * dx + (vz - ts.az) * dz) / l2)) : 0;
+          if (Math.hypot(vx - (ts.ax + dx * t), vz - (ts.az + dz * t)) <= ts.halfClearU + 0.024) {
+            const tsY = ts.yA + (ts.yB - ts.yA) * t;
+            if (y > tsY - 0.0008 && y < tsY + 0.052) y = tsY - 0.0008;
+          }
+        }
+      }
+    }
+    return y;
+  }
+
+  _mountChunkRoadMeshes(ch, groundSegs, analysis, isMacroOnly = false) {
+    const chunkSizeM = CHUNK_SIZE_U / WORLD_SCALE;
+    const minXM = ch.cx * chunkSizeM;
+    const maxXM = minXM + chunkSizeM;
+    const minZM = ch.cz * chunkSizeM;
+    const maxZM = minZM + chunkSizeM;
+    const haloM = 200;
+
+    const macroSegs = this._queryMacroGroundRoadsInBox(minXM - haloM, minZM - haloM, maxXM + haloM, maxZM + haloM);
+    const combined = [];
+    for (let i = 0; i < macroSegs.length; i++) combined.push(macroSegs[i]);
+    if (groundSegs && groundSegs.length > 0) {
+      for (let i = 0; i < groundSegs.length; i++) {
+        const s = groundSegs[i];
+        combined.push({ x0: s.x0, z0: s.z0, x1: s.x1, z1: s.z1, tier: 1.0 });
+      }
     }
 
-    if (ch.wardComplexes && ch.wardComplexes.length > 0 && !ch.wardShedGroup) {
+    if (!isMacroOnly && ch._macroRoadGroup) {
+      if (ch._macroSidewalkGroup) {
+        this._clearGroup(ch._macroSidewalkGroup);
+        ch.lod0Group.remove(ch._macroSidewalkGroup);
+        ch._macroSidewalkGroup = null;
+      }
+      this._clearGroup(ch._macroRoadGroup);
+      ch.root.remove(ch._macroRoadGroup);
+      ch._macroRoadGroup = null;
+    }
+
+    if (combined.length > 0) {
+      const { sidewalkGeo, arterialAsphaltGeo, localAsphaltGeo } = buildUnifiedPlanarRoadGeometries({
+        segments: combined,
+        clipBox: { minX: minXM, minZ: minZM, maxX: maxXM, maxZ: maxZM },
+        worldScale: WORLD_SCALE,
+        evalRoadYFn: (ux, uz) => this._evalUnifiedRoadSurfaceY(ux, uz, analysis),
+        isCutOutFn: (ux, uy, uz) => this._isTerrainCutOutAt(ux, uy, uz)
+      });
+
+      if (isMacroOnly) {
+        if (sidewalkGeo || arterialAsphaltGeo) {
+          const mRoadGrp = new THREE.Group();
+          if (arterialAsphaltGeo) {
+            const aMesh = new THREE.Mesh(arterialAsphaltGeo, this._avenueFillMat);
+            aMesh.frustumCulled = false;
+            aMesh.receiveShadow = true;
+            aMesh.renderOrder = 7;
+            aMesh.userData.sharedMaterials = true;
+            mRoadGrp.add(aMesh);
+          }
+          ch._macroRoadGroup = mRoadGrp;
+          ch.root.add(mRoadGrp);
+
+          if (sidewalkGeo) {
+            const mSwGrp = new THREE.Group();
+            const swMesh = new THREE.Mesh(sidewalkGeo, this._avenueCaseMat);
+            swMesh.frustumCulled = false;
+            swMesh.receiveShadow = true;
+            swMesh.renderOrder = 5;
+            swMesh.userData.sharedMaterials = true;
+            mSwGrp.add(swMesh);
+            ch._macroSidewalkGroup = mSwGrp;
+            ch.lod0Group.add(mSwGrp);
+          }
+        }
+      } else {
+        if (sidewalkGeo) {
+          const swMesh = new THREE.Mesh(sidewalkGeo, this._streetCaseMat);
+          swMesh.frustumCulled = false;
+          swMesh.receiveShadow = true;
+          swMesh.renderOrder = 5;
+          swMesh.userData.sharedMaterials = true;
+          ch.sidewalkMesh = swMesh;
+          ch.lod0Group.add(swMesh);
+        }
+        if (arterialAsphaltGeo) {
+          const artMesh = new THREE.Mesh(arterialAsphaltGeo, this._avenueFillMat);
+          artMesh.frustumCulled = false;
+          artMesh.receiveShadow = true;
+          artMesh.renderOrder = 7;
+          artMesh.userData.sharedMaterials = true;
+          ch.arterialFillMesh = artMesh;
+          ch.root.add(artMesh);
+        }
+        if (localAsphaltGeo) {
+          const locMesh = new THREE.Mesh(localAsphaltGeo, this._streetFillMat);
+          locMesh.frustumCulled = false;
+          locMesh.receiveShadow = true;
+          locMesh.renderOrder = 7;
+          locMesh.userData.sharedMaterials = true;
+          ch.localFillMesh = locMesh;
+          ch.root.add(locMesh);
+        }
+      }
+    }
+
+    if (!isMacroOnly && ch.wardComplexes && ch.wardComplexes.length > 0 && !ch.wardShedGroup) {
       const shedTrackQuery = {
         maxRailYInRadius: (ux, uz, radU) => this._maxTrackRailYInRadius(ux, uz, radU),
         isBoxClearOfTracks: (ux, uz, radU, yBot, yTop) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop)
@@ -4967,15 +5129,21 @@ export class RailwayScene {
     if (!this.urbanData || typeof this.urbanData.ensureChunkRoads !== 'function') return;
 
     const chunkSizeM = CHUNK_SIZE_U / WORLD_SCALE;
+    const minXM = ch.cx * chunkSizeM;
+    const maxXM = minXM + chunkSizeM;
+    const minZM = ch.cz * chunkSizeM;
+    const maxZM = minZM + chunkSizeM;
+    const inChunkM = (wx, wz) => wx >= minXM && wx < maxXM && wz >= minZM && wz < maxZM;
+
     const roadState = this.urbanData.ensureChunkRoads(ch.cx, ch.cz, chunkSizeM);
-    const localStreets = roadState?.localStreets || [];
+    const haloLocalStreets = roadState?.haloLocalStreets || roadState?.localStreets || [];
 
     let localAnalysis = null;
-    let groundSegs = [];
-    if (localStreets.length > 0) {
+    let haloGroundSegs = [];
+    if (haloLocalStreets.length > 0) {
       localAnalysis = analyzeUrbanRoadRailCrossings({
         avenues: [],
-        localStreets,
+        localStreets: haloLocalStreets,
         trackClearGrid: this._trackClearGrid,
         sampleTerrainYFn: (ux, uz) => this._sampleTerrainMeshY(ux, uz),
         isTerrainCutOutFn: (ux, uy, uz) => this._isTerrainCutOutAt(ux, uy, uz),
@@ -4983,10 +5151,11 @@ export class RailwayScene {
         isNearAnyStationFn: (ux, uz) => this._isNearAnyStationZone(ux, uz, 8),
         worldScale: WORLD_SCALE
       });
-      groundSegs = localAnalysis.localGroundSegs;
+      haloGroundSegs = localAnalysis.localGroundSegs;
 
-      for (let i = 0; i < groundSegs.length; i++) {
-        const s = groundSegs[i];
+      for (let i = 0; i < haloGroundSegs.length; i++) {
+        const s = haloGroundSegs[i];
+        if (!inChunkM((s.x0 + s.x1) * 0.5, (s.z0 + s.z1) * 0.5)) continue;
         const ax = s.x0 * WORLD_SCALE, az = s.z0 * WORLD_SCALE;
         const bx = s.x1 * WORLD_SCALE, bz = s.z1 * WORLD_SCALE;
         const yA = localAnalysis.evalGroundRoadY(ax, az, 0.018, 1.0);
@@ -4994,9 +5163,10 @@ export class RailwayScene {
         this._roadClearIndex.addRoadSegment(ax, az, bx, bz, yA, yB, 0.034, false);
       }
 
-      if (localAnalysis.localOverpassSegs.length > 0) {
+      const ownedOverpasses = localAnalysis.localOverpassSegs.filter(s => inChunkM((s.x0 + s.x1) * 0.5, (s.z0 + s.z1) * 0.5));
+      if (ownedOverpasses.length > 0) {
         const ovBuilt = build3DRoadOverpassesAndPiers({
-          overpassSegments: localAnalysis.localOverpassSegs,
+          overpassSegments: ownedOverpasses,
           highwayBridgeRuns: [],
           roadIndex: this._roadClearIndex,
           isBoxClearOfTracksFn: (ux, uz, radU, yBot, yTop, skipId) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop, skipId),
@@ -5021,9 +5191,14 @@ export class RailwayScene {
         }
       }
 
-      if (localAnalysis.levelCrossings.length > 0 && this.structureGroup) {
+      const ownedCrossings = localAnalysis.levelCrossings.filter(lc => {
+        const wx = (lc.ux !== undefined ? lc.ux / WORLD_SCALE : lc.x) || 0;
+        const wz = (lc.uz !== undefined ? lc.uz / WORLD_SCALE : lc.z) || 0;
+        return inChunkM(wx, wz);
+      });
+      if (ownedCrossings.length > 0 && this.structureGroup) {
         addLevelCrossings3DToTrackChunks({
-          levelCrossings: localAnalysis.levelCrossings,
+          levelCrossings: ownedCrossings,
           trackDetailSystem: this._trackDetailSystem,
           evalGroundRoadY: localAnalysis.evalGroundRoadY,
           isBoxClearOfTracksFn: (ux, uz, radU, yBot, yTop) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop)
@@ -5035,7 +5210,7 @@ export class RailwayScene {
       }
     }
 
-    this._mountChunkRoadMeshes(ch, groundSegs, localAnalysis);
+    this._mountChunkRoadMeshes(ch, haloGroundSegs, localAnalysis, false);
     ch.currentLod = -1;
   }
 
@@ -5191,20 +5366,16 @@ export class RailwayScene {
              if (tier > 0.5) {
                float uAbs = abs(vRoadUV.x);
                float dAlong = vRoadUV.y;
-               float segLen = abs(vRoadUV.z);
-               float dStart = (vRoadUV.z > 0.0) ? dAlong : 1e4;
-               float dEnd = (vRoadUV.w > 0.0) ? (segLen - dAlong) : 1e4;
-               float distJ = min(dStart, dEnd);
-               float juncFade = smoothstep(3.8, 6.2, distJ);
-               float uFw = max(fwidth(uAbs), 0.010);
+               float uFw = max(fwidth(uAbs), 0.008);
                float dFw = max(fwidth(dAlong), 0.05);
-               float detailVis = 1.0 - smoothstep(0.12, 0.30, uFw);
+               float detailVis = 1.0 - smoothstep(0.10, 0.24, uFw);
                float jDist = abs(fract(dAlong / 2.8 + 0.5) - 0.5) * 2.8;
-               float paverTick = (1.0 - smoothstep(0.03, 0.03 + dFw * 1.1, jDist))
-                               * smoothstep(0.74, 0.80, uAbs) * juncFade * detailVis;
-               diffuseColor.rgb *= (1.0 - paverTick * 0.10);
-               float outerInk = smoothstep(0.92 - uFw, 0.92 + uFw * 0.7, uAbs) * juncFade * detailVis;
-               diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.023, 0.017, 0.014), outerInk * 0.54);
+               float paverTick = (1.0 - smoothstep(0.03, 0.03 + dFw * 1.1, jDist)) * detailVis;
+               diffuseColor.rgb *= (1.0 - paverTick * 0.08);
+               float innerCurb = (1.0 - smoothstep(0.76, 0.785 + uFw * 0.6, uAbs)) * detailVis;
+               diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 0.76, innerCurb * 0.50);
+               float outerInk = smoothstep(0.94 - uFw, 0.94 + uFw * 0.7, uAbs) * detailVis;
+               diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.023, 0.017, 0.014), outerInk * 0.56);
              }
            }`
         )
@@ -5273,10 +5444,10 @@ export class RailwayScene {
 
                float paintMask = 0.0;
 
-               // 1. Symmetric CityRT zebra crosswalks & stop bars at real intersections
-               if (segLen >= 17.0 && detailVis > 0.01) {
-                 float zStart = (tier > 1.5) ? 5.6 : 5.7;
-                 float zEnd   = (tier > 1.5) ? 8.8 : 8.1;
+               // 1. Symmetric CityRT zebra crosswalks & stop bars right outside trimmed intersection portals!
+               if (segLen >= 7.5 && detailVis > 0.01) {
+                 float zStart = 0.55;
+                 float zEnd   = (tier > 1.5) ? 3.45 : 2.85;
                  float inZebraAlong = smoothstep(zStart - dFw, zStart + dFw, distJ)
                                     * (1.0 - smoothstep(zEnd - dFw, zEnd + dFw, distJ));
                  float inZebraAcross = 1.0 - smoothstep(0.86 - uFw, 0.86 + uFw, uAbs);
@@ -5286,14 +5457,14 @@ export class RailwayScene {
                  float zebraBar = 1.0 - smoothstep(0.48 - sFw, 0.48 + sFw, sPhase);
                  paintMask = max(paintMask, inZebraAlong * inZebraAcross * zebraBar);
 
-                 float sbPos = zEnd + 1.05;
-                 float inStopAlong = 1.0 - smoothstep(0.24 - dFw * 0.5, 0.24 + dFw * 0.6, abs(distJ - sbPos));
-                 paintMask = max(paintMask, inStopAlong * inZebraAcross * 0.90);
+                 float sbPos = zEnd + 0.95;
+                 float inStopAlong = 1.0 - smoothstep(0.22 - dFw * 0.5, 0.22 + dFw * 0.6, abs(distJ - sbPos));
+                 paintMask = max(paintMask, inStopAlong * inZebraAcross * 0.88);
                }
 
-               // 2. Dashed center lane divider
-               if ((tier > 1.5 || segLen >= 25.0) && detailVis > 0.01) {
-                 float clearOfJunc = smoothstep(10.5, 11.5, distJ);
+               // 2. Dashed center lane divider (never enters dedicated intersection polygons)
+               if ((tier > 1.5 || segLen >= 13.0) && detailVis > 0.01) {
+                 float clearOfJunc = smoothstep(4.9, 5.8, distJ);
                  float centerHalfW = (tier > 1.5) ? 0.038 : 0.044;
                  float inCenter = 1.0 - smoothstep(centerHalfW - uFw * 0.8, centerHalfW + uFw * 0.9, uAbs);
                  float dashPeriod = (tier > 1.5) ? 9.0 : 7.5;
@@ -5301,15 +5472,7 @@ export class RailwayScene {
                  float pFw = min(0.22, dFw / dashPeriod);
                  float inDash = smoothstep(0.06, 0.06 + pFw, dashPhase)
                               * (1.0 - smoothstep(0.48 - pFw, 0.48 + pFw, dashPhase));
-                 paintMask = max(paintMask, clearOfJunc * inCenter * inDash * ((tier > 1.5) ? 0.92 : 0.72));
-               }
-
-               // 3. Subtle curb-side lane edge line on arterial avenues & highways
-               if (tier > 1.5 && detailVis > 0.01) {
-                 float clearShoulder = smoothstep(5.4, 6.4, distJ);
-                 float shDist = abs(uAbs - 0.90);
-                 float inShoulder = 1.0 - smoothstep(0.024 - uFw * 0.6, 0.024 + uFw * 0.8, shDist);
-                 paintMask = max(paintMask, clearShoulder * inShoulder * 0.52);
+                 paintMask = max(paintMask, clearOfJunc * inCenter * inDash * ((tier > 1.5) ? 0.90 : 0.72));
                }
 
                float envDim = clamp(dot(diffuseColor.rgb, vec3(0.3333)) / 0.096, 0.28, 1.05);
@@ -5894,8 +6057,8 @@ export class RailwayScene {
           tx, tz, nx, nz, topY, fasY, botY,
           olx, olz, ilx, ilz, wlx, wlz, wrx, wrz, irx, irz, orx, orz
         } = rs;
-        const parYL = dropLeft[r] ? topY : topY + parapetH;
-        const parYR = dropRight[r] ? topY : topY + parapetH;
+        const parYL = dropLeft[r] ? (topY - 0.0008) : (topY + parapetH);
+        const parYR = dropRight[r] ? (topY - 0.0008) : (topY + parapetH);
 
         const ringBase = positions.length / 3;
         // 0,1: Outer Left Vertical Parapet & Fascia Side Wall (-N)
@@ -5936,17 +6099,23 @@ export class RailwayScene {
         if (prevBase >= 0) {
           const b = prevBase;
           const nb = ringBase;
-          indices.push(b + 0, nb + 0, nb + 1, b + 0, nb + 1, b + 1);
-          indices.push(b + 10, nb + 10, nb + 11, b + 10, nb + 11, b + 11);
+          const hideEmbedLeft = dropLeft[r] === 1 && dropLeft[r - 1] === 1;
+          const hideEmbedRight = dropRight[r] === 1 && dropRight[r - 1] === 1;
+          if (!hideEmbedLeft) {
+            indices.push(b + 0, nb + 0, nb + 1, b + 0, nb + 1, b + 1);
+            indices.push(b + 4, b + 5, nb + 5, b + 4, nb + 5, nb + 4);
+            indices.push(b + 8, b + 9, nb + 9, b + 8, nb + 9, nb + 8);
+            indices.push(b + 14, nb + 14, nb + 15, b + 14, nb + 15, b + 15);
+          }
+          if (!hideEmbedRight) {
+            indices.push(b + 2, b + 3, nb + 3, b + 2, nb + 3, nb + 2);
+            indices.push(b + 6, b + 7, nb + 7, b + 6, nb + 7, nb + 6);
+            indices.push(b + 10, nb + 10, nb + 11, b + 10, nb + 11, b + 11);
+            indices.push(b + 16, nb + 16, nb + 17, b + 16, nb + 17, b + 17);
+          }
           indices.push(b + 18, nb + 18, nb + 19, b + 18, nb + 19, b + 19);
-          indices.push(b + 2, b + 3, nb + 3, b + 2, nb + 3, nb + 2);
-          indices.push(b + 8, b + 9, nb + 9, b + 8, nb + 9, nb + 8);
           indices.push(b + 20, b + 21, nb + 21, b + 20, nb + 21, nb + 20);
-          indices.push(b + 4, b + 5, nb + 5, b + 4, nb + 5, nb + 4);
-          indices.push(b + 6, b + 7, nb + 7, b + 6, nb + 7, nb + 6);
           indices.push(b + 12, b + 13, nb + 13, b + 12, nb + 13, nb + 12);
-          indices.push(b + 14, nb + 14, nb + 15, b + 14, nb + 15, b + 15);
-          indices.push(b + 16, nb + 16, nb + 17, b + 16, nb + 17, b + 17);
           indices.push(b + 22, nb + 22, nb + 23, b + 22, nb + 23, b + 23);
         }
         prevBase = ringBase;
@@ -5986,8 +6155,8 @@ export class RailwayScene {
       color: colorHex,
       side: THREE.DoubleSide,
       polygonOffset: true,
-      polygonOffsetFactor: 1,
-      polygonOffsetUnits: 1
+      polygonOffsetFactor: 2,
+      polygonOffsetUnits: 2
     });
     return { geo, mesh: new THREE.Mesh(geo, mat) };
   }
@@ -7222,7 +7391,9 @@ export class RailwayScene {
 
     this._buildDeadEndStationPlatformStubs3D(throatStats, allPiers, allPierChains);
 
-    for (const line of lines) {
+    for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+      const line = lines[lineIdx];
+      const lineDeckYLift = 0.0175 + (lineIdx % 7) * 0.00022;
       const group = new THREE.Group();
       const dimmableMaterials = [];
       const progressiveGeometries = [];
@@ -7455,7 +7626,7 @@ export class RailwayScene {
               if (vs.i1 <= vs.i0) continue;
               const vStartR = vs.i0 / Math.max(1, stakes.length - 1);
               const vEndR = vs.i1 / Math.max(1, stakes.length - 1);
-              const girder = this._build3DViaductGirderMesh(stakes, vs.i0, vs.i1, deckBoundsFn, 0.028, 'viaduct', 0xd7dde3, 0.0195, false, line.id);
+              const girder = this._build3DViaductGirderMesh(stakes, vs.i0, vs.i1, deckBoundsFn, 0.028, 'viaduct', 0xd7dde3, lineDeckYLift, false, line.id);
               group.add(girder.mesh);
               progressiveGeometries.push({ geo: girder.geo, startR: vStartR, endR: vEndR });
 
@@ -7775,7 +7946,7 @@ export class RailwayScene {
 
       if (isElev) {
         const deckHalfW = info.maxTc === 4 ? 0.118 : 0.068;
-        const girder = this._build3DViaductGirderMesh(stubStakes, 0, 2, deckHalfW, 0.028, 'viaduct', 0xd7dde3, 0.0195, false, `__stub_${st.id}__`);
+        const girder = this._build3DViaductGirderMesh(stubStakes, 0, 2, deckHalfW, 0.028, 'viaduct', 0xd7dde3, 0.01912, false, `__stub_${st.id}__`);
         stubGroup.add(girder.mesh);
         if (allPierChains || allPiers) {
           sampleViaductSpanArchedPiers({

@@ -239,18 +239,19 @@ export class PlanarRoadGraph {
     return nd;
   }
 
-  _insertRawEdgeUnchecked(u, v, isArterial, kind, stationId = null) {
+  _insertRawEdgeUnchecked(u, v, isArterial, kind, stationId = null, halfWOverride = null) {
     if (u === v) return null;
     const nu = this.nodes[u];
     const nv = this.nodes[v];
+    const targetHalfW = halfWOverride ?? this._halfW(isArterial);
     for (const eid of nu.adj) {
       const e = this.edges[eid];
       if (!e.active) continue;
       if ((e.u === u && e.v === v) || (e.u === v && e.v === u)) {
         if (isArterial && !e.isArterial) {
           e.isArterial = true;
-          e.halfW = this._halfW(true);
         }
+        if (targetHalfW > e.halfW) e.halfW = targetHalfW;
         if (kind === 'station_loop') e.kind = 'station_loop';
         return e;
       }
@@ -263,7 +264,7 @@ export class PlanarRoadGraph {
       u,
       v,
       isArterial: Boolean(isArterial),
-      halfW: this._halfW(isArterial),
+      halfW: targetHalfW,
       kind,
       stationId,
       active: true,
@@ -312,8 +313,12 @@ export class PlanarRoadGraph {
     if (e.kind === 'station_loop') midNode.isPlazaLoop = true;
 
     this.deactivateEdge(edgeId);
-    this._insertRawEdgeUnchecked(nu.id, midNode.id, e.isArterial, e.kind, e.stationId);
-    this._insertRawEdgeUnchecked(midNode.id, nv.id, e.isArterial, e.kind, e.stationId);
+    const sub1 = this._insertRawEdgeUnchecked(nu.id, midNode.id, e.isArterial, e.kind, e.stationId, e.halfW);
+    const sub2 = this._insertRawEdgeUnchecked(midNode.id, nv.id, e.isArterial, e.kind, e.stationId, e.halfW);
+    if (e.keepLocked) {
+      if (sub1) sub1.keepLocked = true;
+      if (sub2) sub2.keepLocked = true;
+    }
     return midNode.id;
   }
 
@@ -410,27 +415,82 @@ export class PlanarRoadGraph {
 
   /**
    * Snap a free endpoint (px, pz) onto any nearby street within connectRadiusM
-   * so roads CONNECT into T-junctions instead of stopping 8-15m short or overlapping!
+   * primarily by extending DEAD STRAIGHT along the segment's own axis (ux, uz) so straight
+   * streets NEVER swerve sideways right before an intersection.
    */
-  _snapEndpointToNearbyStreet(px, pz, fromX, fromZ, connectRadiusM = 15.5) {
-    const nearNode = this.findNearestNode(px, pz, connectRadiusM);
-    if (nearNode && Math.hypot(nearNode.x - fromX, nearNode.z - fromZ) > 3.5) {
-      return { x: nearNode.x, z: nearNode.z, snapped: true };
-    }
-    const nearEdges = this.queryActiveEdgesInBox(px, pz, px, pz, connectRadiusM + 2);
-    let bestPt = null;
-    let bestD = connectRadiusM;
-    const dx = px - fromX;
-    const dz = pz - fromZ;
+  _snapEndpointToNearbyStreet(px, pz, fromX, fromZ, connectRadiusM = 15.5, allowLateralSnap = false) {
+    const rdx = px - fromX;
+    const rdz = pz - fromZ;
+    const segLen = Math.hypot(rdx, rdz);
+    if (segLen < 1e-3) return { x: px, z: pz, snapped: false };
+    const ux = rdx / segLen;
+    const uz = rdz / segLen;
+    const maxLatNodeM = allowLateralSnap ? connectRadiusM : 3.6;
+
+    const nearEdges = this.queryActiveEdgesInBox(
+      px - connectRadiusM,
+      pz - connectRadiusM,
+      px + connectRadiusM,
+      pz + connectRadiusM,
+      4
+    );
+    const extStartX = fromX + ux * Math.max(2.0, segLen - connectRadiusM * 0.65);
+    const extStartZ = fromZ + uz * Math.max(2.0, segLen - connectRadiusM * 0.65);
+    const extEndX = px + ux * connectRadiusM;
+    const extEndZ = pz + uz * connectRadiusM;
+
+    let bestRayHit = null;
+    let bestRayDelta = Infinity;
     for (let i = 0; i < nearEdges.length; i++) {
       const e = nearEdges[i];
       const a = this.nodes[e.u];
       const b = this.nodes[e.v];
-      // Do not snap onto an edge we already depart from
+      if (Math.hypot(fromX - a.x, fromZ - a.z) < 2.0 || Math.hypot(fromX - b.x, fromZ - b.z) < 2.0) continue;
+      const ang = unsignedAngleBetween(rdx, rdz, b.x - a.x, b.z - a.z);
+      if (ang < this.minIncidentAngleRad) continue;
+
+      const hit = properOrNearIntersection(extStartX, extStartZ, extEndX, extEndZ, a.x, a.z, b.x, b.z, 2.2);
+      if (!hit) continue;
+      const along = (hit.x - fromX) * ux + (hit.z - fromZ) * uz;
+      const delta = Math.abs(along - segLen);
+      if (along > 4.0 && delta <= connectRadiusM + 1.0 && delta < bestRayDelta) {
+        let hx = hit.x;
+        let hz = hit.z;
+        const latA = Math.abs((a.x - fromX) * uz - (a.z - fromZ) * ux);
+        const latB = Math.abs((b.x - fromX) * uz - (b.z - fromZ) * ux);
+        if (Math.hypot(hx - a.x, hz - a.z) <= 7.5 && latA <= maxLatNodeM) {
+          hx = a.x;
+          hz = a.z;
+        } else if (Math.hypot(hx - b.x, hz - b.z) <= 7.5 && latB <= maxLatNodeM) {
+          hx = b.x;
+          hz = b.z;
+        }
+        bestRayDelta = delta;
+        bestRayHit = { x: hx, z: hz, snapped: true };
+      }
+    }
+    if (bestRayHit) return bestRayHit;
+
+    const nearNode = this.findNearestNode(px, pz, connectRadiusM);
+    if (nearNode && Math.hypot(nearNode.x - fromX, nearNode.z - fromZ) > 3.5) {
+      const lat = Math.abs((nearNode.x - fromX) * uz - (nearNode.z - fromZ) * ux);
+      if (lat <= maxLatNodeM) {
+        return { x: nearNode.x, z: nearNode.z, snapped: true };
+      }
+    }
+
+    let bestPt = null;
+    let bestD = connectRadiusM;
+    for (let i = 0; i < nearEdges.length; i++) {
+      const e = nearEdges[i];
+      const a = this.nodes[e.u];
+      const b = this.nodes[e.v];
       if (Math.hypot(fromX - a.x, fromZ - a.z) < 2.0 || Math.hypot(fromX - b.x, fromZ - b.z) < 2.0) continue;
       const proj = pointToSegProjection(px, pz, a.x, a.z, b.x, b.z);
       if (proj.dist <= bestD) {
-        const ang = unsignedAngleBetween(dx, dz, b.x - a.x, b.z - a.z);
+        const lat = Math.abs((proj.x - fromX) * uz - (proj.z - fromZ) * ux);
+        if (lat > maxLatNodeM) continue;
+        const ang = unsignedAngleBetween(rdx, rdz, b.x - a.x, b.z - a.z);
         if (ang >= this.minIncidentAngleRad) {
           bestD = proj.dist;
           bestPt = { x: proj.x, z: proj.z, snapped: true };
@@ -442,7 +502,7 @@ export class PlanarRoadGraph {
 
   /**
    * Insert a straight road segment into the planar graph:
-   * - Connects endpoints cleanly onto nearby streets/nodes
+   * - Connects endpoints cleanly onto nearby streets/nodes without sideways swerving
    * - Splits any crossed street at >= minCrossingAngle into a 4-way vertex (rejects shallow crossings!)
    * - Guarantees ZERO overlap with existing streets
    */
@@ -453,20 +513,29 @@ export class PlanarRoadGraph {
       stationId = null,
       stopAtFirstHit = false,
       snapEndRadiusM = 15.5,
+      allowLateralSnap = false,
       minLenM = 8.0,
       isSubSegAllowed = null,
       nodeMeta = null
     } = opts;
 
-    const startNear = this.findNearestNode(x0, z0, Math.max(this.snapTolM, 7.5));
-    const sx0 = startNear ? startNear.x : x0;
-    const sz0 = startNear ? startNear.z : z0;
+    const rdx0 = x1 - x0;
+    const rdz0 = z1 - z0;
+    const rLen0 = Math.hypot(rdx0, rdz0) || 1;
+    const rux0 = rdx0 / rLen0;
+    const ruz0 = rdz0 / rLen0;
+
+    const startNear = this.findNearestNode(x0, z0, Math.max(this.snapTolM, 6.5));
+    const startLat = startNear ? Math.abs((startNear.x - x0) * ruz0 - (startNear.z - z0) * rux0) : Infinity;
+    const useStartNear = startNear && (allowLateralSnap || startLat <= 3.6 || Math.hypot(startNear.x - x0, startNear.z - z0) <= 3.6);
+    const sx0 = useStartNear ? startNear.x : x0;
+    const sz0 = useStartNear ? startNear.z : z0;
 
     let sx1 = x1;
     let sz1 = z1;
     let endSnapped = false;
     if (snapEndRadiusM > 0) {
-      const snappedEnd = this._snapEndpointToNearbyStreet(x1, z1, sx0, sz0, snapEndRadiusM);
+      const snappedEnd = this._snapEndpointToNearbyStreet(x1, z1, sx0, sz0, snapEndRadiusM, allowLateralSnap);
       sx1 = snappedEnd.x;
       sz1 = snappedEnd.z;
       endSnapped = snappedEnd.snapped;
@@ -684,7 +753,8 @@ export class PlanarRoadGraph {
         const vx = (tx - u.x) / tDist;
         const vz = (tz - u.z) / tDist;
         const dot = dirX * vx + dirZ * vz;
-        if (dot < -0.25) continue;
+        const minDot = e0.kind === 'rural_road' ? 0.15 : 0.78;
+        if (dot < minDot) continue;
 
         if (nearA) {
           const rayAng = rayAngleBetween(u.x - a.x, u.z - a.z, b.x - a.x, b.z - a.z);
@@ -731,7 +801,7 @@ export class PlanarRoadGraph {
       let changed = false;
       for (let i = 0; i < this.edges.length; i++) {
         const e = this.edges[i];
-        if (!e.active || e.kind === 'station_loop') continue;
+        if (!e.active || e.kind === 'station_loop' || e.keepLocked) continue;
         const degU = this.nodes[e.u].adj.size;
         const degV = this.nodes[e.v].adj.size;
         if (degU !== 1 && degV !== 1) continue;
@@ -753,6 +823,7 @@ export class PlanarRoadGraph {
             }
           }
           if (!nextE || !nextE.active) break;
+          if (nextE.keepLocked) { chainLen = effMaxStub + 999; break; }
           chainLen += nextE.len;
           prevEdge = nextE.id;
           cur = nextE.u === cur ? nextE.v : nextE.u;

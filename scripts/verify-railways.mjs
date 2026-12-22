@@ -3,6 +3,8 @@ import { RailwayAutoPlanner } from '../src/core/planner.js';
 import { UrbanRailPlanner } from '../src/core/metro.js';
 import { applyUrbanViaductsAndGradeSeparation } from '../src/core/gradeSeparation.js';
 import { TrainSimulator } from '../src/core/trains.js';
+import { UrbanWorldGenerator } from '../src/core/urban.js';
+import { buildUnifiedPlanarRoadGeometries } from '../src/scene/roadNetworkMesh.js';
 
 const CASES = [
   { seed: 202618, policy: 'auto', preset: 'bay_mountain' },
@@ -15,7 +17,7 @@ const CASES = [
 
 let totalFailures = 0;
 
-for (const cfg of CASES) {
+function runAuditCase(cfg) {
   const failures = [];
   const terrain = new TerrainSystem({
     widthKm: 80,
@@ -317,10 +319,402 @@ for (const cfg of CASES) {
     failures.push(`[CANOPY_ENCROACHMENT] canopyInner=${CANOPY_INNER_M.toFixed(2)}m < trainOuter+0.60=${(TRAIN_BODY_OUTER_M + 0.60).toFixed(2)}m`);
   }
 
+  // 7–10. Automated 3D Road Intersection, Curb-Intrusion, 3D Triangle Z-Fighting & Building Proportion Audit
+  const urbanGen = new UrbanWorldGenerator(terrain);
+  const urbanData = urbanGen.generate(stations, lines, urbanRailData);
+
+  // Audit building H:W proportions (routine <= 3.0, peak < 4.0)
+  for (const b of (urbanData.buildings || [])) {
+    if (b.category === 'pier') continue;
+    const ratio = b.h / Math.max(1, Math.min(b.w, b.d));
+    const lim = b.isLandmarkPeak ? 3.99 : 3.01;
+    if (ratio > lim) {
+      failures.push(`[BLDG_RATIO] (${b.x.toFixed(0)},${b.z.toFixed(0)}) shape=${b.shape} ratio=${ratio.toFixed(2)} > ${lim}`);
+    }
+  }
+
+  // Collect ground highway segments (matching RailwayScene: skip water/elevated bridge spans)
+  const hwyGroundSegs = [];
+  for (const hwy of (urbanData.highways || [])) {
+    const pts = hwy.points || [];
+    for (let i = 0; i < pts.length - 1; i++) {
+      if (pts[i].isBridge && pts[i + 1].isBridge) continue;
+      hwyGroundSegs.push({ x0: pts[i].x, z0: pts[i].z, x1: pts[i + 1].x, z1: pts[i + 1].z, tier: 3.0 });
+    }
+  }
+
+  // Polygon clipping helper (Sutherland-Hodgman 2D XZ intersection area in m^2)
+  const polyArea2D = (pts) => {
+    if (pts.length < 3) return 0;
+    let a = 0;
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i], q = pts[(i + 1) % pts.length];
+      a += p[0] * q[1] - q[0] * p[1];
+    }
+    return Math.abs(a) * 0.5;
+  };
+  const clipPolyAgainstHalfPlane = (poly, ax, az, bx, bz) => {
+    const out = [];
+    const ex = bx - ax, ez = bz - az;
+    const inside = (p) => ex * (p[1] - az) - ez * (p[0] - ax) >= -1e-7;
+    for (let i = 0; i < poly.length; i++) {
+      const cur = poly[i], prv = poly[(i + poly.length - 1) % poly.length];
+      const curIn = inside(cur), prvIn = inside(prv);
+      if (curIn !== prvIn) {
+        const dx = cur[0] - prv[0], dz = cur[1] - prv[1];
+        const denom = ex * dz - ez * dx;
+        const t = Math.abs(denom) > 1e-12 ? ((ax - prv[0]) * ez - (az - prv[1]) * ex) / (-denom) : 0.5;
+        out.push([prv[0] + dx * t, prv[1] + dz * t]);
+      }
+      if (curIn) out.push(cur);
+    }
+    return out;
+  };
+  const convexPolyOverlapAreaM2 = (polyA, polyB) => {
+    let sArea = 0;
+    for (let i = 0; i < polyB.length; i++) {
+      const p = polyB[i], q = polyB[(i + 1) % polyB.length];
+      sArea += p[0] * q[1] - q[0] * p[1];
+    }
+    if (Math.abs(sArea) < 1e-6) return 0;
+    const clipB = sArea > 0 ? polyB : [...polyB].reverse();
+    let res = polyA;
+    for (let i = 0; i < clipB.length && res.length >= 3; i++) {
+      const a = clipB[i], b = clipB[(i + 1) % clipB.length];
+      res = clipPolyAgainstHalfPlane(res, a[0], a[1], b[0], b[1]);
+    }
+    return polyArea2D(res);
+  };
+
+  // Select top 3 major urban chunks in this seed (primary city hubs & transfer stations)
+  const hubStations = [...stations]
+    .sort((a, b) => (b.ridershipWan || 0) - (a.ridershipWan || 0))
+    .slice(0, 3);
+  const auditedChunks = new Set();
+  const CHUNK_M = 5000;
+
+  for (const hSt of hubStations) {
+    const cx = Math.floor(hSt.x / CHUNK_M);
+    const cz = Math.floor(hSt.z / CHUNK_M);
+    const cKey = `${cx},${cz}`;
+    if (auditedChunks.has(cKey)) continue;
+    auditedChunks.add(cKey);
+
+    const minXM = cx * CHUNK_M, maxXM = minXM + CHUNK_M;
+    const minZM = cz * CHUNK_M, maxZM = minZM + CHUNK_M;
+    const haloM = 200;
+
+    const roadState = urbanData.ensureChunkRoads(cx, cz, CHUNK_M);
+    const bldgState = urbanData.ensureChunkBuildingsAndTrees(cx, cz, CHUNK_M);
+    const haloLocals = (roadState.haloLocalStreets || roadState.localStreets || []).map(s => ({
+      x0: s.x0, z0: s.z0, x1: s.x1, z1: s.z1, tier: 1.0
+    }));
+    const macroInBox = [];
+    for (const av of (urbanData.avenues || [])) {
+      if (Math.max(av.x0, av.x1) < minXM - haloM || Math.min(av.x0, av.x1) > maxXM + haloM ||
+          Math.max(av.z0, av.z1) < minZM - haloM || Math.min(av.z0, av.z1) > maxZM + haloM) continue;
+      macroInBox.push({ x0: av.x0, z0: av.z0, x1: av.x1, z1: av.z1, tier: 2.0 });
+    }
+    for (const hw of hwyGroundSegs) {
+      if (Math.max(hw.x0, hw.x1) < minXM - haloM || Math.min(hw.x0, hw.x1) > maxXM + haloM ||
+          Math.max(hw.z0, hw.z1) < minZM - haloM || Math.min(hw.z0, hw.z1) > maxZM + haloM) continue;
+      macroInBox.push(hw);
+    }
+
+    const built = buildUnifiedPlanarRoadGeometries({
+      segments: [...macroInBox, ...haloLocals],
+      clipBox: { minX: minXM, minZ: minZM, maxX: maxXM, maxZ: maxZM },
+      worldScale: 0.01,
+      evalRoadYFn: (ux, uz) => Math.max(0.005, terrain.sampleElevationWorld(ux * 100, uz * 100) * 0.0128) + 0.018
+    });
+
+    // Check 7: Verify planar graph has 0 unsplit interior edge crossings inside chunk
+    const activeEdges = built.graph.edges.filter(e => e.active);
+    const gNodes = built.graph.nodes;
+    let unsplitCrossCount = 0;
+    for (let i = 0; i < activeEdges.length; i++) {
+      const eA = activeEdges[i];
+      const a0 = gNodes[eA.u], a1 = gNodes[eA.v];
+      const mxA = (a0.x + a1.x) * 0.5, mzA = (a0.z + a1.z) * 0.5;
+      if (mxA < minXM || mxA >= maxXM || mzA < minZM || mzA >= maxZM) continue;
+      const minXA = Math.min(a0.x, a1.x), maxXA = Math.max(a0.x, a1.x);
+      const minZA = Math.min(a0.z, a1.z), maxZA = Math.max(a0.z, a1.z);
+      for (let j = i + 1; j < activeEdges.length; j++) {
+        const eB = activeEdges[j];
+        if (eA.u === eB.u || eA.u === eB.v || eA.v === eB.u || eA.v === eB.v) continue;
+        const b0 = gNodes[eB.u], b1 = gNodes[eB.v];
+        if (Math.max(b0.x, b1.x) < minXA || Math.min(b0.x, b1.x) > maxXA ||
+            Math.max(b0.z, b1.z) < minZA || Math.min(b0.z, b1.z) > maxZA) continue;
+        const rx = a1.x - a0.x, rz = a1.z - a0.z, sx = b1.x - b0.x, sz = b1.z - b0.z;
+        const denom = rx * sz - rz * sx;
+        if (Math.abs(denom) > 1e-5) {
+          const qpx = b0.x - a0.x, qpz = b0.z - a0.z;
+          const t = (qpx * sz - qpz * sx) / denom;
+          const u = (qpx * rz - qpz * rx) / denom;
+          if (t > 0.02 && t < 0.98 && u > 0.02 && u < 0.98) {
+            unsplitCrossCount++;
+          }
+        }
+      }
+    }
+    if (unsplitCrossCount > 0) {
+      failures.push(`[ROAD_UNSPLIT_CROSSING] chunk(${cx},${cz}) near ${hSt.name}: ${unsplitCrossCount} unsplit road crossings`);
+    }
+
+    // Extract all 3D triangles (converted back to meters) across sidewalk, arterial asphalt & local asphalt
+    const tris = [];
+    const swTris = [];
+    const asphTris = [];
+    const extractTris = (geo, kind) => {
+      if (!geo) return;
+      const pos = geo.getAttribute('position').array;
+      const idx = geo.getIndex().array;
+      for (let i = 0; i < idx.length; i += 3) {
+        const i0 = idx[i] * 3, i1 = idx[i + 1] * 3, i2 = idx[i + 2] * 3;
+        const p0 = [pos[i0] * 100, pos[i0 + 2] * 100];
+        const p1 = [pos[i1] * 100, pos[i1 + 2] * 100];
+        const p2 = [pos[i2] * 100, pos[i2 + 2] * 100];
+        const area = polyArea2D([p0, p1, p2]);
+        if (area < 0.01) continue;
+        const yAvgM = ((pos[i0 + 1] + pos[i1 + 1] + pos[i2 + 1]) / 3) * 100;
+        const tObj = {
+          kind,
+          pts: [p0, p1, p2],
+          yM: yAvgM,
+          minX: Math.min(p0[0], p1[0], p2[0]),
+          maxX: Math.max(p0[0], p1[0], p2[0]),
+          minZ: Math.min(p0[1], p1[1], p2[1]),
+          maxZ: Math.max(p0[1], p1[1], p2[1])
+        };
+        tris.push(tObj);
+        if (kind === 'sidewalk') swTris.push(tObj);
+        else asphTris.push(tObj);
+      }
+    };
+    extractTris(built.sidewalkGeo, 'sidewalk');
+    extractTris(built.arterialAsphaltGeo, 'arterial');
+    extractTris(built.localAsphaltGeo, 'local');
+
+    // Spatial hash over 3D road & sidewalk triangles (12m cells)
+    const TCELL = 12.0;
+    const tGrid = new Map();
+    const swGrid = new Map();
+    const asphGrid = new Map();
+    const packCell = (c, r) => ((c + 32768) << 16) | ((r + 32768) & 0xffff);
+    for (let ti = 0; ti < tris.length; ti++) {
+      const t = tris[ti];
+      const c0 = Math.floor(t.minX / TCELL), c1 = Math.floor(t.maxX / TCELL);
+      const r0 = Math.floor(t.minZ / TCELL), r1 = Math.floor(t.maxZ / TCELL);
+      for (let c = c0; c <= c1; c++) {
+        for (let r = r0; r <= r1; r++) {
+          const k = packCell(c, r);
+          let bkt = tGrid.get(k);
+          if (!bkt) { bkt = []; tGrid.set(k, bkt); }
+          bkt.push(ti);
+        }
+      }
+    }
+    for (let si = 0; si < swTris.length; si++) {
+      const t = swTris[si];
+      const c0 = Math.floor(t.minX / TCELL), c1 = Math.floor(t.maxX / TCELL);
+      const r0 = Math.floor(t.minZ / TCELL), r1 = Math.floor(t.maxZ / TCELL);
+      for (let c = c0; c <= c1; c++) {
+        for (let r = r0; r <= r1; r++) {
+          const k = packCell(c, r);
+          let bkt = swGrid.get(k);
+          if (!bkt) { bkt = []; swGrid.set(k, bkt); }
+          bkt.push(si);
+        }
+      }
+    }
+    for (let ai = 0; ai < asphTris.length; ai++) {
+      const t = asphTris[ai];
+      const c0 = Math.floor(t.minX / TCELL), c1 = Math.floor(t.maxX / TCELL);
+      const r0 = Math.floor(t.minZ / TCELL), r1 = Math.floor(t.maxZ / TCELL);
+      for (let c = c0; c <= c1; c++) {
+        for (let r = r0; r <= r1; r++) {
+          const k = packCell(c, r);
+          let bkt = asphGrid.get(k);
+          if (!bkt) { bkt = []; asphGrid.set(k, bkt); }
+          bkt.push(ai);
+        }
+      }
+    }
+
+    // Check 8: Verify ZERO sidewalk curbs intrude across any connected intersection carriageway mouth or circular bend!
+    let curbMouthIntrusions = 0;
+    let sampleCurbLoc = '';
+    const swStamp = new Int32Array(swTris.length);
+    let curSwStamp = 1;
+    const testCarriagewayBoxClearOfSidewalks = (boxPoly, locX, locZ) => {
+      const pMinX = Math.min(boxPoly[0][0], boxPoly[1][0], boxPoly[2][0], boxPoly[3][0]);
+      const pMaxX = Math.max(boxPoly[0][0], boxPoly[1][0], boxPoly[2][0], boxPoly[3][0]);
+      const pMinZ = Math.min(boxPoly[0][1], boxPoly[1][1], boxPoly[2][1], boxPoly[3][1]);
+      const pMaxZ = Math.max(boxPoly[0][1], boxPoly[1][1], boxPoly[2][1], boxPoly[3][1]);
+      curSwStamp++;
+      for (let c = Math.floor(pMinX / TCELL); c <= Math.floor(pMaxX / TCELL); c++) {
+        for (let r = Math.floor(pMinZ / TCELL); r <= Math.floor(pMaxZ / TCELL); r++) {
+          const bkt = swGrid.get(packCell(c, r));
+          if (!bkt) continue;
+          for (const si of bkt) {
+            if (swStamp[si] === curSwStamp) continue;
+            swStamp[si] = curSwStamp;
+            const sw = swTris[si];
+            if (sw.maxX < pMinX || sw.minX > pMaxX || sw.maxZ < pMinZ || sw.minZ > pMaxZ) continue;
+            const ov = convexPolyOverlapAreaM2(sw.pts, boxPoly);
+            if (ov > 0.12) {
+              curbMouthIntrusions++;
+              if (!sampleCurbLoc) sampleCurbLoc = `(${locX.toFixed(1)},${locZ.toFixed(1)}) ov=${ov.toFixed(2)}m2`;
+            }
+          }
+        }
+      }
+    };
+
+    for (const nd of gNodes) {
+      if (!nd.active || !nd.sortedArms || nd.sortedArms.length < 2) continue;
+      if (nd.x < minXM || nd.x >= maxXM || nd.z < minZM || nd.z >= maxZM) continue;
+      if (nd.sortedArms.length >= 3) {
+        for (const arm of nd.sortedArms) {
+          const reach = Math.min(arm.edge.len * 0.92, Math.max(1.8, arm.trim + 1.0));
+          const wTest = Math.max(1.2, arm.asphW * 0.68);
+          const bx = nd.x + arm.ux * reach;
+          const bz = nd.z + arm.uz * reach;
+          testCarriagewayBoxClearOfSidewalks([
+            [nd.x - arm.lx * wTest, nd.z - arm.lz * wTest],
+            [bx - arm.lx * wTest, bz - arm.lz * wTest],
+            [bx + arm.lx * wTest, bz + arm.lz * wTest],
+            [nd.x + arm.lx * wTest, nd.z + arm.lz * wTest]
+          ], nd.x, nd.z);
+        }
+      } else {
+        for (const arm of nd.sortedArms) {
+          const d0 = arm.miterShared ? 0.0 : Math.max(0.0, arm.trim - 0.35);
+          const d1 = Math.min(arm.edge.len * 0.92, arm.trim + 1.4);
+          if (d1 - d0 < 0.4) continue;
+          const wTest = Math.max(1.2, arm.asphW * 0.68);
+          const ax = nd.x + arm.ux * d0, az = nd.z + arm.uz * d0;
+          const bx = nd.x + arm.ux * d1, bz = nd.z + arm.uz * d1;
+          testCarriagewayBoxClearOfSidewalks([
+            [ax - arm.lx * wTest, az - arm.lz * wTest],
+            [bx - arm.lx * wTest, bz - arm.lz * wTest],
+            [bx + arm.lx * wTest, bz + arm.lz * wTest],
+            [ax + arm.lx * wTest, az + arm.lz * wTest]
+          ], ax, az);
+        }
+        if (nd.bendArcMid) {
+          const bm = nd.bendArcMid;
+          const wTest = Math.max(1.2, bm.asphW * 0.65);
+          const hAlong = 0.9;
+          const ax = bm.x - bm.tx * hAlong, az = bm.z - bm.tz * hAlong;
+          const bx = bm.x + bm.tx * hAlong, bz = bm.z + bm.tz * hAlong;
+          testCarriagewayBoxClearOfSidewalks([
+            [ax - bm.lx * wTest, az - bm.lz * wTest],
+            [bx - bm.lx * wTest, bz - bm.lz * wTest],
+            [bx + bm.lx * wTest, bz + bm.lz * wTest],
+            [ax + bm.lx * wTest, az + bm.lz * wTest]
+          ], bm.x, bm.z);
+        }
+      }
+    }
+    if (curbMouthIntrusions > 0) {
+      failures.push(`[ROAD_CURB_ACROSS_MOUTH] chunk(${cx},${cz}) near ${hSt.name}: ${curbMouthIntrusions} curb intrusions across connected roads @ ${sampleCurbLoc}`);
+    }
+
+    // Check 9: Verify ZERO coplanar 3D road/sidewalk triangle overlaps (Z-fighting detector!)
+    let zFightPairs = 0;
+    let sampleZFight = '';
+    const pairStamp = new Int32Array(tris.length);
+    let curStamp = 1;
+    for (let i = 0; i < tris.length; i++) {
+      const tA = tris[i];
+      curStamp++;
+      const c0 = Math.floor(tA.minX / TCELL), c1 = Math.floor(tA.maxX / TCELL);
+      const r0 = Math.floor(tA.minZ / TCELL), r1 = Math.floor(tA.maxZ / TCELL);
+      for (let c = c0; c <= c1; c++) {
+        for (let r = r0; r <= r1; r++) {
+          const bkt = tGrid.get(packCell(c, r));
+          if (!bkt) continue;
+          for (let bi = 0; bi < bkt.length; bi++) {
+            const j = bkt[bi];
+            if (j <= i || pairStamp[j] === curStamp) continue;
+            pairStamp[j] = curStamp;
+            const tB = tris[j];
+            if (tA.maxX <= tB.minX + 1e-3 || tA.minX >= tB.maxX - 1e-3 ||
+                tA.maxZ <= tB.minZ + 1e-3 || tA.minZ >= tB.maxZ - 1e-3) continue;
+            if (Math.abs(tA.yM - tB.yM) > 0.45) continue;
+            const ov = convexPolyOverlapAreaM2(tA.pts, tB.pts);
+            if (ov > 0.15) {
+              zFightPairs++;
+              if (!sampleZFight) {
+                sampleZFight = `${tA.kind}<->${tB.kind} @ (${tA.pts[0][0].toFixed(1)},${tA.pts[0][1].toFixed(1)}) area=${ov.toFixed(2)}m2 dY=${Math.abs(tA.yM - tB.yM).toFixed(3)}m`;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (zFightPairs > 0) {
+      failures.push(`[ROAD_3D_Z_FIGHT] chunk(${cx},${cz}) near ${hSt.name}: ${zFightPairs} overlapping coplanar 3D triangles (${sampleZFight})`);
+    }
+
+    // Check 10: Verify ZERO buildings encroach onto road carriageways (`先地形 -> 道路 -> 最后房子，房子严格迁就道路`)
+    let bldgOnRoadCount = 0;
+    let sampleBldgRoad = '';
+    const allPlacedChunkBldgs = [
+      ...(urbanData.buildings || []).filter(b => b.category !== 'pier' && b.x >= minXM && b.x < maxXM && b.z >= minZM && b.z < maxZM),
+      ...(bldgState.buildings || [])
+    ];
+    const asphStamp = new Int32Array(asphTris.length);
+    let curAsphStamp = 1;
+    for (const b of allPlacedChunkBldgs) {
+      const sa = Math.sin(b.angle || 0), ca = Math.cos(b.angle || 0);
+      const hw = b.w * 0.5 * 0.90, hd = b.d * 0.5 * 0.90;
+      const bPoly = [
+        [b.x - sa * hw + ca * hd, b.z - ca * hw - sa * hd],
+        [b.x + sa * hw + ca * hd, b.z + ca * hw - sa * hd],
+        [b.x + sa * hw - ca * hd, b.z + ca * hw + sa * hd],
+        [b.x - sa * hw - ca * hd, b.z - ca * hw + sa * hd]
+      ];
+      const bMinX = Math.min(bPoly[0][0], bPoly[1][0], bPoly[2][0], bPoly[3][0]);
+      const bMaxX = Math.max(bPoly[0][0], bPoly[1][0], bPoly[2][0], bPoly[3][0]);
+      const bMinZ = Math.min(bPoly[0][1], bPoly[1][1], bPoly[2][1], bPoly[3][1]);
+      const bMaxZ = Math.max(bPoly[0][1], bPoly[1][1], bPoly[2][1], bPoly[3][1]);
+      curAsphStamp++;
+      let hitRoad = false;
+      for (let c = Math.floor(bMinX / TCELL); c <= Math.floor(bMaxX / TCELL) && !hitRoad; c++) {
+        for (let r = Math.floor(bMinZ / TCELL); r <= Math.floor(bMaxZ / TCELL) && !hitRoad; r++) {
+          const bkt = asphGrid.get(packCell(c, r));
+          if (!bkt) continue;
+          for (const ai of bkt) {
+            if (asphStamp[ai] === curAsphStamp) continue;
+            asphStamp[ai] = curAsphStamp;
+            const at = asphTris[ai];
+            if (at.maxX < bMinX || at.minX > bMaxX || at.maxZ < bMinZ || at.minZ > bMaxZ) continue;
+            const ov = convexPolyOverlapAreaM2(at.pts, bPoly);
+            if (ov > 0.35) {
+              bldgOnRoadCount++;
+              if (!sampleBldgRoad) sampleBldgRoad = `(${b.x.toFixed(1)},${b.z.toFixed(1)}) shape=${b.shape} ov=${ov.toFixed(2)}m2`;
+              hitRoad = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (bldgOnRoadCount > 0) {
+      failures.push(`[BLDG_ON_ROAD] chunk(${cx},${cz}) near ${hSt.name}: ${bldgOnRoadCount} buildings encroaching on roads @ ${sampleBldgRoad}`);
+    }
+  }
+
   console.log(`\n=== Case seed=${cfg.seed} policy=${cfg.policy} preset=${cfg.preset}: ${failures.length} issues ===`);
   for (const f of failures.slice(0, 20)) console.log('  ' + f);
   if (failures.length > 20) console.log(`  ... and ${failures.length - 20} more`);
-  totalFailures += failures.length;
+  return failures.length;
+}
+
+for (const cfg of CASES) {
+  totalFailures += runAuditCase(cfg);
 }
 
 console.log(`\nTOTAL FAILURES ACROSS ALL ${CASES.length} CASES: ${totalFailures}`);

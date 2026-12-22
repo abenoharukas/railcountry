@@ -360,37 +360,26 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
             0.5 + 0.5 * Math.sin(worldX * 0.0048 + 0.9) * Math.cos(worldZ * 0.0052 - 0.6);
           const gardenPatch =
             0.5 + 0.5 * Math.sin(worldX * 0.0175 - 0.4) * Math.cos(worldZ * 0.0182 + 1.1);
-          const isParkPatch =
-            (inTodCore < 0.18 && parkField > 0.72) ||
-            (inTodCore < 0.55 && gardenPatch > 0.80);
+          // Strictly forbid green lawn patches inside TOD cores / station plazas (inTodCore > 0) or dense blocks (maxUrban >= 0.36)!
+          const isSuburbanMeadow = inTodCore <= 0.001 && maxUrban < 0.36 && parkField > 0.76;
           const uBlend = Math.min(0.92, maxUrban * 1.24);
-          if (isParkPatch) {
-            // CityRT warm pocket-park & courtyard lawn (#9DB77A)
-            landRgb[0] = lerp(landRgb[0], 154, uBlend * 0.88);
-            landRgb[1] = lerp(landRgb[1], 181, uBlend * 0.88);
-            landRgb[2] = lerp(landRgb[2], 118, uBlend * 0.88);
+          if (isSuburbanMeadow) {
+            landRgb[0] = lerp(landRgb[0], 154, uBlend * 0.78);
+            landRgb[1] = lerp(landRgb[1], 181, uBlend * 0.78);
+            landRgb[2] = lerp(landRgb[2], 118, uBlend * 0.78);
           } else {
-            // CityRT warm stone / oat sidewalk & block courtyard (#D4C9B6 -> #DDD2BF)
+            // Clean continuous CityRT warm architectural stone / oat urban ground (#D4C9B6 -> #DDD2BF)
             const courtWarm = gardenPatch > 0.45 ? 1.0 : 0.0;
-            landRgb[0] = lerp(landRgb[0], courtWarm ? 218 : 210, uBlend);
-            landRgb[1] = lerp(landRgb[1], courtWarm ? 208 : 200, uBlend);
-            landRgb[2] = lerp(landRgb[2], courtWarm ? 191 : 183, uBlend);
+            landRgb[0] = lerp(landRgb[0], courtWarm ? 218 : 212, uBlend);
+            landRgb[1] = lerp(landRgb[1], courtWarm ? 208 : 202, uBlend);
+            landRgb[2] = lerp(landRgb[2], courtWarm ? 191 : 185, uBlend);
           }
         }
         if (inTodCore > 0) {
-          const plazaCheck =
-            0.5 + 0.5 * Math.sin(worldX * 0.024 + 0.5) * Math.cos(worldZ * 0.024 - 0.3);
-          const isCoreLawn = plazaCheck > 0.78 && inTodCore < 0.75;
-          const cBlend = Math.min(0.78, 0.28 + inTodCore * 0.54);
-          if (isCoreLawn) {
-            landRgb[0] = lerp(landRgb[0], 148, cBlend * 0.86);
-            landRgb[1] = lerp(landRgb[1], 176, cBlend * 0.86);
-            landRgb[2] = lerp(landRgb[2], 112, cBlend * 0.86);
-          } else {
-            landRgb[0] = lerp(landRgb[0], 216, cBlend);
-            landRgb[1] = lerp(landRgb[1], 206, cBlend);
-            landRgb[2] = lerp(landRgb[2], 189, cBlend);
-          }
+          const cBlend = Math.min(0.82, 0.32 + inTodCore * 0.54);
+          landRgb[0] = lerp(landRgb[0], 218, cBlend);
+          landRgb[1] = lerp(landRgb[1], 208, cBlend);
+          landRgb[2] = lerp(landRgb[2], 191, cBlend);
         }
 
         const nx = -dzdx * 1.6;

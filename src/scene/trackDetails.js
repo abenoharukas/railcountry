@@ -178,8 +178,8 @@ export function createTrackBedMaterial(fogColorUniform) {
   const mat = new THREE.MeshLambertMaterial({
     vertexColors: true,
     polygonOffset: true,
-    polygonOffsetFactor: 1,
-    polygonOffsetUnits: 1
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -1
   });
   mat.userData.baseOpacity = 1.0;
 
@@ -299,7 +299,7 @@ export function build3DTrackBedGeometry(trackPaths) {
       const cTop = isTunnelBed ? colBallastCrown : isSlab ? colSlabCrown : isTramPaved ? colTramBed : colBallastCrown;
       const cSide = isTunnelBed ? colBallastSlope : isSlab ? colSlabSide : isTramPaved ? colTramBed : colBallastSlope;
 
-      const microTurnoutLift = isTurnout ? 0.00012 : 0.0;
+      const microTurnoutLift = isTurnout ? (0.00014 + (pi % 5) * 0.00008) : ((pi % 3) * 0.00003);
       const yTopA = a.uy + railYOff - 0.00158 + microTurnoutLift;
       const yTopB = b.uy + railYOff - 0.00158 + microTurnoutLift;
 
