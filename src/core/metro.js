@@ -1784,14 +1784,21 @@ export class UrbanRailPlanner {
             const nearStopA = [a0, a1].find(s => !s.isHub && Math.hypot(s.x - hit.x, s.z - hit.z) < 340);
             const nearStopB = [b0, b1].find(s => !s.isHub && Math.hypot(s.x - hit.x, hit.z - s.z) < 340);
 
-            if (nearStopA && nearStopA.ward) {
+            const countLinesAt = (wx, wz, rad = 45) => {
+              let cnt = 0;
+              for (const d of cityLineDrafts) {
+                if (d.stops.some(s => Math.hypot(s.x - wx, s.z - wz) < rad)) cnt++;
+              }
+              return cnt;
+            };
+            if (nearStopA && nearStopA.ward && countLinesAt(nearStopA.x, nearStopA.z) < 2) {
               nearStopA.ward.isTransfer = true;
               nearStopA.ward.tier = 'subcenter';
               if (!dB.stops.some(s => s.id === nearStopA.id) && (!dB.isBranch || dB.stops.length < 6)) {
                 dB.stops.splice(j + 1, 0, { ...nearStopA });
               }
               resolvedPair = true;
-            } else if (nearStopB && nearStopB.ward) {
+            } else if (nearStopB && nearStopB.ward && countLinesAt(nearStopB.x, nearStopB.z) < 2) {
               nearStopB.ward.isTransfer = true;
               nearStopB.ward.tier = 'subcenter';
               if (!dA.stops.some(s => s.id === nearStopB.id) && (!dA.isBranch || dA.stops.length < 6)) {
@@ -1932,18 +1939,18 @@ export class UrbanRailPlanner {
       if (isLoopViaduct) {
         // Elevated Japanese urban loop viaduct (+6.2m above streets & rivers)
         stakes[i].designY = Math.max(8.5, (h < 0 ? 5.0 : h) + 6.2);
-        stakes[i].struct = h < 0.2 || rf > 0.34 ? 'bridge' : 'ground';
+        stakes[i].struct = 'bridge';
       } else if (isCoastal) {
-        stakes[i].designY = h < 0.2 ? 9.5 : rf > 0.34 ? h + 6.4 : Math.max(3.6, h + 1.15);
-        stakes[i].struct = h < 0.2 || rf > 0.34 ? 'bridge' : 'ground';
+        stakes[i].designY = h < 0.2 ? 9.5 : rf > 0.34 ? h + 6.4 : Math.max(6.2, h + 6.0);
+        stakes[i].struct = 'bridge';
       } else {
         const isHillTunnel = h > cityStation.elevation + 68;
         stakes[i].designY =
           h < 0.2 ? 8.2 :
-          rf > 0.34 ? h + 5.6 :
+          rf > 0.34 ? h + 6.2 :
           isHillTunnel ? cityStation.elevation + 54 :
-          Math.max(2.4, h + 0.72);
-        stakes[i].struct = h < 0.2 || rf > 0.34 ? 'bridge' : isHillTunnel ? 'tunnel' : 'ground';
+          Math.max(6.2, h + 6.0);
+        stakes[i].struct = isHillTunnel ? 'tunnel' : 'bridge';
       }
     }
     if (deepSeaCount > Math.max(4, stakes.length * 0.16)) return null;

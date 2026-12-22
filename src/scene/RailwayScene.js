@@ -2571,7 +2571,7 @@ export class RailwayScene {
       const isLoop = uLine.spec.code === 'urban_loop';
       const isMetro = uLine.spec.code === 'urban_metro';
       const isBranch = Boolean(uLine.isBranch);
-      const elevMode = isMetro ? 'tunnel' : isLoop ? 'viaduct' : 'auto';
+      const elevMode = isMetro ? 'tunnel' : 'viaduct';
       const uTotalM = stakes[stakes.length - 1].distM;
       const uFlatZones = [];
       if (!isMetro && !isTram && Array.isArray(uLine.stops)) {
@@ -2712,7 +2712,7 @@ export class RailwayScene {
           latOffsets: l.trackSpec?.trackCount >= 2 ? [-0.057, 0, +0.057] : [-0.022, 0, +0.022]
         })),
         ...urbanLines
-          .filter(u => u.spec?.code !== 'urban_metro' && u.spec?.code !== 'urban_tram')
+          .filter(u => u.spec?.code !== 'urban_metro')
           .map(u => ({
             stakes: u.stakes,
             totalM: u.stakes?.[u.stakes.length - 1]?.distM ?? 0,
@@ -3253,31 +3253,8 @@ export class RailwayScene {
       for (let i = 0; i < n; i++) {
         const s = stakes[i];
         if (s.struct === 'tunnel') continue;
-        if (isLoop) {
-          s.struct = 'bridge';
-          continue;
-        }
-        const terrY = this._sampleTerrainMeshY(s.x * WORLD_SCALE, s.z * WORLD_SCALE);
-        if (isTram) {
-          const rf = this.terrain ? this.terrain.sampleRiverWorld(s.x, s.z) : 0;
-          if (terrY > 0.008 && rf <= 0.34) {
-            const maxFlushY = Math.max(0.005, terrY) + 0.0055;
-            if ((s.renderY ?? Infinity) > maxFlushY) s.renderY = maxFlushY;
-            s.struct = 'ground';
-            continue;
-          }
-        }
-        const railY = (s.renderY ?? this._stake3DY(s, 0, 'auto')) + 0.0219;
-        if (railY - terrY >= 0.041) {
-          s.struct = 'bridge';
-        }
-      }
-      if (!isTram) {
-        for (let i = 1; i < n - 1; i++) {
-          if (stakes[i].struct === 'ground' && stakes[i - 1].struct === 'bridge' && stakes[i + 1].struct === 'bridge') {
-            stakes[i].struct = 'bridge';
-          }
-        }
+        // All non-tunnel surface lines (urban_loop, urban_tram, coastal_rail) run elevated on viaducts.
+        s.struct = 'bridge';
       }
     }
 
@@ -3419,7 +3396,7 @@ export class RailwayScene {
       const isLoop = uLine.spec.code === 'urban_loop';
       const isMetro = uLine.spec.code === 'urban_metro';
       const isCoastal = uLine.spec.code === 'coastal_rail';
-      const elevMode = isMetro ? 'tunnel' : isLoop ? 'viaduct' : 'auto';
+      const elevMode = isMetro ? 'tunnel' : 'viaduct';
       const physSpacing = isTram ? 0.034 : isCoastal ? 0.042 : 0.040;
       const halfClearU = isTram ? 0.0176 : 0.0192;
       const lanes = uLine.trackCount >= 2 ? [-0.5, 0.5] : [0.0];
@@ -8820,9 +8797,10 @@ export class RailwayScene {
       if (!stakes || stakes.length < 3) continue;
       const isTram = uLine.spec.code === 'urban_tram';
       const isLoop = uLine.spec.code === 'urban_loop';
+      const isMetro = uLine.spec.code === 'urban_metro';
       const isCoastal = uLine.spec.code === 'coastal_rail';
       const isBranch = Boolean(uLine.isBranch);
-      const elevMode = isLoop ? 'viaduct' : 'auto';
+      const elevMode = isMetro ? 'tunnel' : 'viaduct';
       const uTotalM = stakes[stakes.length - 1].distM;
       if (!Number.isFinite(stakes[0]?.renderY)) {
         const uFlatZones = [];
@@ -8966,14 +8944,15 @@ export class RailwayScene {
           const tGeo = this._createZoomRibbonGeometry3D(stakes, sp.a, sp.b, lane, lane, 0.02048, { elevMode });
           const tMat = this._createZoomRibbonMaterial({
             colorHex: uLine.colorHex,
-            opacity: 0.99,
+            opacity: isMetro ? 0.36 : 0.99,
             physSpacing,
             pxSpacing,
             physHalfW,
             pxHalfW: isTram || isBranch ? 0.72 : isCoastal ? 0.86 : 0.80,
-            trackStyle: true,
+            trackStyle: !isMetro,
             openDeck: sp.openDeck,
-            depthWrite: true,
+            macroOnly: isMetro,
+            depthWrite: !isMetro,
             polygonOffsetFactor: 0
           });
           const tMesh = new THREE.Mesh(tGeo, tMat);

@@ -1938,12 +1938,16 @@ export function buildMultiTrackStationComplexGeometry(
       const lenU = arm.lenM * worldScale;
       const halfWU = (arm.widthM * 0.5) * worldScale;
       const yEps = ai * 0.00045;
-      const yArmEave = yEave + yEps;
-      const yArmMid = yArmEave + vaultRise * 0.68;
-      const yArmRidge = yArmEave + vaultRise;
 
       const armRelM = Number.isFinite(arm.railRelElevM) ? arm.railRelElevM : (sc.hasElevated ? 8.0 : 1.6);
       const isElevArm = armRelM >= 3.8;
+      // Compute per-arm roof eave height from THIS arm's own rail elevation so crossing
+      // station decks sit on distinct upper/lower planes instead of forming a coplanar `*` cross.
+      const armClearH = Math.max(isElevArm ? 0.098 : 0.084, (armRelM + 5.2) * elevScale);
+      const yArmBaseEave = maxGroundY + armClearH;
+      const yArmEave = (isElevArm ? yArmBaseEave : Math.min(yEave, yArmBaseEave)) + yEps;
+      const yArmMid = yArmEave + vaultRise * 0.68;
+      const yArmRidge = yArmEave + vaultRise;
       const armDeckBotY = maxGroundY + Math.max(0.024, (armRelM - 1.2) * elevScale);
 
       const colW = Math.max(0.45 * worldScale, 0.0048);

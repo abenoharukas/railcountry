@@ -215,7 +215,9 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
         }
       }
     }
-    const deckY = Math.max(7.2, maxH + (hasTramUnder ? 7.2 : 5.8));
+    // When an elevated urban_tram viaduct (+5.6m) passes through/under this intercity station,
+    // raise the intercity station deck by +VERTICAL_CLEARANCE_M (12.6m above ground) for clean 2-tier separation.
+    const deckY = Math.max(7.2, maxH + (hasTramUnder ? 5.6 + VERTICAL_CLEARANCE_M : 5.8));
     stationIntercityY.set(st.id, deckY);
     st.intercityDesignY = deckY;
   }
@@ -241,13 +243,11 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
         targetY[i] = s.designY;
         minFloorY[i] = -Infinity;
       } else {
-        const uFac = computeUrbanFactor(s.x, s.z, cityZones, 380);
-        const urbanRelH = 0.9 + uFac * 4.7; // Tier L0 (+0.9m ground) -> Tier L1 (+5.6m urban viaduct)
+        // ALL non-tunnel intercity rails run elevated on viaducts (>= h + 5.6m), zero at-grade road crossings.
         const waterClear = h < 0 ? 9.8 : rf > 0.34 ? h + 5.8 : -Infinity;
-        const floorBase = origStruct[i] === 'ground' ? Math.min(s.designY, h + 1.1) : s.designY;
-        const baseDeck = Math.max(floorBase, h + urbanRelH, waterClear);
+        const baseDeck = Math.max(s.designY, h + 5.6, waterClear);
         targetY[i] = baseDeck;
-        minFloorY[i] = Math.max(waterClear, uFac > 0.85 ? h + 5.3 : -Infinity);
+        minFloorY[i] = Math.max(waterClear, h + 5.6);
       }
     }
 
@@ -334,28 +334,35 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
       const waterClear = h < 0 ? 6.4 : rf > 0.34 ? h + 5.5 : -Infinity;
 
       if (code === 'urban_tram') {
-        s.designY = Math.max(waterClear, h + 0.35);
+        // Elevated viaduct for ALL non-tunnel trams (zero at-grade road crossings).
+        s.designY = Math.max(waterClear, h + 5.6);
+        s.struct = 'bridge';
       } else if (code === 'urban_loop') {
         s.designY = Math.max(waterClear, h + 5.6);
+        s.struct = 'bridge';
       } else if (code === 'urban_metro' && subDepth > 0) {
         // Tier L-1/L-2: Subway runs underground at dedicated per-line depth (-13m / -21m / -29m) EVERYWHERE!
         s.designY = Math.min(h, 0) - subDepth;
         s.struct = 'tunnel';
       } else {
-        // coastal_rail: Tier L-1 (-12.5m) inside dense primary city-hub cores, Tier L0 (+0.9m) along scenic coast, Tier L1 over water!
+        // coastal_rail: Tier L-1 (-12.8m) inside dense primary city-hub cores, Tier L1 viaduct (+5.6m) everywhere else!
         const uFac = computeUrbanFactor(s.x, s.z, primaryCityZones, 380);
         if (waterClear > -Infinity) {
-          s.designY = Math.max(waterClear, h + 0.9);
+          s.designY = Math.max(waterClear, h + 5.6);
           s.struct = 'bridge';
         } else if (uFac > 0.48) {
           const depthT = smoothstep01((uFac - 0.48) / 0.32);
           const deepY = Math.min(h, 0) - 12.8;
-          const surfY = Math.max(2.4, h + 0.9);
+          const surfY = Math.max(5.6, h + 5.6);
           s.designY = depthT > 0.65 ? deepY : (surfY + (deepY - surfY) * depthT);
           if (Math.max(0, h) - s.designY > 10.5) s.struct = 'tunnel';
-          else if (s.designY < 2.4) s.designY = 2.4;
+          else {
+            s.designY = Math.max(waterClear, h + 5.6);
+            s.struct = 'bridge';
+          }
         } else {
-          s.designY = Math.max(2.2, h + 0.9);
+          s.designY = Math.max(waterClear, h + 5.6);
+          s.struct = 'bridge';
         }
       }
     }
@@ -369,8 +376,15 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
         const s = stakes[i];
         const rf = terrain.sampleRiverWorld(s.x, s.z);
         const wc = s.terrainY < 0 ? 6.4 : rf > 0.34 ? s.terrainY + 5.5 : -Infinity;
-        minLoopY[i] = Math.max(wc, s.terrainY + 5.3);
-        ly[i] = s.designY;
+        let hubClearY = -Infinity;
+        for (const st of stations) {
+          if (Math.hypot(s.x - st.x, s.z - st.z) <= 65) {
+            const icY = stationIntercityY.get(st.id);
+            if (Number.isFinite(icY)) hubClearY = Math.max(hubClearY, icY + VERTICAL_CLEARANCE_M);
+          }
+        }
+        minLoopY[i] = Math.max(wc, s.terrainY + 5.6, hubClearY);
+        ly[i] = Math.max(s.designY, minLoopY[i]);
       }
       const loopSlope = 0.022;
       const tmpL = new Float32Array(n);
@@ -532,8 +546,7 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
     if (cLo.isBranch && cLo.parentLineId === cHi.id) {
       if (Math.hypot(cx - cLo.junctionX, cz - cLo.junctionZ) < 165) return true;
     }
-    // 3. Street-level trams cross each other at-grade on city streets
-    if (cLo.kind === 'urban_tram' && cHi.kind === 'urban_tram') return true;
+    // All railway-to-railway crossings (including tram x tram) MUST be strictly grade-separated!
     return false;
   };
 
@@ -1517,6 +1530,52 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
         lengthKm > 0 ? Number((((bridgeKm + tunnelKm) / lengthKm) * 100).toFixed(1)) : 0;
     }
 
+    // Final viaduct floor guarantee: all non-tunnel intercity stakes outside tunnel portals stay >= h + 5.6m
+    // (capped smoothly so we never push a lower line within VERTICAL_CLEARANCE_M of an upper crossing line)
+    for (let i = 0; i < n; i++) {
+      if (structs[i] === 'tunnel') continue;
+      let nearTun = false;
+      for (let ti = Math.max(0, i - 10); ti <= Math.min(n - 1, i + 10); ti++) {
+        if (structs[ti] === 'tunnel') { nearTun = true; break; }
+      }
+      if (nearTun) continue;
+      const minV = stakes[i].terrainY + 5.6;
+      if (stakes[i].designY < minV) {
+        let capY = minV;
+        for (const other of railwayLines) {
+          if (other === line || !other.stakes) continue;
+          for (let oi = 0; oi < other.stakes.length; oi++) {
+            const os = other.stakes[oi];
+            if (Math.hypot(os.x - stakes[i].x, os.z - stakes[i].z) < 22 && os.designY > stakes[i].designY + 4.0) {
+              capY = Math.min(capY, os.designY - VERTICAL_CLEARANCE_M);
+            }
+          }
+        }
+        if (capY < minV) {
+          // Lower line would be buried below viaduct floor because another line sits overhead;
+          // lift the upper crossing line smoothly instead of burying the lower track underground.
+          stakes[i].designY = minV;
+          structs[i] = 'bridge';
+          stakes[i].struct = 'bridge';
+          for (const other of railwayLines) {
+            if (other === line || !other.stakes) continue;
+            for (let oi = 0; oi < other.stakes.length; oi++) {
+              const os = other.stakes[oi];
+              if (Math.hypot(os.x - stakes[i].x, os.z - stakes[i].z) < 60 &&
+                  os.designY >= minV - 2.0 && os.designY < minV + VERTICAL_CLEARANCE_M) {
+                os.designY = minV + VERTICAL_CLEARANCE_M;
+                os.struct = 'bridge';
+              }
+            }
+          }
+        } else if (capY > stakes[i].designY) {
+          stakes[i].designY = capY;
+          structs[i] = 'bridge';
+          stakes[i].struct = 'bridge';
+        }
+      }
+    }
+
     // Update station intercityDesignY with final solved endpoint height
     if (line.fromStation) line.fromStation.intercityDesignY = stakes[0].designY;
     if (line.toStation) line.toStation.intercityDesignY = stakes[n - 1].designY;
@@ -1541,13 +1600,26 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
       const tunThresh = uCode === 'coastal_rail' ? 5.5 : 10.5;
       if (Math.max(0, h) - z > tunThresh || (uCode === 'coastal_rail' && z < 0.2)) {
         s.struct = 'tunnel';
-      } else if (h < 0.2 || rf > 0.34 || (uCode !== 'urban_tram' && z - h >= 2.7)) {
+      } else if (h < 0.2 || rf > 0.34 || z - h >= 2.7) {
         s.struct = 'bridge';
       } else {
         s.struct = 'ground';
       }
     }
     if (uCode !== 'urban_metro') {
+      for (let i = 0; i < n; i++) {
+        if (stakes[i].struct === 'tunnel') continue;
+        let nearTun = false;
+        for (let ti = Math.max(0, i - 10); ti <= Math.min(n - 1, i + 10); ti++) {
+          if (stakes[ti].struct === 'tunnel') { nearTun = true; break; }
+        }
+        if (nearTun) continue;
+        const minV = stakes[i].terrainY + 5.6;
+        if (stakes[i].designY < minV) {
+          stakes[i].designY = minV;
+          stakes[i].struct = 'bridge';
+        }
+      }
       for (let i = 1; i < n - 1; i++) {
         if (stakes[i - 1].struct === stakes[i + 1].struct && stakes[i].struct !== stakes[i - 1].struct) {
           if (stakes[i].struct === 'bridge' && stakes[i].designY - stakes[i].terrainY >= 2.7) continue;

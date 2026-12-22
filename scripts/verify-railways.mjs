@@ -285,7 +285,10 @@ function runAuditCase(cfg) {
           }
           if (!ignored && cA.isBranch && cA.parentLineId === cB.id && Math.hypot(cx - cA.junctionX, cz - cA.junctionZ) < 168) ignored = true;
           if (!ignored && cB.isBranch && cB.parentLineId === cA.id && Math.hypot(cx - cB.junctionX, cz - cB.junctionZ) < 168) ignored = true;
-          if (!ignored && cA.kind === 'urban_tram' && cB.kind === 'urban_tram') ignored = true;
+          if (!ignored && cA.isBranch && cB.isBranch && cA.parentLineId && cA.parentLineId === cB.parentLineId &&
+              Math.hypot(cA.junctionX - cB.junctionX, cA.junctionZ - cB.junctionZ) < 35 &&
+              Math.hypot(cx - cA.junctionX, cz - cA.junctionZ) < 120) ignored = true;
+          // All rail crossings (including tram x tram) must be strictly grade-separated!
           if (ignored) continue;
 
           const yA = sA0.designY + (sA1.designY - sA0.designY) * res.sc;
@@ -705,6 +708,136 @@ function runAuditCase(cfg) {
     if (bldgOnRoadCount > 0) {
       failures.push(`[BLDG_ON_ROAD] chunk(${cx},${cz}) near ${hSt.name}: ${bldgOnRoadCount} buildings encroaching on roads @ ${sampleBldgRoad}`);
     }
+  }
+
+  // 11. [RAIL_ROAD_LEVEL_CROSSING] All non-tunnel rails must be elevated viaducts (>= 3.5m above ground) where roads can exist
+  let levelCrossViolations = 0;
+  let sampleLevelCross = '';
+  for (const c of allCorridors) {
+    if (c.kind === 'urban_metro') continue;
+    const sts = c.stakes;
+    for (let i = 0; i < sts.length; i++) {
+      const s = sts[i];
+      if (s.struct === 'tunnel') continue;
+      // Ignore mountain tunnel portal approach transitions (no flat city roads at tunnel mouths)
+      let nearTun = false;
+      for (let ti = Math.max(0, i - 10); ti <= Math.min(sts.length - 1, i + 10); ti++) {
+        if (sts[ti].struct === 'tunnel') { nearTun = true; break; }
+      }
+      if (nearTun) continue;
+      const h = terrain.sampleElevationWorld(s.x, s.z);
+      const relH = s.designY - h;
+      if (relH < 3.5) {
+        levelCrossViolations++;
+        if (!sampleLevelCross) {
+          sampleLevelCross = `${c.name}(${c.kind}) @ (${s.x.toFixed(0)},${s.z.toFixed(0)}) relH=${relH.toFixed(2)}m struct=${s.struct}`;
+        }
+      }
+    }
+  }
+  if (levelCrossViolations > 0) {
+    failures.push(`[RAIL_ROAD_LEVEL_CROSSING] ${levelCrossViolations} non-tunnel rail stakes below 3.5m viaduct clearance (${sampleLevelCross})`);
+  }
+
+  // 12. [RAIL_COPLANAR_CROSSING] No two non-parallel surface railway segments cross with dy < 6.0m
+  let coplanarCrossings = 0;
+  let sampleCoplanar = '';
+  for (let i = 0; i < allCorridors.length; i++) {
+    const cA = allCorridors[i];
+    if (cA.kind === 'urban_metro') continue;
+    for (let j = i + 1; j < allCorridors.length; j++) {
+      const cB = allCorridors[j];
+      if (cB.kind === 'urban_metro') continue;
+      if (cA.bbox.maxX + 6 < cB.bbox.minX || cB.bbox.maxX + 6 < cA.bbox.minX ||
+          cA.bbox.maxZ + 6 < cB.bbox.minZ || cB.bbox.maxZ + 6 < cA.bbox.minZ) continue;
+      for (let a = 0; a < cA.stakes.length - 1; a++) {
+        const a0 = cA.stakes[a], a1 = cA.stakes[a + 1];
+        if (a0.struct === 'tunnel' && a1.struct === 'tunnel') continue;
+        const dax = a1.x - a0.x, daz = a1.z - a0.z;
+        const la = Math.hypot(dax, daz);
+        if (la < 0.5) continue;
+        for (let b = 0; b < cB.stakes.length - 1; b++) {
+          const b0 = cB.stakes[b], b1 = cB.stakes[b + 1];
+          if (b0.struct === 'tunnel' && b1.struct === 'tunnel') continue;
+          const dbx = b1.x - b0.x, dbz = b1.z - b0.z;
+          const lb = Math.hypot(dbx, dbz);
+          if (lb < 0.5) continue;
+          // Non-parallel crossings only (angle >= ~22 deg)
+          const cosAng = Math.abs((dax * dbx + daz * dbz) / (la * lb));
+          if (cosAng > 0.927) continue;
+          const res = segDist2D(a0.x, a0.z, a1.x, a1.z, b0.x, b0.z, b1.x, b1.z);
+          if (res.dist > 4.0) continue;
+          const cx = a0.x + dax * res.sc;
+          const cz = a0.z + daz * res.sc;
+          // Ignore branch junctions to parent and sibling branches sharing the exact same parent turnout
+          if (cA.isBranch && cA.parentLineId === cB.id && Math.hypot(cx - cA.junctionX, cz - cA.junctionZ) < 120) continue;
+          if (cB.isBranch && cB.parentLineId === cA.id && Math.hypot(cx - cB.junctionX, cz - cB.junctionZ) < 120) continue;
+          if (cA.isBranch && cB.isBranch && cA.parentLineId && cA.parentLineId === cB.parentLineId &&
+              Math.hypot(cA.junctionX - cB.junctionX, cA.junctionZ - cB.junctionZ) < 35 &&
+              Math.hypot(cx - cA.junctionX, cz - cA.junctionZ) < 120) continue;
+          const yA = a0.designY + (a1.designY - a0.designY) * res.sc;
+          const yB = b0.designY + (b1.designY - b0.designY) * res.tc;
+          const dy = Math.abs(yA - yB);
+          if (dy < 6.0) {
+            coplanarCrossings++;
+            if (!sampleCoplanar) {
+              sampleCoplanar = `${cA.name}(${cA.kind}) x ${cB.name}(${cB.kind}) @ (${cx.toFixed(0)},${cz.toFixed(0)}) dy=${dy.toFixed(2)}m`;
+            }
+          }
+        }
+      }
+    }
+  }
+  if (coplanarCrossings > 0) {
+    failures.push(`[RAIL_COPLANAR_CROSSING] ${coplanarCrossings} coplanar non-parallel crossings (${sampleCoplanar})`);
+  }
+
+  // 13. [STATION_3WAY_HUB_CONFLICT] No 3+ distinct non-tunnel lines converging at same (x,z) within 22m at dy < 6.0m
+  let threeWayHubs = 0;
+  let sampleThreeWay = '';
+  const allCheckStations = [...stations, ...(urbanRailData.wardStations || [])];
+  for (const st of allCheckStations) {
+    const hits = [];
+    for (const c of allCorridors) {
+      if (c.kind === 'urban_metro') continue;
+      let bestD = Infinity, bestY = 0;
+      for (const s of c.stakes) {
+        if (s.struct === 'tunnel') continue;
+        const d = Math.hypot(s.x - st.x, s.z - st.z);
+        if (d < bestD) { bestD = d; bestY = s.designY; }
+      }
+      if (bestD < 22.0) hits.push({ name: c.name, y: bestY, kind: c.kind });
+    }
+    if (hits.length >= 3) {
+      // Check if 3+ non-intercity/mixed crossing lines sit at similar elevations (pairwise dy < 6.0m).
+      // Multiple intercity lines terminating at the same central hub station share the intercity platform deck.
+      hits.sort((p, q) => p.y - q.y);
+      let maxCluster = 1;
+      let mixedCluster = false;
+      for (let i = 0; i < hits.length; i++) {
+        let cluster = 1;
+        const kinds = new Set([hits[i].kind]);
+        for (let j = i + 1; j < hits.length; j++) {
+          if (Math.abs(hits[j].y - hits[i].y) < 6.0) {
+            cluster++;
+            kinds.add(hits[j].kind);
+          }
+        }
+        if (cluster > maxCluster) {
+          maxCluster = cluster;
+          mixedCluster = kinds.size > 1;
+        }
+      }
+      if (maxCluster >= 3 && mixedCluster) {
+        threeWayHubs++;
+        if (!sampleThreeWay) {
+          sampleThreeWay = `${st.name} (${hits.map(h => `${h.name}@${h.y.toFixed(1)}m`).join(', ')})`;
+        }
+      }
+    }
+  }
+  if (threeWayHubs > 0) {
+    failures.push(`[STATION_3WAY_HUB_CONFLICT] ${threeWayHubs} stations have 3+ coplanar lines (${sampleThreeWay})`);
   }
 
   console.log(`\n=== Case seed=${cfg.seed} policy=${cfg.policy} preset=${cfg.preset}: ${failures.length} issues ===`);
