@@ -583,7 +583,7 @@ export function planarizeRoadSegments(rawSegments) {
             if (eB.tier < eA.tier || (eB.tier === eA.tier && eB.len < eA.len - 1e-4)) continue;
             if (eA.u === eB.u || eA.u === eB.v || eA.v === eB.u || eA.v === eB.v) continue;
             const b0 = nodes[eB.u], b1 = nodes[eB.v];
-            const minSep = eA.totalHalfW + eB.totalHalfW + 1.45;
+            const minSep = eA.totalHalfW + eB.totalHalfW + 2.35;
             if (
               Math.max(a0.x, a1.x) + minSep < Math.min(b0.x, b1.x) ||
               Math.min(a0.x, a1.x) - minSep > Math.max(b0.x, b1.x) ||

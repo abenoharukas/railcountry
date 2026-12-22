@@ -1720,6 +1720,14 @@ export function buildMultiTrackStationComplexGeometry(
   const steelLight = new THREE.Color(0x7d929e);
   const frameTint = new THREE.Color();
 
+  const clampVal = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+
+  const sminCircular = (a, b, r) => {
+    const u = Math.max(r - a, 0);
+    const v = Math.max(r - b, 0);
+    return Math.max(r, Math.min(a, b)) - Math.hypot(u, v);
+  };
+
   const pushTriTo = (posOut, normOut, colOut, a, b, c, ox, oy, oz, col) => {
     const abx = b[0] - a[0];
     const aby = b[1] - a[1];
@@ -1805,16 +1813,167 @@ export function buildMultiTrackStationComplexGeometry(
     pushFrameQuad(bA0, bB0, bB1, bA1, 0, -1, 0, col);
     pushFrameQuad(bA1, bB1, tB1, tA1, ux, 0, uz, col);
     pushFrameQuad(bB0, bA0, tA0, tB0, -ux, 0, -uz, col);
+    pushFrameQuad(bA0, bA1, tA1, tA0, -rx, 0, -rz, col);
+    pushFrameQuad(bB1, bB0, tB0, tB1, rx, 0, rz, col);
+  };
+
+  const pushBeam3D = (x0, y0, z0, x1, y1, z1, widthU, heightU, col) => {
+    const dx = x1 - x0;
+    const dz = z1 - z0;
+    const hLen = Math.hypot(dx, dz);
+    if (hLen < 1e-5) {
+      const yLo = Math.min(y0, y1);
+      const yHi = Math.max(y0, y1);
+      if (yHi - yLo > 1e-4) {
+        const hw = widthU * 0.5;
+        pushOrientedSteelBox(x0, z0, 1, 0, 0, 1, -hw, hw, -hw, hw, yLo, yHi, col);
+      }
+      return;
+    }
+    const ux = dx / hLen;
+    const uz = dz / hLen;
+    const rx = uz;
+    const rz = -ux;
+    const hw = widthU * 0.5;
+    pushSlopedSteelBeam(x0, z0, rx, rz, ux, uz, -hw, hw, 0, y0, hLen, y1, heightU, col);
+  };
+
+  const isSideBoxClear = (ux, uz, radU, yBot, yTop) => {
+    if (trackQuery?.isBoxClearOfTracks && !trackQuery.isBoxClearOfTracks(ux, uz, radU, yBot, yTop)) {
+      return false;
+    }
+    if (trackQuery?.isClearOfRoads && !trackQuery.isClearOfRoads(ux, uz, radU, yBot, yTop)) {
+      return false;
+    }
+    return true;
+  };
+
+  const prepareCorridorU = (ptsU, halfWU, railTopY, sillY) => {
+    const segs = [];
+    let totalLen = 0;
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    for (let i = 0; i < ptsU.length; i++) {
+      const p = ptsU[i];
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.z < minZ) minZ = p.z;
+      if (p.z > maxZ) maxZ = p.z;
+      if (i < ptsU.length - 1) {
+        const q = ptsU[i + 1];
+        const dx = q.x - p.x;
+        const dz = q.z - p.z;
+        const len = Math.hypot(dx, dz);
+        if (len > 1e-5) {
+          segs.push({
+            ax: p.x, az: p.z, bx: q.x, bz: q.z,
+            dx, dz, len, invLen2: 1 / (len * len),
+            ux: dx / len, uz: dz / len,
+            s0: totalLen
+          });
+          totalLen += len;
+        }
+      }
+    }
+    if (segs.length === 0) return null;
+    const first = segs[0];
+    const last = segs[segs.length - 1];
+    return {
+      pts: ptsU,
+      segs,
+      totalLen,
+      halfWU,
+      railTopY,
+      sillY,
+      p0x: first.ax, p0z: first.az, tx0: first.ux, tz0: first.uz,
+      p1x: last.bx, p1z: last.bz, tx1: last.ux, tz1: last.uz,
+      midX: ptsU[Math.floor(ptsU.length * 0.5)].x,
+      midZ: ptsU[Math.floor(ptsU.length * 0.5)].z,
+      avgUx: (last.bx - first.ax) / Math.max(1e-5, Math.hypot(last.bx - first.ax, last.bz - first.az)),
+      avgUz: (last.bz - first.az) / Math.max(1e-5, Math.hypot(last.bx - first.ax, last.bz - first.az)),
+      minX: minX - halfWU,
+      maxX: maxX + halfWU,
+      minZ: minZ - halfWU,
+      maxZ: maxZ + halfWU
+    };
+  };
+
+  const evalSingleCorridorSdf = (c, ux, uz) => {
+    const uStart = (c.p0x - ux) * c.tx0 + (c.p0z - uz) * c.tz0;
+    const uEnd = (ux - c.p1x) * c.tx1 + (uz - c.p1z) * c.tz1;
+    const lonOver = Math.max(uStart, uEnd);
+
+    let dFlank;
+    if (uStart > 0) {
+      const lat = Math.abs((ux - c.p0x) * (-c.tz0) + (uz - c.p0z) * c.tx0);
+      dFlank = lat - c.halfWU;
+    } else if (uEnd > 0) {
+      const lat = Math.abs((ux - c.p1x) * (-c.tz1) + (uz - c.p1z) * c.tx1);
+      dFlank = lat - c.halfWU;
+    } else {
+      let minD2 = Infinity;
+      const segs = c.segs;
+      for (let i = 0; i < segs.length; i++) {
+        const sg = segs[i];
+        let t = ((ux - sg.ax) * sg.dx + (uz - sg.az) * sg.dz) * sg.invLen2;
+        if (t < 0) t = 0;
+        else if (t > 1) t = 1;
+        const qx = sg.ax + sg.dx * t;
+        const qz = sg.az + sg.dz * t;
+        const d2 = (ux - qx) * (ux - qx) + (uz - qz) * (uz - qz);
+        if (d2 < minD2) minD2 = d2;
+      }
+      dFlank = Math.sqrt(minD2) - c.halfWU;
+    }
+
+    const dBox =
+      Math.hypot(Math.max(dFlank, 0), Math.max(lonOver, 0)) +
+      Math.min(Math.max(dFlank, lonOver), 0);
+    return { dFlank, lonOver, dBox };
+  };
+
+  const sampleAlongCorridor = (c, sTarget) => {
+    const s = clampVal(sTarget, 0, c.totalLen);
+    const segs = c.segs;
+    for (let i = 0; i < segs.length; i++) {
+      const sg = segs[i];
+      if (s <= sg.s0 + sg.len || i === segs.length - 1) {
+        const t = sg.len > 1e-6 ? clampVal((s - sg.s0) / sg.len, 0, 1) : 0;
+        // Smooth tangent across interior vertices
+        let tx = sg.ux;
+        let tz = sg.uz;
+        if (t < 0.25 && i > 0) {
+          const w = 0.5 * (0.25 - t) / 0.25;
+          tx = sg.ux * (1 - w) + segs[i - 1].ux * w;
+          tz = sg.uz * (1 - w) + segs[i - 1].uz * w;
+        } else if (t > 0.75 && i < segs.length - 1) {
+          const w = 0.5 * (t - 0.75) / 0.25;
+          tx = sg.ux * (1 - w) + segs[i + 1].ux * w;
+          tz = sg.uz * (1 - w) + segs[i + 1].uz * w;
+        }
+        const tl = Math.hypot(tx, tz) || 1;
+        tx /= tl;
+        tz /= tl;
+        return {
+          x: sg.ax + sg.dx * t,
+          z: sg.az + sg.dz * t,
+          ux: tx,
+          uz: tz,
+          rx: tz,
+          rz: -tx
+        };
+      }
+    }
+    const last = segs[segs.length - 1];
+    return { x: last.bx, z: last.bz, ux: last.ux, uz: last.uz, rx: last.uz, rz: -last.ux };
   };
 
   for (let si = 0; si < stationComplexes.length; si++) {
     const sc = stationComplexes[si];
     const arms = sc.arms || [];
-    if (arms.length === 0) continue;
+    if (arms.length === 0 && (!sc.corridors || sc.corridors.length === 0)) continue;
 
     const cx = sc.x * worldScale;
     const cz = sc.z * worldScale;
-
     const centerTerrY = Math.max(0.012, sampleTerrainY(cx, cz));
 
     if (sc.isSubwayEntrance) {
@@ -1823,12 +1982,15 @@ export function buildMultiTrackStationComplexGeometry(
       const uz = Math.cos(ang);
       const rx = Math.cos(ang);
       const rz = -Math.sin(ang);
-      const halfL = 6.2 * worldScale;
-      const halfW = 4.6 * worldScale;
+      const halfL = 5.4 * worldScale;
+      const halfW = 4.0 * worldScale;
       const baseY = centerTerrY - 0.012;
-      const wallTopY = centerTerrY + 4.0 * bldgHScale;
-      const roofTopY = wallTopY + 0.65 * bldgHScale;
-      const colW = Math.max(0.42 * worldScale, 0.0042);
+      const wallTopY = centerTerrY + 3.8 * bldgHScale;
+      const roofTopY = wallTopY + 0.60 * bldgHScale;
+      if (trackQuery?.isClearOfRoads && !trackQuery.isClearOfRoads(cx, cz, Math.hypot(halfL, halfW) + 0.004, baseY, roofTopY)) {
+        continue;
+      }
+      const colW = Math.max(0.40 * worldScale, 0.0040);
 
       pushOrientedSteelBox(cx, cz, ux, uz, rx, rz, -halfL, +halfL, -halfW, +halfW, baseY, centerTerrY + 0.45 * bldgHScale, steelMid);
       pushOrientedSteelBox(cx, cz, ux, uz, rx, rz, -halfL * 1.12, +halfL * 1.12, -halfW * 1.12, +halfW * 1.12, wallTopY, roofTopY, steelDark);
@@ -1856,342 +2018,542 @@ export function buildMultiTrackStationComplexGeometry(
       continue;
     }
 
-    let maxGroundY = centerTerrY;
-    for (let ai = 0; ai < arms.length; ai++) {
-      const arm = arms[ai];
-      const tipX = cx + Math.sin(arm.angle) * arm.lenM * worldScale;
-      const tipZ = cz + Math.cos(arm.angle) * arm.lenM * worldScale;
-      const midX = (cx + tipX) * 0.5;
-      const midZ = (cz + tipZ) * 0.5;
-      maxGroundY = Math.max(maxGroundY, sampleTerrainY(midX, midZ), sampleTerrainY(tipX, tipZ));
-    }
-
     const isMain = Boolean(sc.isMain);
-    let maxRelElevM = Number.isFinite(sc.maxRailRelElevM) ? sc.maxRailRelElevM : 0;
-    for (let ai = 0; ai < arms.length; ai++) {
-      if (Number.isFinite(arms[ai].railRelElevM)) {
-        maxRelElevM = Math.max(maxRelElevM, arms[ai].railRelElevM);
-      }
-    }
-    if (maxRelElevM <= 0) {
-      maxRelElevM = sc.hasElevated ? 8.0 : 1.6;
-    }
-
-    const baseMinClear = sc.hasElevated ? 0.145 : isMain ? 0.105 : 0.090;
-    const clearH = Math.max(baseMinClear, (maxRelElevM + 5.8) * elevScale);
-    let maxArmLenU = 0.45;
-    for (let ai = 0; ai < arms.length; ai++) {
-      maxArmLenU = Math.max(maxArmLenU, (arms[ai].lenM || 85) * worldScale + 0.18);
-    }
-    const maxNearbyRailY = trackQuery?.maxRailYInRadius
-      ? trackQuery.maxRailYInRadius(cx, cz, maxArmLenU)
-      : -Infinity;
-    const yEave = Math.max(maxGroundY + clearH, Number.isFinite(maxNearbyRailY) ? maxNearbyRailY + 0.074 : -Infinity);
-    const vaultRise = (isMain ? 3.2 : 2.1) * bldgHScale;
-
     frameTint.copy(steelDark).lerp(steelMid, (si % 3) * 0.18);
 
-    const isClearOfAllTrackThroats = (px, pz, skipArmIdx = -1, yBot = -Infinity, yTop = Infinity) => {
-      const dx = px - cx;
-      const dz = pz - cz;
-      const skipArm = skipArmIdx >= 0 ? arms[skipArmIdx] : null;
-      const skipUx = skipArm ? Math.sin(skipArm.angle) : 0;
-      const skipUz = skipArm ? Math.cos(skipArm.angle) : 0;
-      const skipRelM = skipArm && Number.isFinite(skipArm.railRelElevM)
-        ? skipArm.railRelElevM
-        : (sc.hasElevated ? 8.0 : 1.6);
-
-      for (let k = 0; k < arms.length; k++) {
-        if (k === skipArmIdx) continue;
-        const ak = arms[k];
-        const ukx = Math.sin(ak.angle);
-        const ukz = Math.cos(ak.angle);
-        const akRelM = Number.isFinite(ak.railRelElevM) ? ak.railRelElevM : (sc.hasElevated ? 8.0 : 1.6);
-
-        if (skipArm && Math.abs(ukx * skipUx + ukz * skipUz) > 0.96 && Math.abs(akRelM - skipRelM) < 2.5) {
-          continue;
-        }
-
-        const akDeckY = maxGroundY + (akRelM - 0.8) * elevScale;
-        const akTopY = maxGroundY + (akRelM + 4.4) * elevScale;
-        if (yTop <= akDeckY || yBot >= akTopY) continue;
-
-        const rkx = Math.cos(ak.angle);
-        const rkz = -Math.sin(ak.angle);
-        const alongU = dx * ukx + dz * ukz;
-        const latU = Math.abs(dx * rkx + dz * rkz);
-        const throatHalfU = ak.widthM * 0.45 * worldScale;
-        if (alongU > -0.02 && alongU < (ak.lenM + 2.5) * worldScale && latU < throatHalfU) {
-          return false;
-        }
+    // 1. Build tight viaduct-hugging corridors in scene units (using exact stake-sampled `sc.corridors` when available)
+    const rawCorridorsU = [];
+    if (Array.isArray(sc.corridors) && sc.corridors.length > 0) {
+      for (let ci = 0; ci < sc.corridors.length; ci++) {
+        const rc = sc.corridors[ci];
+        if (!rc.pts || rc.pts.length < 2) continue;
+        const ptsU = rc.pts.map(p => ({ x: p.x * worldScale, z: p.z * worldScale }));
+        const halfWU = Math.max(0.048, (rc.halfWM || 7.2) * worldScale);
+        const designYM = Number.isFinite(rc.designYM)
+          ? rc.designYM
+          : (centerTerrY / elevScale + (rc.railRelElevM || 6.0));
+        const railTopY = designYM * elevScale + 0.022;
+        const sillY = Math.max(centerTerrY + 0.042, designYM * elevScale - 0.002);
+        const cu = prepareCorridorU(ptsU, halfWU, railTopY, sillY);
+        if (cu) rawCorridorsU.push(cu);
       }
-      return true;
-    };
+    }
 
-    // Check if this station complex has crossing/non-parallel arms.
-    // For ANY overlapping/crossing multi-level hub, build ONE unified circular glass-and-steel
-    // dome strictly ABOVE the highest track (yEave) so NO lower roof ever slices into an upper track.
-    let isCrossingHub = false;
-    for (let a = 0; a < arms.length && !isCrossingHub; a++) {
-      for (let b = a + 1; b < arms.length; b++) {
-        if (Math.abs(Math.sin(arms[a].angle - arms[b].angle)) > 0.25) {
-          isCrossingHub = true;
+    if (rawCorridorsU.length === 0 && arms.length > 0) {
+      // Fallback: pair opposite collinear arms into tight track-centered polylines
+      const used = new Uint8Array(arms.length);
+      for (let i = 0; i < arms.length; i++) {
+        if (used[i]) continue;
+        used[i] = 1;
+        const a0 = arms[i];
+        let bestOpp = -1;
+        let bestErr = 0.28;
+        for (let j = i + 1; j < arms.length; j++) {
+          if (used[j]) continue;
+          const diff = Math.abs(Math.PI - Math.abs(Math.atan2(Math.sin(a0.angle - arms[j].angle), Math.cos(a0.angle - arms[j].angle))));
+          if (diff < bestErr) {
+            bestErr = diff;
+            bestOpp = j;
+          }
+        }
+        const relM = Number.isFinite(a0.railRelElevM) ? a0.railRelElevM : 6.2;
+        const tightHalfU = Math.min(0.130, Math.max(0.056, (a0.widthM * 0.5) * 0.66 * worldScale));
+        const pFwd = {
+          x: cx + Math.sin(a0.angle) * (a0.lenM * 0.85) * worldScale,
+          z: cz + Math.cos(a0.angle) * (a0.lenM * 0.85) * worldScale
+        };
+        let pBwd;
+        if (bestOpp >= 0) {
+          used[bestOpp] = 1;
+          const a1 = arms[bestOpp];
+          pBwd = {
+            x: cx + Math.sin(a1.angle) * (a1.lenM * 0.85) * worldScale,
+            z: cz + Math.cos(a1.angle) * (a1.lenM * 0.85) * worldScale
+          };
+        } else {
+          pBwd = {
+            x: cx - Math.sin(a0.angle) * 14 * worldScale,
+            z: cz - Math.cos(a0.angle) * 14 * worldScale
+          };
+        }
+        const railTopY = centerTerrY + relM * elevScale + 0.022;
+        const sillY = Math.max(centerTerrY + 0.042, railTopY - 0.024);
+        const cu = prepareCorridorU([pBwd, { x: cx, z: cz }, pFwd], tightHalfU, railTopY, sillY);
+        if (cu) rawCorridorsU.push(cu);
+      }
+    }
+    if (rawCorridorsU.length === 0) continue;
+
+    // Deduplicate nearly identical overlapping corridors (e.g. multiple IC lines terminating on the exact same deck)
+    const corridors = [];
+    for (let i = 0; i < rawCorridorsU.length; i++) {
+      const cand = rawCorridorsU[i];
+      let mergedInto = null;
+      for (let j = 0; j < corridors.length; j++) {
+        const ex = corridors[j];
+        const dot = Math.abs(cand.avgUx * ex.avgUx + cand.avgUz * ex.avgUz);
+        const midDist = Math.hypot(cand.midX - ex.midX, cand.midZ - ex.midZ);
+        if (dot > 0.994 && midDist < 0.028) {
+          mergedInto = ex;
           break;
         }
       }
+      if (mergedInto) {
+        if (cand.totalLen > mergedInto.totalLen) {
+          const bestW = Math.max(mergedInto.halfWU, cand.halfWU);
+          const bestR = Math.max(mergedInto.railTopY, cand.railTopY);
+          const bestS = Math.min(mergedInto.sillY, cand.sillY);
+          Object.assign(mergedInto, cand);
+          mergedInto.halfWU = bestW;
+          mergedInto.railTopY = bestR;
+          mergedInto.sillY = bestS;
+        } else {
+          mergedInto.halfWU = Math.max(mergedInto.halfWU, cand.halfWU);
+          mergedInto.railTopY = Math.max(mergedInto.railTopY, cand.railTopY);
+          mergedInto.sillY = Math.min(mergedInto.sillY, cand.sillY);
+        }
+      } else {
+        corridors.push(cand);
+      }
     }
 
-    if (isCrossingHub) {
-      let maxExtentM = 28;
-      for (let ai = 0; ai < arms.length; ai++) {
-        const a = arms[ai];
-        maxExtentM = Math.max(maxExtentM, Math.min(72, (a.lenM || 45) * 0.72 + (a.widthM || 18) * 0.25));
-      }
-      const domeRadU = maxExtentM * worldScale;
-      const domeRiseU = Math.min(0.24, Math.max(0.088, domeRadU * 0.34));
-      const segs = 16;
-      const rings = 3;
-      const ribW = Math.max(0.48 * worldScale, 0.0052);
-      const ribH = Math.max(0.46 * bldgHScale, 0.0058);
-
-      // Build spherical/circular dome shell & radial steel ribs strictly at y >= yEave
-      const ringPt = (ringIdx, segIdx) => {
-        const phi = (ringIdx / rings) * (Math.PI * 0.44);
-        const r = domeRadU * Math.cos(phi);
-        const y = yEave + domeRiseU * Math.sin(phi);
-        const theta = (segIdx / segs) * Math.PI * 2;
-        return [cx + Math.cos(theta) * r, y, cz + Math.sin(theta) * r];
-      };
-
-      // Glass dome quads (never drops below yEave!)
-      for (let ri = 0; ri < rings; ri++) {
-        for (let si2 = 0; si2 < segs; si2++) {
-          const p00 = ringPt(ri, si2);
-          const p01 = ringPt(ri, (si2 + 1) % segs);
-          const p10 = ringPt(ri + 1, si2);
-          const p11 = ringPt(ri + 1, (si2 + 1) % segs);
-          pushGlassQuad(p00, p01, p11, p10, 0, 1, 0);
+    // 2. Compute unified roof eave height strictly above ALL tracks touching the station footprint
+    let maxFootprintRailY = -Infinity;
+    for (let ci = 0; ci < corridors.length; ci++) {
+      const c = corridors[ci];
+      if (c.railTopY > maxFootprintRailY) maxFootprintRailY = c.railTopY;
+      if (trackQuery?.maxRailYInRadius) {
+        for (let pi = 0; pi < c.pts.length; pi++) {
+          const pt = c.pts[pi];
+          const nearY = trackQuery.maxRailYInRadius(pt.x, pt.z, c.halfWU + 0.045);
+          if (Number.isFinite(nearY) && nearY > maxFootprintRailY) {
+            maxFootprintRailY = nearY;
+          }
         }
       }
-      // Top oculus cap
-      const topCenter = [cx, yEave + domeRiseU, cz];
-      for (let si2 = 0; si2 < segs; si2++) {
-        const pA = ringPt(rings, si2);
-        const pB = ringPt(rings, (si2 + 1) % segs);
-        pushTriTo(gPos, gNorm, null, pA, pB, topCenter, 0, 1, 0, null);
-      }
-
-      // Perimeter ring beam + latitude rings + radial arch ribs (all strictly >= yEave)
-      for (let ri = 0; ri <= rings; ri++) {
-        const phi = (ri / rings) * (Math.PI * 0.44);
-        const r = domeRadU * Math.cos(phi);
-        const y = yEave + domeRiseU * Math.sin(phi);
-        const ringCol = ri === 0 ? frameTint : ri === rings ? steelLight : steelMid;
-        for (let si2 = 0; si2 < segs; si2++) {
-          const th0 = (si2 / segs) * Math.PI * 2;
-          const th1 = ((si2 + 1) / segs) * Math.PI * 2;
-          const ax = cx + Math.cos(th0) * r, az = cz + Math.sin(th0) * r;
-          const bx = cx + Math.cos(th1) * r, bz = cz + Math.sin(th1) * r;
-          const segLen = Math.hypot(bx - ax, bz - az) || 1;
-          const mx = (ax + bx) * 0.5, mz = (az + bz) * 0.5;
-          const ux = (bx - ax) / segLen, uz = (bz - az) / segLen;
-          pushOrientedSteelBox(mx, mz, ux, uz, -uz, ux, -segLen * 0.5, segLen * 0.5, -ribW * 0.5, ribW * 0.5, y, y + ribH, ringCol);
-        }
-      }
-
-      for (let si2 = 0; si2 < segs; si2 += 2) {
-        const theta = (si2 / segs) * Math.PI * 2;
-        const ux = Math.cos(theta), uz = Math.sin(theta);
-        const rx = -uz, rz = ux;
-        for (let ri = 0; ri < rings; ri++) {
-          const phi0 = (ri / rings) * (Math.PI * 0.44);
-          const phi1 = ((ri + 1) / rings) * (Math.PI * 0.44);
-          const d0 = domeRadU * Math.cos(phi0);
-          const y0 = yEave + domeRiseU * Math.sin(phi0);
-          const d1 = domeRadU * Math.cos(phi1);
-          const y1 = yEave + domeRiseU * Math.sin(phi1);
-          pushSlopedSteelBeam(cx, cz, rx, rz, ux, uz, -ribW * 0.5, ribW * 0.5, d0, y0, d1, y1, ribH * 0.9, steelMid);
-        }
-      }
-
-      // Perimeter support columns ONLY where 100% clear of ALL track running envelopes
-      const colW = Math.max(0.55 * worldScale, 0.0056);
-      const colCheckRad = colW * 0.8 + 0.008;
-      for (let si2 = 0; si2 < segs; si2++) {
-        const theta = (si2 / segs) * Math.PI * 2;
-        const px = cx + Math.cos(theta) * domeRadU;
-        const pz = cz + Math.sin(theta) * domeRadU;
-        const gY = Math.max(0.003, sampleTerrainY(px, pz)) - 0.012;
-        const clearActualCol = !trackQuery?.isBoxClearOfTracks || trackQuery.isBoxClearOfTracks(px, pz, colCheckRad, gY, yEave);
-        if (clearActualCol && isClearOfAllTrackThroats(px, pz, -1, gY, yEave)) {
-          pushOrientedSteelBox(
-            px, pz, Math.cos(theta), Math.sin(theta), -Math.sin(theta), Math.cos(theta),
-            -colW * 0.5, colW * 0.5, -colW * 0.5, colW * 0.5,
-            gY, yEave + ribH, frameTint
-          );
-        }
-      }
-      continue;
+    }
+    if (!Number.isFinite(maxFootprintRailY)) {
+      maxFootprintRailY = centerTerrY + 6.0 * elevScale + 0.022;
     }
 
-    // Single-corridor / parallel station: sleek vaulted train shed running cleanly along the track
-    // using the UNIFIED high yEave strictly above ALL tracks passing through the station.
-    for (let ai = 0; ai < arms.length; ai++) {
-      const arm = arms[ai];
-      const ux = Math.sin(arm.angle);
-      const uz = Math.cos(arm.angle);
-      const rx = Math.cos(arm.angle);
-      const rz = -Math.sin(arm.angle);
+    // Sleek, low-profile canopy clearance: +0.064 (~5.0m) above highest rail top (clears 4.4m train gauge cleanly)
+    const yEave = Math.max(centerTerrY + 0.095, maxFootprintRailY + 0.064);
+    const vaultRise = (isMain ? 2.15 : 1.55) * bldgHScale;
+    const colW = Math.max(0.42 * worldScale, 0.0045);
+    const beamH = Math.max(0.38 * bldgHScale, 0.0048);
+    const purlinW = colW * 0.72;
+    const purlinH = beamH * 0.76;
+    const glassRoofLift = beamH * 0.48;
 
-      const lenU = arm.lenM * worldScale;
-      const halfWU = (arm.widthM * 0.5) * worldScale;
-      const yEps = ai * 0.00045;
+    // =========================================================================
+    // CASE A: Single Track Corridor — Swept Viaduct-Hugging Curved/Straight Shed
+    // =========================================================================
+    if (corridors.length === 1) {
+      const c = corridors[0];
+      const w = c.halfWU;
+      const midW = w * 0.52;
+      const yMid = yEave + vaultRise * 0.68;
+      const yRidge = yEave + vaultRise;
+      const sillY = Math.max(c.sillY, yEave - 0.084);
+      const bayCount = Math.max(3, Math.round(c.totalLen / (7.5 * worldScale)));
+      const bayStep = c.totalLen / bayCount;
 
-      const armRelM = Number.isFinite(arm.railRelElevM) ? arm.railRelElevM : (sc.hasElevated ? 8.0 : 1.6);
-      const isElevArm = armRelM >= 3.8;
-      const yArmEave = yEave + yEps;
-      const yArmMid = yArmEave + vaultRise * 0.68;
-      const yArmRidge = yArmEave + vaultRise;
-      const armDeckBotY = maxGroundY + Math.max(0.024, (armRelM - 1.2) * elevScale);
-
-      const colW = Math.max(0.45 * worldScale, 0.0048);
-      const colD = Math.max(0.55 * worldScale, 0.0058);
-      const beamH = Math.max(0.42 * bldgHScale, 0.0052);
-      const purlinW = colW * 0.72;
-      const purlinH = beamH * 0.78;
-
-      const bayCount = Math.max(2, Math.round(arm.lenM / 7.5));
-      const bayLenU = lenU / bayCount;
-
+      const slices = [];
       for (let bi = 0; bi <= bayCount; bi++) {
-        const dCenter = bi * bayLenU;
-        const d0 = Math.max(0, dCenter - colD * 0.5);
-        const d1 = Math.min(lenU, dCenter + colD * 0.5);
+        slices.push(sampleAlongCorridor(c, bi * bayStep));
+      }
+
+      const slicePt = (sl, lat, y) => [sl.x + sl.rx * lat, y, sl.z + sl.rz * lat];
+
+      // Transverse portal arch ribs & viaduct-mounted side posts (NEVER dropping onto ground roads)
+      for (let bi = 0; bi <= bayCount; bi++) {
+        const sl = slices[bi];
+        const pL = slicePt(sl, -w, yEave);
+        const pML = slicePt(sl, -midW, yMid);
+        const pC = slicePt(sl, 0, yRidge);
+        const pMR = slicePt(sl, +midW, yMid);
+        const pR = slicePt(sl, +w, yEave);
+
+        pushBeam3D(pL[0], pL[1], pL[2], pML[0], pML[1], pML[2], colW, beamH * 0.86, frameTint);
+        pushBeam3D(pML[0], pML[1], pML[2], pC[0], pC[1], pC[2], colW, beamH * 0.86, steelLight);
+        pushBeam3D(pC[0], pC[1], pC[2], pMR[0], pMR[1], pMR[2], colW, beamH * 0.86, steelLight);
+        pushBeam3D(pMR[0], pMR[1], pMR[2], pR[0], pR[1], pR[2], colW, beamH * 0.86, frameTint);
 
         for (const side of [-1, 1]) {
-          const wOuter = side * halfWU;
-          const wInner = side * (halfWU - colW);
-          const w0 = Math.min(wInner, wOuter);
-          const w1 = Math.max(wInner, wOuter);
-
-          const px = cx + ux * dCenter + rx * wOuter;
-          const pz = cz + uz * dCenter + rz * wOuter;
-          const gY = Math.max(0.003, sampleTerrainY(px, pz)) - 0.012;
-
-          let colBotY = null;
-          const colCheckRad = Math.max(colW, colD) * 0.65 + 0.006;
-          const clearActualCol = (yB, yT) =>
-            !trackQuery?.isBoxClearOfTracks || trackQuery.isBoxClearOfTracks(px, pz, colCheckRad, yB, yT);
-          if (isClearOfAllTrackThroats(px, pz, ai, gY, yArmEave) && clearActualCol(gY, yArmEave)) {
-            colBotY = gY;
-          } else if (isElevArm && isClearOfAllTrackThroats(px, pz, ai, armDeckBotY, yArmEave) && clearActualCol(armDeckBotY, yArmEave)) {
-            colBotY = armDeckBotY;
-          }
-          if (colBotY !== null && yArmEave > colBotY + 0.008) {
+          const px = sl.x + sl.rx * (side * (w - colW * 0.5));
+          const pz = sl.z + sl.rz * (side * (w - colW * 0.5));
+          const postBotY = c.sillY;
+          if (yEave > postBotY + 0.010 && isSideBoxClear(px, pz, colW + 0.006, postBotY, yEave)) {
             pushOrientedSteelBox(
-              cx, cz, ux, uz, rx, rz,
-              d0, d1, w0, w1,
-              colBotY, yArmEave + beamH,
-              frameTint
+              px, pz, sl.ux, sl.uz, sl.rx, sl.rz,
+              -colW * 0.5, colW * 0.5, -colW * 0.5, colW * 0.5,
+              postBotY, yEave + beamH * 0.8, frameTint
             );
           }
         }
-
-        pushOrientedSteelBox(
-          cx, cz, ux, uz, rx, rz,
-          d0, d1, -halfWU, +halfWU,
-          yArmEave, yArmEave + beamH * 0.75,
-          frameTint
-        );
-
-        const midW = halfWU * 0.52;
-        pushSlopedSteelBeam(cx, cz, ux, uz, rx, rz, d0, d1, -halfWU, yArmEave, -midW, yArmMid, beamH * 0.85, frameTint);
-        pushSlopedSteelBeam(cx, cz, ux, uz, rx, rz, d0, d1, -midW, yArmMid, 0, yArmRidge, beamH * 0.85, steelLight);
-        pushSlopedSteelBeam(cx, cz, ux, uz, rx, rz, d0, d1, 0, yArmRidge, +midW, yArmMid, beamH * 0.85, steelLight);
-        pushSlopedSteelBeam(cx, cz, ux, uz, rx, rz, d0, d1, +midW, yArmMid, +halfWU, yArmEave, beamH * 0.85, frameTint);
       }
 
-      const midW = halfWU * 0.52;
-      const purlinSpecs = [
-        { w: -halfWU + purlinW * 0.5, y: yArmEave, col: frameTint },
-        { w: +halfWU - purlinW * 0.5, y: yArmEave, col: frameTint },
-        { w: -midW, y: yArmMid, col: steelMid },
-        { w: +midW, y: yArmMid, col: steelMid },
-        { w: 0, y: yArmRidge, col: steelLight }
+      // Swept longitudinal purlins, barrel-vault glass roof & viaduct-level glass side walls
+      const purlinOffsets = [
+        { lat: -w + purlinW * 0.5, y: yEave, col: frameTint },
+        { lat: +w - purlinW * 0.5, y: yEave, col: frameTint },
+        { lat: -midW, y: yMid, col: steelMid },
+        { lat: +midW, y: yMid, col: steelMid },
+        { lat: 0, y: yRidge, col: steelLight }
       ];
-      for (const p of purlinSpecs) {
-        pushOrientedSteelBox(
-          cx, cz, ux, uz, rx, rz,
-          0, lenU, p.w - purlinW * 0.5, p.w + purlinW * 0.5,
-          p.y, p.y + purlinH,
-          p.col
-        );
-      }
+      const roofProfile = [
+        [-w, yEave + glassRoofLift],
+        [-midW, yMid + glassRoofLift],
+        [0, yRidge + glassRoofLift],
+        [+midW, yMid + glassRoofLift],
+        [+w, yEave + glassRoofLift]
+      ];
 
-      const pt = (d, w, y) => [cx + ux * d + rx * w, y, cz + uz * d + rz * w];
-      const glassRoofLift = beamH * 0.52;
       for (let bi = 0; bi < bayCount; bi++) {
-        const d0 = bi * bayLenU;
-        const d1 = (bi + 1) * bayLenU;
-        const dMid = (d0 + d1) * 0.5;
+        const s0 = slices[bi];
+        const s1 = slices[bi + 1];
 
-        const roofPts = [
-          [-halfWU, yArmEave + glassRoofLift],
-          [-midW, yArmMid + glassRoofLift],
-          [0, yArmRidge + glassRoofLift],
-          [+midW, yArmMid + glassRoofLift],
-          [+halfWU, yArmEave + glassRoofLift]
-        ];
+        for (let pi = 0; pi < purlinOffsets.length; pi++) {
+          const po = purlinOffsets[pi];
+          const a = slicePt(s0, po.lat, po.y);
+          const b = slicePt(s1, po.lat, po.y);
+          pushBeam3D(a[0], a[1], a[2], b[0], b[1], b[2], purlinW, purlinH, po.col);
+        }
+
         for (let r = 0; r < 4; r++) {
-          const [wA, yA] = roofPts[r];
-          const [wB, yB] = roofPts[r + 1];
+          const [wA, yA] = roofProfile[r];
+          const [wB, yB] = roofProfile[r + 1];
           pushGlassQuad(
-            pt(d0, wA, yA),
-            pt(d1, wA, yA),
-            pt(d1, wB, yB),
-            pt(d0, wB, yB),
+            slicePt(s0, wA, yA),
+            slicePt(s1, wA, yA),
+            slicePt(s1, wB, yB),
+            slicePt(s0, wB, yB),
             0, 1, 0
           );
         }
 
         for (const side of [-1, 1]) {
-          const wGlass = side * (halfWU - colW * 0.5);
-          const mx = cx + ux * dMid + rx * wGlass;
-          const mz = cz + uz * dMid + rz * wGlass;
-          const gY = Math.max(0.005, sampleTerrainY(mx, mz));
-          const bayWallClearActual = (yB, yT) => {
-            if (!trackQuery?.isBoxClearOfTracks) return true;
-            for (const dSample of [d0 + bayLenU * 0.16, dMid, d1 - bayLenU * 0.16]) {
-              const sx = cx + ux * dSample + rx * wGlass;
-              const sz = cz + uz * dSample + rz * wGlass;
-              if (!trackQuery.isBoxClearOfTracks(sx, sz, bayLenU * 0.24 + 0.005, yB, yT)) return false;
-            }
-            return true;
-          };
-          const wallBotY = (isClearOfAllTrackThroats(mx, mz, ai, gY, yArmEave) && bayWallClearActual(gY + 0.006, yArmEave))
-            ? gY + 0.006
-            : (isElevArm && isClearOfAllTrackThroats(mx, mz, ai, armDeckBotY, yArmEave) && bayWallClearActual(armDeckBotY, yArmEave) ? armDeckBotY : null);
-
-          if (wallBotY !== null && yArmEave > wallBotY + 0.015) {
+          const wGlass = side * (w - colW * 0.5);
+          const a0 = slicePt(s0, wGlass, sillY);
+          const a1 = slicePt(s1, wGlass, sillY);
+          const mx = (a0[0] + a1[0]) * 0.5;
+          const mz = (a0[2] + a1[2]) * 0.5;
+          const halfBay = Math.hypot(a1[0] - a0[0], a1[2] - a0[2]) * 0.5;
+          if (yEave > sillY + 0.012 && isSideBoxClear(mx, mz, halfBay + 0.006, sillY, yEave)) {
             pushGlassQuad(
-              pt(d0, wGlass, wallBotY),
-              pt(d1, wGlass, wallBotY),
-              pt(d1, wGlass, yArmEave),
-              pt(d0, wGlass, yArmEave),
-              side * rx, 0, side * rz
+              a0,
+              a1,
+              slicePt(s1, wGlass, yEave),
+              slicePt(s0, wGlass, yEave),
+              side * s0.rx, 0, side * s0.rz
             );
-            const yMidBar = wallBotY + (yArmEave - wallBotY) * 0.52;
+            pushBeam3D(a0[0], sillY, a0[2], a1[0], sillY, a1[2], purlinW * 0.95, purlinH * 0.72, frameTint);
+          }
+        }
+      }
+      continue;
+    }
+
+    // =========================================================================
+    // CASE B: Multi-Corridor Crossing / Parallel Hub — Exact 2D `round`-Fillet
+    //         (`sminCircular`) Smooth Union Manifold (Zero Z-Fight, Zero Road Spill)
+    // =========================================================================
+    const rRoundU = (isMain ? 8.2 : 6.2) * worldScale;
+
+    const evalUnionAt = (ux, uz) => {
+      let dFoot = Infinity;
+      let dFlank = Infinity;
+      let wSum = 0;
+      let halfWSum = 0;
+      let sillSum = 0;
+      let onPortalPlane = false;
+
+      for (let ci = 0; ci < corridors.length; ci++) {
+        const c = corridors[ci];
+        const res = evalSingleCorridorSdf(c, ux, uz);
+        dFoot = ci === 0 ? res.dBox : sminCircular(dFoot, res.dBox, rRoundU);
+        dFlank = ci === 0 ? res.dFlank : sminCircular(dFlank, res.dFlank, rRoundU);
+        if (Math.abs(res.lonOver) <= 0.0075 && res.dFlank <= -0.0028) {
+          onPortalPlane = true;
+        }
+        const wt = 1 / ((Math.max(0, res.dBox) + 0.025) * (Math.max(0, res.dBox) + 0.025));
+        wSum += wt;
+        halfWSum += wt * c.halfWU;
+        sillSum += wt * c.sillY;
+      }
+
+      const localW = wSum > 0 ? halfWSum / wSum : 0.08;
+      const localSill = wSum > 0 ? sillSum / wSum : centerTerrY + 0.05;
+      const tVault = clampVal(-dFlank / Math.max(0.045, localW), 0, 1);
+      const yRoof = yEave + vaultRise * Math.sin(tVault * Math.PI * 0.5);
+      return { dFoot, dFlank, localW, localSill, yRoof, onPortalPlane };
+    };
+
+    let bMinX = Infinity, bMaxX = -Infinity, bMinZ = Infinity, bMaxZ = -Infinity;
+    for (let ci = 0; ci < corridors.length; ci++) {
+      const c = corridors[ci];
+      if (c.minX < bMinX) bMinX = c.minX;
+      if (c.maxX > bMaxX) bMaxX = c.maxX;
+      if (c.minZ < bMinZ) bMinZ = c.minZ;
+      if (c.maxZ > bMaxZ) bMaxZ = c.maxZ;
+    }
+    const padU = rRoundU + 0.025;
+    bMinX -= padU; bMaxX += padU;
+    bMinZ -= padU; bMaxZ += padU;
+
+    const spanX = bMaxX - bMinX;
+    const spanZ = bMaxZ - bMinZ;
+    const stepU = Math.max(0.020, Math.max(spanX, spanZ) / 88);
+    const nx = Math.max(4, Math.ceil(spanX / stepU));
+    const nz = Math.max(4, Math.ceil(spanZ / stepU));
+    const dxU = spanX / nx;
+    const dzU = spanZ / nz;
+    const stride = nx + 1;
+    const nVerts = stride * (nz + 1);
+
+    const gX = new Float32Array(nVerts);
+    const gZ = new Float32Array(nVerts);
+    const gD = new Float32Array(nVerts);
+    const gYR = new Float32Array(nVerts);
+
+    for (let iz = 0; iz <= nz; iz++) {
+      const uz = bMinZ + iz * dzU;
+      for (let ix = 0; ix <= nx; ix++) {
+        const ux = bMinX + ix * dxU;
+        const idx = iz * stride + ix;
+        const ev = evalUnionAt(ux, uz);
+        gX[idx] = ux;
+        gZ[idx] = uz;
+        gD[idx] = ev.dFoot;
+        gYR[idx] = ev.yRoof + glassRoofLift;
+      }
+    }
+
+    // Cache analytic-polished boundary crossings so every boundary curve sits smoothly on D_footprint === 0
+    const edgeCache = new Map();
+    const getBoundaryCross = (iA, iB) => {
+      const lo = iA < iB ? iA : iB;
+      const hi = iA < iB ? iB : iA;
+      const key = lo * nVerts + hi;
+      let hit = edgeCache.get(key);
+      if (hit) return hit;
+
+      let ax = gX[iA], az = gZ[iA], da = gD[iA];
+      let bx = gX[iB], bz = gZ[iB], db = gD[iB];
+      let t = Math.abs(da - db) > 1e-9 ? clampVal(da / (da - db), 0, 1) : 0.5;
+      let px = ax + (bx - ax) * t;
+      let pz = az + (bz - az) * t;
+      let ev = evalUnionAt(px, pz);
+      // 3-step secant/bisection root polish onto exact circular round fillet & straight walls
+      for (let it = 0; it < 3; it++) {
+        if ((ev.dFoot > 0) === (da > 0)) {
+          ax = px; az = pz; da = ev.dFoot;
+        } else {
+          bx = px; bz = pz; db = ev.dFoot;
+        }
+        t = Math.abs(da - db) > 1e-9 ? clampVal(da / (da - db), 0.05, 0.95) : 0.5;
+        px = ax + (bx - ax) * t;
+        pz = az + (bz - az) * t;
+        ev = evalUnionAt(px, pz);
+      }
+      hit = {
+        x: px,
+        z: pz,
+        yGlass: ev.yRoof + glassRoofLift,
+        yStruct: ev.yRoof
+      };
+      edgeCache.set(key, hit);
+      return hit;
+    };
+
+    const boundarySegs = [];
+    const emitGridTri = (i0, i1, i2) => {
+      const in0 = gD[i0] <= 0;
+      const in1 = gD[i1] <= 0;
+      const in2 = gD[i2] <= 0;
+      const cnt = (in0 ? 1 : 0) + (in1 ? 1 : 0) + (in2 ? 1 : 0);
+      if (cnt === 0) return;
+
+      if (cnt === 3) {
+        pushTriTo(
+          gPos, gNorm, null,
+          [gX[i0], gYR[i0], gZ[i0]],
+          [gX[i1], gYR[i1], gZ[i1]],
+          [gX[i2], gYR[i2], gZ[i2]],
+          0, 1, 0, null
+        );
+        return;
+      }
+
+      if (cnt === 1) {
+        let a = i0, b = i1, c = i2;
+        if (in1) { a = i1; b = i2; c = i0; }
+        else if (in2) { a = i2; b = i0; c = i1; }
+        const eAB = getBoundaryCross(a, b);
+        const eAC = getBoundaryCross(a, c);
+        pushTriTo(
+          gPos, gNorm, null,
+          [gX[a], gYR[a], gZ[a]],
+          [eAB.x, eAB.yGlass, eAB.z],
+          [eAC.x, eAC.yGlass, eAC.z],
+          0, 1, 0, null
+        );
+        boundarySegs.push([eAB, eAC]);
+        return;
+      }
+
+      // cnt === 2: cycle so `c` is the single outside vertex
+      let a = i0, b = i1, c = i2;
+      if (!in0) { a = i1; b = i2; c = i0; }
+      else if (!in1) { a = i2; b = i0; c = i1; }
+      const eBC = getBoundaryCross(b, c);
+      const eAC = getBoundaryCross(a, c);
+      pushTriTo(
+        gPos, gNorm, null,
+        [gX[a], gYR[a], gZ[a]],
+        [gX[b], gYR[b], gZ[b]],
+        [eBC.x, eBC.yGlass, eBC.z],
+        0, 1, 0, null
+      );
+      pushTriTo(
+        gPos, gNorm, null,
+        [gX[a], gYR[a], gZ[a]],
+        [eBC.x, eBC.yGlass, eBC.z],
+        [eAC.x, eAC.yGlass, eAC.z],
+        0, 1, 0, null
+      );
+      boundarySegs.push([eBC, eAC]);
+    };
+
+    for (let iz = 0; iz < nz; iz++) {
+      for (let ix = 0; ix < nx; ix++) {
+        const v00 = iz * stride + ix;
+        const v10 = v00 + 1;
+        const v01 = v00 + stride;
+        const v11 = v01 + 1;
+        if (((ix + iz) & 1) === 0) {
+          emitGridTri(v00, v10, v11);
+          emitGridTri(v00, v11, v01);
+        } else {
+          emitGridTri(v00, v10, v01);
+          emitGridTri(v10, v11, v01);
+        }
+      }
+    }
+
+    // 3. Emit round-filleted exterior steel eave beams, open arched portals & viaduct-level glass walls
+    const mullionBuckets = new Set();
+    const mullionCellU = 7.4 * worldScale;
+    const epsGrad = 0.004;
+
+    for (let bi = 0; bi < boundarySegs.length; bi++) {
+      const [pA, pB] = boundarySegs[bi];
+      const segLen = Math.hypot(pB.x - pA.x, pB.z - pA.z);
+      if (segLen < 1e-4) continue;
+
+      const mx = (pA.x + pB.x) * 0.5;
+      const mz = (pA.z + pB.z) * 0.5;
+      const evM = evalUnionAt(mx, mz);
+
+      const gx = evalUnionAt(mx + epsGrad, mz).dFoot - evalUnionAt(mx - epsGrad, mz).dFoot;
+      const gz = evalUnionAt(mx, mz + epsGrad).dFoot - evalUnionAt(mx, mz - epsGrad).dFoot;
+      const gl = Math.hypot(gx, gz) || 1;
+      const outX = gx / gl;
+      const outZ = gz / gl;
+
+      const isPortal = evM.onPortalPlane || evM.dFlank < -0.0038;
+      if (isPortal) {
+        // Open train portal mouth: zero wall below roof, arched steel fascia beam along vaulted roof edge!
+        pushBeam3D(pA.x, pA.yStruct, pA.z, pB.x, pB.yStruct, pB.z, colW * 1.05, beamH * 0.95, frameTint);
+        continue;
+      }
+
+      // Straight flank or smooth circular `round`-fillet corner wall
+      pushBeam3D(pA.x, yEave, pA.z, pB.x, yEave, pB.z, purlinW * 1.15, beamH * 0.85, frameTint);
+
+      const sillY = Math.max(evM.localSill, yEave - 0.082);
+      if (yEave > sillY + 0.012 && isSideBoxClear(mx, mz, segLen * 0.5 + 0.007, sillY, yEave)) {
+        pushGlassQuad(
+          [pA.x, sillY, pA.z],
+          [pB.x, sillY, pB.z],
+          [pB.x, yEave, pB.z],
+          [pA.x, yEave, pA.z],
+          outX, 0, outZ
+        );
+        pushBeam3D(pA.x, sillY, pA.z, pB.x, sillY, pB.z, purlinW * 0.95, purlinH * 0.70, frameTint);
+
+        const mKey = `${Math.floor(pA.x / mullionCellU)},${Math.floor(pA.z / mullionCellU)}`;
+        if (!mullionBuckets.has(mKey)) {
+          const postBotY = evM.localSill;
+          if (yEave > postBotY + 0.010 && isSideBoxClear(pA.x, pA.z, colW + 0.007, postBotY, yEave)) {
+            mullionBuckets.add(mKey);
+            const tx = (pB.x - pA.x) / segLen;
+            const tz = (pB.z - pA.z) / segLen;
             pushOrientedSteelBox(
-              cx, cz, ux, uz, rx, rz,
-              d0, d1, wGlass - purlinW * 0.35, wGlass + purlinW * 0.35,
-              yMidBar - purlinH * 0.32, yMidBar + purlinH * 0.32,
-              steelMid
+              pA.x, pA.z, tx, tz, outX, outZ,
+              -colW * 0.45, colW * 0.45, -colW * 0.45, colW * 0.45,
+              postBotY, yEave + beamH * 0.75, frameTint
             );
-            pushOrientedSteelBox(
-              cx, cz, ux, uz, rx, rz,
-              d0, d1, wGlass - purlinW * 0.45, wGlass + purlinW * 0.45,
-              wallBotY, wallBotY + purlinH * 0.65,
-              frameTint
+          }
+        }
+      }
+    }
+
+    // 4. Flush barrel-vault roof steel ribs & central ridge purlins (strictly on yRoof >= yEave,
+    //    suppressing secondary-corridor interior `#` overlap inside a primary corridor's vault!)
+    corridors.sort((a, b) => (b.halfWU * b.totalLen) - (a.halfWU * a.totalLen));
+    const isClaimedByHigherCorridor = (ci, ux, uz) => {
+      for (let cj = 0; cj < ci; cj++) {
+        if (evalSingleCorridorSdf(corridors[cj], ux, uz).dBox < -0.006) return true;
+      }
+      return false;
+    };
+
+    for (let ci = 0; ci < corridors.length; ci++) {
+      const c = corridors[ci];
+      const ribLift = ci * 0.00025;
+      const bayCount = Math.max(3, Math.round(c.totalLen / (7.8 * worldScale)));
+      const bayStep = c.totalLen / bayCount;
+
+      // Central ridge spine along corridor
+      let prevSl = sampleAlongCorridor(c, 0);
+      let prevEv = evalUnionAt(prevSl.x, prevSl.z);
+      for (let bi = 1; bi <= bayCount; bi++) {
+        const curSl = sampleAlongCorridor(c, bi * bayStep);
+        const curEv = evalUnionAt(curSl.x, curSl.z);
+        const mx = (prevSl.x + curSl.x) * 0.5;
+        const mz = (prevSl.z + curSl.z) * 0.5;
+        const midEv = evalUnionAt(mx, mz);
+        if (midEv.dFoot <= -0.001 && !isClaimedByHigherCorridor(ci, mx, mz)) {
+          pushBeam3D(
+            prevSl.x, prevEv.yRoof + ribLift, prevSl.z,
+            curSl.x, curEv.yRoof + ribLift, curSl.z,
+            purlinW, purlinH * 0.9, steelLight
+          );
+        }
+        prevSl = curSl;
+        prevEv = curEv;
+      }
+
+      // Transverse arch ribs flush with unified vaulted roof surface
+      const latSteps = 6;
+      for (let bi = 1; bi < bayCount; bi++) {
+        const sl = sampleAlongCorridor(c, bi * bayStep);
+        for (let li = 0; li < latSteps; li++) {
+          const w0 = -c.halfWU + (2 * c.halfWU * li) / latSteps;
+          const w1 = -c.halfWU + (2 * c.halfWU * (li + 1)) / latSteps;
+          const x0 = sl.x + sl.rx * w0, z0 = sl.z + sl.rz * w0;
+          const x1 = sl.x + sl.rx * w1, z1 = sl.z + sl.rz * w1;
+          const mx = (x0 + x1) * 0.5, mz = (z0 + z1) * 0.5;
+          const evMid = evalUnionAt(mx, mz);
+          if (evMid.dFoot <= -0.0005 && !isClaimedByHigherCorridor(ci, mx, mz)) {
+            const ev0 = evalUnionAt(x0, z0);
+            const ev1 = evalUnionAt(x1, z1);
+            const ribCol = Math.abs(w0 + w1) < c.halfWU * 0.9 ? steelLight : steelMid;
+            pushBeam3D(
+              x0, ev0.yRoof + ribLift, z0,
+              x1, ev1.yRoof + ribLift, z1,
+              colW * 0.85, beamH * 0.78, ribCol
             );
           }
         }

@@ -4601,7 +4601,9 @@ export class RailwayScene {
 
     const shedTrackQuery = {
       maxRailYInRadius: (ux, uz, radU) => this._maxTrackRailYInRadius(ux, uz, radU),
-      isBoxClearOfTracks: (ux, uz, radU, yBot, yTop) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop)
+      isBoxClearOfTracks: (ux, uz, radU, yBot, yTop) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop),
+      isClearOfRoads: (ux, uz, radU, yBot, yTop) =>
+        !this._roadClearIndex || this._roadClearIndex.isColumnClearOfRoads(ux, uz, radU, yBot, yTop)
     };
 
     if (mainComplexes.length > 0) {
@@ -5011,7 +5013,9 @@ export class RailwayScene {
     if (!isMacroOnly && ch.wardComplexes && ch.wardComplexes.length > 0 && !ch.wardShedGroup) {
       const shedTrackQuery = {
         maxRailYInRadius: (ux, uz, radU) => this._maxTrackRailYInRadius(ux, uz, radU),
-        isBoxClearOfTracks: (ux, uz, radU, yBot, yTop) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop)
+        isBoxClearOfTracks: (ux, uz, radU, yBot, yTop) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop),
+        isClearOfRoads: (ux, uz, radU, yBot, yTop) =>
+          !this._roadClearIndex || this._roadClearIndex.isColumnClearOfRoads(ux, uz, radU, yBot, yTop)
       };
       const { frameGeo, glassGeo } = buildMultiTrackStationComplexGeometry(
         ch.wardComplexes,

@@ -769,7 +769,61 @@ export class UrbanWorldGenerator {
       fallbackAngle = 0
     }) => {
       const rawArms = [];
+      const trackCorridors = [];
       let matchedLineCount = 0;
+
+      const sampleTrackCorridor = (stakes, isLoop, hitI, hitT, lenBwdM, lenFwdM, stubTailM = 0) => {
+        const s0 = stakes[hitI];
+        const s1 = stakes[Math.min(stakes.length - 1, hitI + 1)];
+        if (!s0 || !s1) return null;
+        const hx = s0.x + (s1.x - s0.x) * hitT;
+        const hz = s0.z + (s1.z - s0.z) * hitT;
+        const bwdPts = [];
+        let maxBwdMoved = 0;
+        for (const frac of [1.0, 0.85, 0.70, 0.55, 0.40, 0.25, 0.12]) {
+          const step = lenBwdM * frac;
+          if (step < 3.5) continue;
+          const p = walkPolylineFromSeg(stakes, isLoop, hitI, hitT, step, -1);
+          if (p.moved > maxBwdMoved) maxBwdMoved = p.moved;
+          if (p.moved >= 3.5) bwdPts.push({ x: p.x, z: p.z });
+        }
+        const fwdPts = [];
+        let maxFwdMoved = 0;
+        for (const frac of [0.12, 0.25, 0.40, 0.55, 0.70, 0.85, 1.0]) {
+          const step = lenFwdM * frac;
+          if (step < 3.5) continue;
+          const p = walkPolylineFromSeg(stakes, isLoop, hitI, hitT, step, +1);
+          if (p.moved > maxFwdMoved) maxFwdMoved = p.moved;
+          if (p.moved >= 3.5) fwdPts.push({ x: p.x, z: p.z });
+        }
+        // Extend straight over terminal dead-end platform stub if track ends right at this main station
+        if (!isLoop && stubTailM > 8) {
+          let dx = s1.x - s0.x;
+          let dz = s1.z - s0.z;
+          const dl = Math.hypot(dx, dz) || 1;
+          dx /= dl;
+          dz /= dl;
+          if (maxBwdMoved < 8 && maxFwdMoved >= 12) {
+            bwdPts.length = 0;
+            for (const frac of [1.0, 0.5]) {
+              bwdPts.push({ x: hx - dx * (stubTailM * frac), z: hz - dz * (stubTailM * frac) });
+            }
+          } else if (maxFwdMoved < 8 && maxBwdMoved >= 12) {
+            fwdPts.length = 0;
+            for (const frac of [0.5, 1.0]) {
+              fwdPts.push({ x: hx + dx * (stubTailM * frac), z: hz + dz * (stubTailM * frac) });
+            }
+          }
+        }
+        const rawPts = [...bwdPts, { x: hx, z: hz }, ...fwdPts];
+        const clean = [];
+        for (const pt of rawPts) {
+          if (clean.length === 0 || Math.hypot(pt.x - clean[clean.length - 1].x, pt.z - clean[clean.length - 1].z) > 1.8) {
+            clean.push(pt);
+          }
+        }
+        return clean.length >= 2 ? clean : null;
+      };
 
       const closestOnStakes = (stakes, allowTunnel = false) => {
         let bestD = Infinity;
@@ -857,6 +911,42 @@ export class UrbanWorldGenerator {
             isIntercity: true
           });
         }
+
+        // Exact viaduct-hugging corridor ribbon centered 1:1 on actual railway stakes
+        if (servesExplicitly || hit.bestD <= 16) {
+          const hitDistM = (sHit0?.distM ?? 0) * (1 - hit.bestT) + (sHit1?.distM ?? 0) * hit.bestT;
+          const totalLineM = line.stakes[line.stakes.length - 1]?.distM ?? 0;
+          let tightHalfWM = 8.1; // 2-track viaduct is 6.8m -> 8.1m hugs deck with +1.3m margin
+          if (tc === 4) {
+            tightHalfWM = 12.9; // 4-track viaduct is 11.8m -> 12.9m (+1.1m margin)
+          } else if (tc === 2) {
+            const pZones = line._cachedPassingZones || (line._cachedPassingZones = computeLinePassingZones(line, railwayLines));
+            const inPassing = Array.isArray(pZones) && pZones.some((pz) => Math.abs(hitDistM - pz.distM) < 88);
+            tightHalfWM = inPassing ? 15.8 : 8.1;
+          } else {
+            const inSingleLoop = totalLineM > 800 && (hitDistM < 135 || totalLineM - hitDistM < 135);
+            tightHalfWM = inSingleLoop ? 8.0 : 5.6;
+          }
+          const cHalfLenM = isMain ? (isHub ? 74 : isMajor ? 64 : 54) : 36;
+          const cPts = sampleTrackCorridor(
+            line.stakes,
+            false,
+            hit.bestI,
+            hit.bestT,
+            cHalfLenM,
+            cHalfLenM,
+            isMain ? cHalfLenM * 0.80 : 0
+          );
+          if (cPts) {
+            trackCorridors.push({
+              pts: cPts,
+              halfWM: tightHalfWM,
+              designYM: hitDesignY,
+              railRelElevM,
+              isIntercity: true
+            });
+          }
+        }
       }
 
       // Ensure primary station main axis is always covered (including dead-end stub tracks)
@@ -930,6 +1020,32 @@ export class UrbanWorldGenerator {
             railRelElevM,
             isIntercity: false
           });
+        }
+
+        if (servesExplicitly || hit.bestD <= 14) {
+          const uTc = uLine.trackCount ?? 2;
+          const tightHalfWM = uTc >= 2 ? 7.0 : 5.2; // urban viaduct is 5.8m or 4.0m -> +1.2m margin
+          const cHalfLenM = isMain
+            ? (isHub ? 72 : isMajor ? 62 : 52)
+            : (isTransfer || tier === 'subcenter' ? 34 : tier === 'commuter_town' ? 34 : tier === 'ward' ? 25 : 17);
+          const cPts = sampleTrackCorridor(
+            uLine.stakes,
+            Boolean(uLine.isLoop),
+            hit.bestI,
+            hit.bestT,
+            cHalfLenM,
+            cHalfLenM,
+            !uLine.isLoop ? cHalfLenM * 0.45 : 0
+          );
+          if (cPts) {
+            trackCorridors.push({
+              pts: cPts,
+              halfWM: tightHalfWM,
+              designYM: hitDesignY,
+              railRelElevM,
+              isIntercity: false
+            });
+          }
         }
       }
 
@@ -1120,6 +1236,7 @@ export class UrbanWorldGenerator {
         stationStyle,
         crossingPlan,
         arms: mergedArms,
+        corridors: trackCorridors,
         wallColorHex,
         roofColorHex,
         crownColorHex,

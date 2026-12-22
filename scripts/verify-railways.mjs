@@ -895,41 +895,155 @@ function runAuditCase(cfg) {
       return true;
     }
   };
-  const complexes = (urbanData.structures || []).filter(s => s.kind === 'station_complex' && !s.isSubwayEntrance);
+  // Spatial index for ground roads (avenues + localStreets + ground highways) in scene units
+  const roadSegsU = [];
+  const roadGridU = new Map();
+  const RCELL_U = 0.6;
+  const packRU = (c, r) => `${c},${r}`;
+  const addRoadCheckSeg = (x0, z0, x1, z1, halfWM) => {
+    const rec = {
+      ax: x0 * WORLD_S, az: z0 * WORLD_S,
+      bx: x1 * WORLD_S, bz: z1 * WORLD_S,
+      hwU: halfWM * WORLD_S
+    };
+    roadSegsU.push(rec);
+    const c0 = Math.floor((Math.min(rec.ax, rec.bx) - rec.hwU - 0.06) / RCELL_U);
+    const c1 = Math.floor((Math.max(rec.ax, rec.bx) + rec.hwU + 0.06) / RCELL_U);
+    const r0 = Math.floor((Math.min(rec.az, rec.bz) - rec.hwU - 0.06) / RCELL_U);
+    const r1 = Math.floor((Math.max(rec.az, rec.bz) + rec.hwU + 0.06) / RCELL_U);
+    for (let r = r0; r <= r1; r++) {
+      for (let c = c0; c <= c1; c++) {
+        const k = packRU(c, r);
+        let bkt = roadGridU.get(k);
+        if (!bkt) { bkt = []; roadGridU.set(k, bkt); }
+        bkt.push(rec);
+      }
+    }
+  };
+  for (const s of (urbanData.avenues || [])) addRoadCheckSeg(s.x0, s.z0, s.x1, s.z1, 5.6);
+  for (const s of (urbanData.localStreets || [])) addRoadCheckSeg(s.x0, s.z0, s.x1, s.z1, 3.4);
+  for (const s of hwyGroundSegs) addRoadCheckSeg(s.x0, s.z0, s.x1, s.z1, 6.8);
+
+  trackQuery.isClearOfRoads = (ux, uz, radU, yBot) => {
+    const terrY = sampleTerrU(ux, uz);
+    if (yBot > terrY + 0.040) return true;
+    const c0 = Math.floor((ux - radU) / RCELL_U), c1 = Math.floor((ux + radU) / RCELL_U);
+    const r0 = Math.floor((uz - radU) / RCELL_U), r1 = Math.floor((uz + radU) / RCELL_U);
+    for (let r = r0; r <= r1; r++) {
+      for (let c = c0; c <= c1; c++) {
+        const bkt = roadGridU.get(packRU(c, r));
+        if (!bkt) continue;
+        for (let i = 0; i < bkt.length; i++) {
+          const rd = bkt[i];
+          const vx = rd.bx - rd.ax, vz = rd.bz - rd.az;
+          const l2 = vx * vx + vz * vz;
+          const t = l2 > 1e-12 ? Math.max(0, Math.min(1, ((ux - rd.ax) * vx + (uz - rd.az) * vz) / l2)) : 0;
+          const dx = ux - (rd.ax + vx * t), dz = uz - (rd.az + vz * t);
+          const lim = radU + rd.hwU;
+          if (dx * dx + dz * dz < lim * lim) return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  // Spatial index for railSegs3D so 7-point triangle headroom check across 150+ stations runs in < 30ms
+  const railGridU = new Map();
+  for (let si = 0; si < railSegs3D.length; si++) {
+    const s = railSegs3D[si];
+    const c0 = Math.floor((Math.min(s.x0, s.x1) - s.hwU) / RCELL_U);
+    const c1 = Math.floor((Math.max(s.x0, s.x1) + s.hwU) / RCELL_U);
+    const r0 = Math.floor((Math.min(s.z0, s.z1) - s.hwU) / RCELL_U);
+    const r1 = Math.floor((Math.max(s.z0, s.z1) + s.hwU) / RCELL_U);
+    for (let r = r0; r <= r1; r++) {
+      for (let c = c0; c <= c1; c++) {
+        const k = packRU(c, r);
+        let bkt = railGridU.get(k);
+        if (!bkt) { bkt = []; railGridU.set(k, bkt); }
+        bkt.push(s);
+      }
+    }
+  }
+
+  const allComplexes = (urbanData.stationStructures || []).filter(s => s.kind === 'station_complex');
+  if (allComplexes.length === 0) {
+    failures.push(`[STATION_MISSING] 0 station_complex structures found in urbanData.stationStructures`);
+  }
   let headroomBlocked = 0;
   let sampleBlocked = '';
-  if (complexes.length > 0) {
+  let stationOnRoad = 0;
+  let sampleStationRoad = '';
+  if (allComplexes.length > 0) {
     const { frameGeo, glassGeo } = buildMultiTrackStationComplexGeometry(
-      complexes, sampleTerrU, WORLD_S, SHED_H_S, ELEV_S, trackQuery
+      allComplexes, sampleTerrU, WORLD_S, SHED_H_S, ELEV_S, trackQuery
     );
     const checkGeo = (geo, label) => {
       const pos = geo.attributes.position.array;
       for (let ti = 0; ti < pos.length; ti += 9) {
-        const cx = (pos[ti] + pos[ti + 3] + pos[ti + 6]) / 3;
-        const cy = (pos[ti + 1] + pos[ti + 4] + pos[ti + 7]) / 3;
-        const cz = (pos[ti + 2] + pos[ti + 5] + pos[ti + 8]) / 3;
-        const triMinY = Math.min(pos[ti + 1], pos[ti + 4], pos[ti + 7]);
-        const triMaxY = Math.max(pos[ti + 1], pos[ti + 4], pos[ti + 7]);
-        for (let si = 0; si < railSegs3D.length; si++) {
-          const s = railSegs3D[si];
-          const envMinX = Math.min(s.x0, s.x1) - s.hwU;
-          const envMaxX = Math.max(s.x0, s.x1) + s.hwU;
-          const envMinZ = Math.min(s.z0, s.z1) - s.hwU;
-          const envMaxZ = Math.max(s.z0, s.z1) + s.hwU;
-          if (cx < envMinX || cx > envMaxX || cz < envMinZ || cz > envMaxZ) continue;
-          const vx = s.x1 - s.x0, vz = s.z1 - s.z0;
-          const l2 = vx * vx + vz * vz;
-          const t = l2 > 1e-12 ? Math.max(0, Math.min(1, ((cx - s.x0) * vx + (cz - s.z0) * vz) / l2)) : 0;
-          const dx = cx - (s.x0 + vx * t), dz = cz - (s.z0 + vz * t);
-          if (dx * dx + dz * dz >= s.hwU * s.hwU) continue;
-          const railY = s.y0 + (s.y1 - s.y0) * t;
-          // Train running envelope: rail top +0.008 (~0.6m) to +0.056 (~4.4m)
-          if (triMaxY > railY + 0.008 && triMinY < railY + 0.056 && cy > railY + 0.006 && cy < railY + 0.058) {
-            headroomBlocked++;
-            if (!sampleBlocked) {
-              sampleBlocked = `${label} @ (${(cx / WORLD_S).toFixed(0)},${(cz / WORLD_S).toFixed(0)}) y=${((cy - railY) / ELEV_S).toFixed(2)}m above ${s.name}`;
+        const x0 = pos[ti], y0 = pos[ti + 1], z0 = pos[ti + 2];
+        const x1 = pos[ti + 3], y1 = pos[ti + 4], z1 = pos[ti + 5];
+        const x2 = pos[ti + 6], y2 = pos[ti + 7], z2 = pos[ti + 8];
+        const cx = (x0 + x1 + x2) / 3;
+        const cy = (y0 + y1 + y2) / 3;
+        const cz = (z0 + z1 + z2) / 3;
+        const triMinY = Math.min(y0, y1, y2);
+
+        // 7-point 3D sample on triangle (3 vertices + 3 edge midpoints + centroid)
+        const pts7 = [
+          [cx, cy, cz],
+          [x0, y0, z0],
+          [x1, y1, z1],
+          [x2, y2, z2],
+          [(x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5],
+          [(x1 + x2) * 0.5, (y1 + y2) * 0.5, (z1 + z2) * 0.5],
+          [(x2 + x0) * 0.5, (y2 + y0) * 0.5, (z2 + z0) * 0.5]
+        ];
+
+        let hitTrain = false;
+        for (let pi = 0; pi < pts7.length && !hitTrain; pi++) {
+          const [px, py, pz] = pts7[pi];
+          const bkt = railGridU.get(packRU(Math.floor(px / RCELL_U), Math.floor(pz / RCELL_U)));
+          if (!bkt) continue;
+          for (let bi = 0; bi < bkt.length; bi++) {
+            const s = bkt[bi];
+            const vx = s.x1 - s.x0, vz = s.z1 - s.z0;
+            const l2 = vx * vx + vz * vz;
+            const t = l2 > 1e-12 ? Math.max(0, Math.min(1, ((px - s.x0) * vx + (pz - s.z0) * vz) / l2)) : 0;
+            const dx = px - (s.x0 + vx * t), dz = pz - (s.z0 + vz * t);
+            // Strict train body gauge inside station (exclude platform outer margins)
+            const gaugeU = Math.max(0.018, s.hwU - 0.012);
+            if (dx * dx + dz * dz >= gaugeU * gaugeU) continue;
+            const railY = s.y0 + (s.y1 - s.y0) * t;
+            if (py > railY + 0.008 && py < railY + 0.055) {
+              headroomBlocked++;
+              if (!sampleBlocked) {
+                sampleBlocked = `${label} @ (${(px / WORLD_S).toFixed(0)},${(pz / WORLD_S).toFixed(0)}) y=${((py - railY) / ELEV_S).toFixed(2)}m above ${s.name}`;
+              }
+              hitTrain = true;
+              break;
             }
-            break;
+          }
+        }
+
+        // 15. [STATION_ON_ROAD] No station steel column or glass wall may drop onto ground roads!
+        const terrAtC = sampleTerrU(cx, cz);
+        if (triMinY < terrAtC + 0.038) {
+          const rbkt = roadGridU.get(packRU(Math.floor(cx / RCELL_U), Math.floor(cz / RCELL_U)));
+          if (rbkt) {
+            for (let ri = 0; ri < rbkt.length; ri++) {
+              const rd = rbkt[ri];
+              const vx = rd.bx - rd.ax, vz = rd.bz - rd.az;
+              const l2 = vx * vx + vz * vz;
+              const t = l2 > 1e-12 ? Math.max(0, Math.min(1, ((cx - rd.ax) * vx + (cz - rd.az) * vz) / l2)) : 0;
+              const dx = cx - (rd.ax + vx * t), dz = cz - (rd.az + vz * t);
+              if (dx * dx + dz * dz < (rd.hwU - 0.003) * (rd.hwU - 0.003)) {
+                stationOnRoad++;
+                if (!sampleStationRoad) {
+                  sampleStationRoad = `${label} @ (${(cx / WORLD_S).toFixed(0)},${(cz / WORLD_S).toFixed(0)}) relY=${((triMinY - terrAtC) / ELEV_S).toFixed(2)}m`;
+                }
+                break;
+              }
+            }
           }
         }
       }
@@ -941,6 +1055,9 @@ function runAuditCase(cfg) {
   }
   if (headroomBlocked > 0) {
     failures.push(`[TRAIN_HEADROOM_BLOCKED] ${headroomBlocked} station steel/glass triangles inside train envelope (${sampleBlocked})`);
+  }
+  if (stationOnRoad > 0) {
+    failures.push(`[STATION_ON_ROAD] ${stationOnRoad} station steel/glass triangles encroaching on ground roads (${sampleStationRoad})`);
   }
 
   console.log(`\n=== Case seed=${cfg.seed} policy=${cfg.policy} preset=${cfg.preset}: ${failures.length} issues ===`);
