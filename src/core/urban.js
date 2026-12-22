@@ -422,13 +422,13 @@ export class UrbanWorldGenerator {
     const railHashCellM = 140;
     const railSegHash = new Map();
     const allRailSegs = [];
-    const registerRailSeg = (x0, z0, x1, z1, halfW, lineId = null) => {
+    const registerRailSeg = (x0, z0, x1, z1, halfW, lineId = null, isBridge = false) => {
       const idx = allRailSegs.length;
       const minX = Math.min(x0, x1);
       const maxX = Math.max(x0, x1);
       const minZ = Math.min(z0, z1);
       const maxZ = Math.max(z0, z1);
-      allRailSegs.push({ x0, z0, x1, z1, minX, maxX, minZ, maxZ, halfW, lineId });
+      allRailSegs.push({ x0, z0, x1, z1, minX, maxX, minZ, maxZ, halfW, lineId, isBridge: Boolean(isBridge) });
       const pad = halfW + 24;
       const c0 = Math.floor((minX - pad) / railHashCellM);
       const c1 = Math.floor((maxX + pad) / railHashCellM);
@@ -501,7 +501,8 @@ export class UrbanWorldGenerator {
         const exactHalfM = inPassingZone ? 18.0 : baseExactHalfM;
         markGlobalSeg(a.x, a.z, b.x, b.z, inPassingZone ? 32 : coarseHalfM, 1);
         if (a.struct !== 'tunnel' || b.struct !== 'tunnel') {
-          registerRailSeg(a.x, a.z, b.x, b.z, exactHalfM, line.id || 'intercity');
+          const segIsBridge = a.struct === 'bridge' && b.struct === 'bridge';
+          registerRailSeg(a.x, a.z, b.x, b.z, exactHalfM, line.id || 'intercity', segIsBridge);
         }
       }
     }
@@ -519,25 +520,29 @@ export class UrbanWorldGenerator {
       const exactHalfM = info.maxTc === 4 ? 20.0 : 15.0;
       const endX = st.x + dx * stubLenM;
       const endZ = st.z + dz * stubLenM;
+      const baseDesignY = Number.isFinite(st.intercityDesignY) ? st.intercityDesignY : (st.elevation ?? 0) + 5.7;
+      const stubIsBridge = baseDesignY - (st.elevation ?? 0) >= 3.6;
       markGlobalSeg(st.x, st.z, endX, endZ, info.maxTc === 4 ? 34 : 26, 1);
-      registerRailSeg(st.x, st.z, endX, endZ, exactHalfM, `__stub_${st.id}__`);
+      registerRailSeg(st.x, st.z, endX, endZ, exactHalfM, `__stub_${st.id}__`, stubIsBridge);
     }
 
     if (urbanRailData && urbanRailData.urbanLines) {
       for (const uLine of urbanRailData.urbanLines) {
         const code = uLine.spec.code;
+        // Underground Tier L-1 subways (-13..-29m) have ZERO surface footprint — never carve invisible surface road barriers!
+        if (code === 'urban_metro') continue;
         const isSingle = (uLine.trackCount || 2) < 2;
-        // Physical rail right-of-way half-width (~5-6m clear margin beyond outer train body on all urban lines)
         const rowHalfM =
           code === 'urban_loop' ? 9.5 :
           code === 'coastal_rail' ? (isSingle ? 8.0 : 9.5) :
-          code === 'urban_metro' ? (isSingle ? 7.8 : 9.0) :
           (isSingle ? 7.0 : 8.2); // urban_tram
         const stakes = uLine.stakes;
         for (let i = 0; i < stakes.length - 1; i++) {
           const a = stakes[i];
           const b = stakes[i + 1];
-          registerRailSeg(a.x, a.z, b.x, b.z, rowHalfM, uLine.id);
+          if (a.struct === 'tunnel' && b.struct === 'tunnel') continue;
+          const segIsBridge = code === 'urban_loop' || (a.struct === 'bridge' && b.struct === 'bridge');
+          registerRailSeg(a.x, a.z, b.x, b.z, rowHalfM, uLine.id, segIsBridge);
         }
       }
     }
@@ -980,11 +985,16 @@ export class UrbanWorldGenerator {
       for (const arm of mergedArms) {
         const ux = Math.sin(arm.angle);
         const uz = Math.cos(arm.angle);
-        const cxArm = x + ux * (arm.lenM * 0.5);
-        const czArm = z + uz * (arm.lenM * 0.5);
-        registerStationBox(cxArm, czArm, arm.widthM, arm.lenM, arm.angle, 1.4, id);
+        // For ground-level stations (!arm.isElevated), protect the full physical passenger platform length
+        // so no road or level crossing ever cuts across a ground station platform!
+        const boxLenM = arm.isElevated
+          ? arm.lenM
+          : Math.max(arm.lenM, arm.isIntercity ? 92 : tier === 'tram_stop' ? 23 : 40);
+        const cxArm = x + ux * (boxLenM * 0.5);
+        const czArm = z + uz * (boxLenM * 0.5);
+        registerStationBox(cxArm, czArm, arm.widthM, boxLenM, arm.angle, 1.4, id);
         if (isMain || tier === 'commuter_town') {
-          markGlobalSeg(x, z, x + ux * arm.lenM, z + uz * arm.lenM, arm.widthM * 0.5 + 8, 1);
+          markGlobalSeg(x, z, x + ux * boxLenM, z + uz * boxLenM, arm.widthM * 0.5 + 8, 1);
         }
       }
 
@@ -1124,10 +1134,10 @@ export class UrbanWorldGenerator {
             y: hElev,
             w: termW,
             d: termD,
-            h: Math.min(96, Math.max(22, Math.round(18 + ridershipWan * 0.62))),
+            h: Math.min(48, Math.round(Math.min(termW * 1.45, Math.max(20, 16 + ridershipWan * 0.36)))),
             angle,
-            colorHex: 0xf1efe9,
-            towerColorHex: 0xe4e8ec,
+            colorHex: 0xf2ece0,
+            towerColorHex: 0x48525a,
             isHighRise: ridershipWan >= 32,
             stationId: st.id
           });
@@ -1161,7 +1171,7 @@ export class UrbanWorldGenerator {
 
       const coreR = Math.round(Math.min(380, Math.max(155, 115 + Math.sqrt(ridershipWan) * 23)));
       const catchR = Math.round(Math.min(860, Math.max(500, 390 + Math.sqrt(ridershipWan) * 44)));
-      const maxTowerH = Math.min(185, Math.max(42, 26 + Math.pow(ridershipWan, 0.76) * 4.4));
+      const maxTowerH = Math.min(78, Math.max(26, 17 + Math.pow(ridershipWan, 0.56) * 3.8));
 
       todCircles.push({
         stationId: st.id,
@@ -1279,7 +1289,7 @@ export class UrbanWorldGenerator {
       let maxTowerH = 15;
       if (ridershipWan >= 4.2) {
         coreR = Math.round(Math.min(235, Math.max(65, 32 + Math.sqrt(ridershipWan) * 30)));
-        maxTowerH = Math.min(138, Math.max(22, 12 + Math.pow(ridershipWan, 0.78) * 5.4));
+        maxTowerH = Math.min(56, Math.max(18, 11 + Math.pow(ridershipWan, 0.58) * 3.4));
       }
       const catchR = Math.round(
         Math.min(585, Math.max(275, 225 + Math.sqrt(ridershipWan) * 58))
@@ -1526,21 +1536,29 @@ export class UrbanWorldGenerator {
       snapTolM: 5.5,
       nodeCellM: 24,
       edgeCellM: 80,
-      minIncidentAngleRad: 0.94,
-      minCurbGapM: 5.4
+      minIncidentAngleRad: 0.56,
+      minCurbGapM: 3.6
     });
 
     const isBuildable = (wx, wz, refElev = 140) => {
       if (Math.abs(wx) > halfWM - 110 || Math.abs(wz) > halfHM - 110) return false;
       const h = this.terrain.sampleElevationWorld(wx, wz);
-      if (h < 1.3 || h > refElev + 200) return false;
+      if (h < 1.3 || h > refElev + 220) return false;
       if (this.terrain.sampleRiverWorld(wx, wz) > 0.35) return false;
       const { c, r } = this.terrain.worldToGrid(wx, wz);
-      return this.terrain.slope[this.terrain.idx(c, r)] < 75;
+      return this.terrain.slope[this.terrain.idx(c, r)] < 105;
     };
 
-    // Strict ZERO overlap against all station canopies, all railways, and all intercity highways!
-    const isSegClearOfInfra = (x0, z0, x1, z1, streetHalf, { allowRailCrossAngle = 0.72, ownRailLineId = null } = {}) => {
+    // Strict ZERO overlap against station halls/ground platforms, ground railways, and intercity highways,
+    // while allowing Tier-L0 streets to pass freely UNDERNEATH elevated Tier-L1/L2 railway viaducts (`rs.isBridge`)!
+    const isSegClearOfInfra = (
+      x0,
+      z0,
+      x1,
+      z1,
+      streetHalf,
+      { allowRailCrossAngle = 0.62, ownRailLineId = null, allowHighwaySnap = false } = {}
+    ) => {
       const len = Math.hypot(x1 - x0, z1 - z0);
       const steps = Math.max(2, Math.ceil(len / 8));
       for (let i = 0; i <= steps; i++) {
@@ -1553,7 +1571,9 @@ export class UrbanWorldGenerator {
       const dx = x1 - x0;
       const dz = z1 - z0;
 
-      // 1. Check all nearby railway tracks (ZERO parallel overlap; endpoints never sit on track bed; crossings must be clean high-angle)
+      // 1. Check nearby railway tracks:
+      //    - Elevated viaducts (`rs.isBridge`): ground roads pass freely underneath (only forbid near-parallel riding on pier centerline)!
+      //    - Ground tracks (`!rs.isBridge`): forbid endpoints sitting on trackbed & require clean crossing angle >= allowRailCrossAngle.
       const rPad = streetHalf + 22;
       const rc0 = Math.floor((Math.min(x0, x1) - rPad) / railHashCellM);
       const rc1 = Math.floor((Math.max(x0, x1) + rPad) / railHashCellM);
@@ -1566,13 +1586,20 @@ export class UrbanWorldGenerator {
           for (let bi = 0; bi < bkt.length; bi++) {
             const rs = allRailSegs[bkt[bi]];
             const isOwnRail = Boolean(ownRailLineId && rs.lineId === ownRailLineId);
+            const ang = unsignedCrossingAngle(dx, dz, rs.x1 - rs.x0, rs.z1 - rs.z0);
+            if (rs.isBridge && !isOwnRail) {
+              if (ang < 0.28) {
+                const pierLineClear = Math.min(rs.halfW * 0.72, 7.2) + streetHalf * 0.5;
+                if (segToSegDist(x0, z0, x1, z1, rs.x0, rs.z0, rs.x1, rs.z1) < pierLineClear) return false;
+              }
+              continue;
+            }
             const reqClear = rs.halfW + streetHalf + (isOwnRail ? 1.0 : 1.8);
             const trackBedClear = rs.halfW + streetHalf * 0.5 + 1.0;
             const d0 = pointToSegDist(x0, z0, rs.x0, rs.z0, rs.x1, rs.z1);
             const d1 = pointToSegDist(x1, z1, rs.x0, rs.z0, rs.x1, rs.z1);
             if (d0 < trackBedClear || d1 < trackBedClear) return false;
 
-            const ang = unsignedCrossingAngle(dx, dz, rs.x1 - rs.x0, rs.z1 - rs.z0);
             if (isOwnRail || ang < allowRailCrossAngle) {
               if (d0 < reqClear || d1 < reqClear) return false;
               if (segToSegDist(x0, z0, x1, z1, rs.x0, rs.z0, rs.x1, rs.z1) < reqClear) return false;
@@ -1581,25 +1608,27 @@ export class UrbanWorldGenerator {
         }
       }
 
-      // 2. Check all intercity golden highways (ZERO street-on-highway overlap!)
-      const hPad = streetHalf + 18;
-      const hc0 = Math.floor((Math.min(x0, x1) - hPad) / hwyCellM);
-      const hc1 = Math.floor((Math.max(x0, x1) + hPad) / hwyCellM);
-      const hr0 = Math.floor((Math.min(z0, z1) - hPad) / hwyCellM);
-      const hr1 = Math.floor((Math.max(z0, z1) + hPad) / hwyCellM);
-      for (let cx = hc0; cx <= hc1; cx++) {
-        for (let cz = hr0; cz <= hr1; cz++) {
-          const bkt = hwyHash.get(packGridKey(cx, cz));
-          if (!bkt) continue;
-          for (let bi = 0; bi < bkt.length; bi++) {
-            const h = allHwySegs[bkt[bi]];
-            const reqHwy = streetHalf + 8.6;
-            if (pointToSegDist(x0, z0, h.x0, h.z0, h.x1, h.z1) < reqHwy) return false;
-            if (pointToSegDist(x1, z1, h.x0, h.z0, h.x1, h.z1) < reqHwy) return false;
-            const dist = segToSegDist(x0, z0, x1, z1, h.x0, h.z0, h.x1, h.z1);
-            if (dist < reqHwy) {
-              const ang = unsignedCrossingAngle(dx, dz, h.x1 - h.x0, h.z1 - h.z0);
-              if (ang < 0.92) return false;
+      // 2. Check intercity highways (relaxed only on explicit forecourt-to-highway connector spurs)
+      if (!allowHighwaySnap) {
+        const hPad = streetHalf + 18;
+        const hc0 = Math.floor((Math.min(x0, x1) - hPad) / hwyCellM);
+        const hc1 = Math.floor((Math.max(x0, x1) + hPad) / hwyCellM);
+        const hr0 = Math.floor((Math.min(z0, z1) - hPad) / hwyCellM);
+        const hr1 = Math.floor((Math.max(z0, z1) + hPad) / hwyCellM);
+        for (let cx = hc0; cx <= hc1; cx++) {
+          for (let cz = hr0; cz <= hr1; cz++) {
+            const bkt = hwyHash.get(packGridKey(cx, cz));
+            if (!bkt) continue;
+            for (let bi = 0; bi < bkt.length; bi++) {
+              const h = allHwySegs[bkt[bi]];
+              const reqHwy = streetHalf + 8.6;
+              if (pointToSegDist(x0, z0, h.x0, h.z0, h.x1, h.z1) < reqHwy) return false;
+              if (pointToSegDist(x1, z1, h.x0, h.z0, h.x1, h.z1) < reqHwy) return false;
+              const dist = segToSegDist(x0, z0, x1, z1, h.x0, h.z0, h.x1, h.z1);
+              if (dist < reqHwy) {
+                const ang = unsignedCrossingAngle(dx, dz, h.x1 - h.x0, h.z1 - h.z0);
+                if (ang < 0.72) return false;
+              }
             }
           }
         }
@@ -1703,9 +1732,12 @@ export class UrbanWorldGenerator {
         const uz = Math.cos(ga);
         const lx = -uz;
         const lz = ux;
-        const dGate = armSpec
-          ? armSpec.lenM + (isMain ? 15.0 : 13.0)
-          : (isMain ? 96 : isTram ? 32 : 48);
+        const effArmLen = armSpec
+          ? (armSpec.isElevated
+              ? armSpec.lenM
+              : Math.max(armSpec.lenM, armSpec.isIntercity ? 94 : isTram ? 24 : 44))
+          : (isMain ? 82 : isTram ? 24 : 44);
+        const dGate = effArmLen + (isMain ? 15.0 : 13.0);
         const baseGateW = armSpec
           ? Math.max(flankGateW, armSpec.widthM * 0.5 + 8.1)
           : flankGateW;
@@ -1953,7 +1985,7 @@ export class UrbanWorldGenerator {
       const mx = (ax + bx) * 0.5;
       const mz = (az + bz) * 0.5;
       if (isInsideAnyPlaza(mx, mz, 2.5)) return false;
-      if (!isBuildable(mx, mz, 220)) return false;
+      if (!isBuildable(mx, mz, 320)) return false;
       return isPointClearOfHighways(mx, mz, 10.5) && isPointClearOfStationBoxes(mx, mz, 6.2);
     });
 
@@ -1965,7 +1997,7 @@ export class UrbanWorldGenerator {
       if (!isBuildable(ax, az, refElev) || !isBuildable(bx, bz, refElev) || !isBuildable(mx, mz, refElev)) {
         return false;
       }
-      return isSegClearOfInfra(ax, az, bx, bz, isArt ? 5.6 : 3.4, { allowRailCrossAngle: 0.72 });
+      return isSegClearOfInfra(ax, az, bx, bz, isArt ? 5.6 : 3.4, { allowRailCrossAngle: 0.62 });
     };
 
     // Push any ring/spoke vertex off railway medians (onto/outside ±15m rail_flank) and off golden highways!
@@ -2317,29 +2349,38 @@ export class UrbanWorldGenerator {
         }
 
         const isArtSpoke = nd.coreR >= 90 && (isMain || (k % 2 === 0));
-        let prevPt = null;
-        if (minRailDiff >= 0.33) {
-          prevPt = rayExitOnConvexPlaza(nd.x, nd.z, uv.ux, uv.uz, plaza);
-        }
+        const plazaExitPt = rayExitOnConvexPlaza(nd.x, nd.z, uv.ux, uv.uz, plaza);
+        let prevPt = minRailDiff >= 0.24 ? plazaExitPt : null;
 
         for (let di = 0; di < ringLevels.length; di++) {
           if (di > 0 && V[di - 1][k].clamped) break;
           const cur = V[di][k];
-          // In acute rail-to-rail wedges (<38°), start the bisecting spoke on the first ring clear of both rail_flanks
+          const isArt = isArtSpoke && ringLevels[di] <= Math.max(95, nd.coreR * 1.08);
           if (!prevPt) {
-            if (cur.eucR * Math.sin(Math.max(0.16, minRailDiff)) >= 22.5) {
+            // Try direct under-viaduct or flank-side connection from station_loop to Ring 0 first!
+            const tryExit = roadGraph.addSegment(plazaExitPt.x, plazaExitPt.z, cur.x, cur.z, {
+              isArterial: isArt,
+              kind: 'spoke',
+              stationId: nd.id,
+              stopAtFirstHit: false,
+              snapEndRadiusM: 14.0,
+              minLenM: 8.5,
+              isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, isArt, refElev)
+            });
+            if (tryExit.added) {
+              prevPt = { x: tryExit.endX, z: tryExit.endZ };
+            } else if (cur.eucR * Math.sin(Math.max(0.16, minRailDiff)) >= 20.0) {
               prevPt = { x: cur.x, z: cur.z };
             }
             continue;
           }
-          const isArt = isArtSpoke && ringLevels[di] <= Math.max(95, nd.coreR * 1.08);
           const res = roadGraph.addSegment(prevPt.x, prevPt.z, cur.x, cur.z, {
             isArterial: isArt,
             kind: 'spoke',
             stationId: nd.id,
             stopAtFirstHit: false,
             snapEndRadiusM: 14.0,
-            minLenM: 10.0,
+            minLenM: 8.5,
             isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, isArt, refElev)
           });
           prevPt = res.added ? { x: res.endX, z: res.endZ } : { x: cur.x, z: cur.z };
@@ -2535,23 +2576,214 @@ export class UrbanWorldGenerator {
       }
     }
 
-    // 8e. Topological Graph Healing, Dangling-Whisker Pruning & Component Bridging
-    const canBridge = (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, 200);
-    roadGraph.stitchDeadEnds(68, canBridge);
-    roadGraph.pruneDanglingStubs(125, 6);
+    // 8e. Connect Intercity Highway Forecourt Anchors into Station Plaza Loops & Heal Whole-Map Road Topology
+    const nodeById = new Map(allTodNodes.map((n) => [n.id, n]));
+    for (let hi = 0; hi < highways.length; hi++) {
+      const hwy = highways[hi];
+      const pts = hwy.points;
+      if (!pts || pts.length < 2) continue;
+      const endpoints = [
+        { pt: pts[0], stId: hwy.from },
+        { pt: pts[pts.length - 1], stId: hwy.to }
+      ];
+      for (const ep of endpoints) {
+        const stNd = nodeById.get(ep.stId);
+        if (!stNd || !stNd.plazaPoly) continue;
+        const dx = stNd.x - ep.pt.x;
+        const dz = stNd.z - ep.pt.z;
+        const dl = Math.hypot(dx, dz) || 1;
+        const exitPt = rayExitOnConvexPlaza(stNd.x, stNd.z, -dx / dl, -dz / dl, stNd.plazaPoly);
+        roadGraph.addSegment(ep.pt.x, ep.pt.z, exitPt.x, exitPt.z, {
+          isArterial: true,
+          kind: 'highway_spur',
+          stationId: stNd.id,
+          stopAtFirstHit: true,
+          snapEndRadiusM: 16.0,
+          minLenM: 7.5,
+          isSubSegAllowed: (ax, az, bx, bz) => {
+            const mx = (ax + bx) * 0.5, mz = (az + bz) * 0.5;
+            if (isInsideAnyPlaza(mx, mz, 1.5)) return false;
+            if (!isBuildable(mx, mz, 320)) return false;
+            return isSegClearOfInfra(ax, az, bx, bz, 5.6, { allowRailCrossAngle: 0.62, allowHighwaySnap: true });
+          }
+        });
+      }
+    }
+
+    const canBridge = (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, 320);
+    roadGraph.connectPlazaLoopsToSurroundingStreets(155, canBridge);
+    roadGraph.stitchDeadEnds(88, canBridge);
+    roadGraph.pruneDanglingStubs(110, 5);
     roadGraph.bridgeAndCleanComponents({
-      maxBridgeDistM: 165,
+      maxBridgeDistM: 340,
       minComponentEdges: 6,
       canConnectBridge: canBridge
     });
-    roadGraph.pruneDanglingStubs(105, 5);
+    roadGraph.connectPlazaLoopsToSurroundingStreets(185, canBridge);
+    roadGraph.pruneDanglingStubs(95, 4);
+    roadGraph.ensureArterialContinuity(420);
+
+    // Connect nearby urban streets & dead-ends/bends cleanly into ground intercity highway centerlines
+    // (eliminating parallel/corner streets that stop ~10m short of a highway behind an unbroken curb!)
+    for (let hi = 0; hi < highways.length; hi++) {
+      const hwy = highways[hi];
+      const pts = hwy.points;
+      if (!pts || pts.length < 2) continue;
+
+      // Sample actual Catmull-Rom curve points so connector spurs land squarely on the rendered highway centerline!
+      let approxLen = 0;
+      for (let i = 0; i < pts.length - 1; i++) {
+        approxLen += Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].z - pts[i].z);
+      }
+      const steps = Math.max(8, Math.ceil(approxLen / 24));
+      const dense = [];
+      let cumM = 0;
+      for (let s = 0; s <= steps; s++) {
+        const u = s / steps;
+        const scaled = u * (pts.length - 1);
+        const idx = Math.min(pts.length - 2, Math.floor(scaled));
+        const f = scaled - idx;
+        const p0 = pts[Math.max(0, idx - 1)];
+        const p1 = pts[idx];
+        const p2 = pts[idx + 1];
+        const p3 = pts[Math.min(pts.length - 1, idx + 2)];
+        const f2 = f * f, f3 = f2 * f;
+        const x = 0.5 * ((2 * p1.x) + (-p0.x + p2.x) * f + (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * f2 + (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * f3);
+        const z = 0.5 * ((2 * p1.z) + (-p0.z + p2.z) * f + (2 * p0.z - 5 * p1.z + 4 * p2.z - p3.z) * f2 + (-p0.z + 3 * p1.z - 3 * p2.z + p3.z) * f3);
+        if (s > 0) cumM += Math.hypot(x - dense[s - 1].x, z - dense[s - 1].z);
+        dense.push({ x, z, distM: cumM });
+      }
+
+      const bucketBest = new Map(); // bucketId (every 44m along highway) -> { nd, px, pz, score, isArt }
+      const origNodesLen = roadGraph.nodes.length;
+      for (let si = 0; si < dense.length - 1; si++) {
+        const a = dense[si], b = dense[si + 1];
+        const mx = (a.x + b.x) * 0.5, mz = (a.z + b.z) * 0.5;
+        if (this.terrain.sampleElevationWorld(mx, mz) < 1.2) continue;
+        if (this.terrain.sampleRiverWorld(mx, mz) > 0.28) continue;
+
+        const minX = Math.min(a.x, b.x), maxX = Math.max(a.x, b.x);
+        const minZ = Math.min(a.z, b.z), maxZ = Math.max(a.z, b.z);
+        const nearEdges = roadGraph.queryActiveEdgesInBox(minX, minZ, maxX, maxZ, 26.0);
+        if (nearEdges.length === 0) continue;
+
+        const vx = b.x - a.x, vz = b.z - a.z;
+        const l2 = vx * vx + vz * vz;
+        if (l2 < 1e-4) continue;
+
+        const seenNodes = new Set();
+        for (let ei = 0; ei < nearEdges.length; ei++) {
+          const e = nearEdges[ei];
+          for (const nid of [e.u, e.v]) {
+            if (nid >= origNodesLen || seenNodes.has(nid)) continue;
+            seenNodes.add(nid);
+            const nd = roadGraph.nodes[nid];
+            if (!nd || nd.adj.size === 0 || isInsideAnyPlaza(nd.x, nd.z, 1.5)) continue;
+            const t = Math.max(0, Math.min(1, ((nd.x - a.x) * vx + (nd.z - a.z) * vz) / l2));
+            const px = a.x + vx * t;
+            const pz = a.z + vz * t;
+            const d = Math.hypot(nd.x - px, nd.z - pz);
+            if (d < 4.5 || d > 25.0) continue;
+
+            // Favor dead-ends (deg 1) & corner vertices (deg 2) closest to the highway
+            const degBonus = nd.adj.size === 1 ? -6.0 : (nd.adj.size === 2 ? -3.0 : 0.0);
+            const score = d + degBonus;
+            const alongM = a.distM + Math.sqrt(l2) * t;
+            const bktId = Math.floor(alongM / 44);
+            const prev = bucketBest.get(bktId);
+            if (!prev || score < prev.score) {
+              let hasArt = false;
+              for (const adjEid of nd.adj) {
+                if (roadGraph.edges[adjEid]?.isArterial) { hasArt = true; break; }
+              }
+              bucketBest.set(bktId, { nd, px, pz, score, isArt: hasArt });
+            }
+          }
+        }
+      }
+
+      for (const cand of bucketBest.values()) {
+        const { nd, px, pz, isArt } = cand;
+        if (!isBuildable(px, pz, 320)) continue;
+        if (!isSegClearOfInfra(nd.x, nd.z, px, pz, isArt ? 5.2 : 3.4, { allowRailCrossAngle: 0.62, allowHighwaySnap: true })) {
+          continue;
+        }
+        roadGraph.addSegment(nd.x, nd.z, px, pz, {
+          isArterial: isArt,
+          kind: 'highway_spur',
+          stopAtFirstHit: false,
+          snapEndRadiusM: 3.5,
+          minLenM: 4.0,
+          isSubSegAllowed: (x0, z0, x1, z1) => {
+            const mx = (x0 + x1) * 0.5, mz = (z0 + z1) * 0.5;
+            if (isInsideAnyPlaza(mx, mz, 1.2)) return false;
+            if (!isBuildable(mx, mz, 320)) return false;
+            return isSegClearOfInfra(x0, z0, x1, z1, 3.4, { allowRailCrossAngle: 0.62, allowHighwaySnap: true });
+          }
+        });
+      }
+
+      // Split any urban street crossing this ground highway & tag highway-junction nodes with the highway tangent
+      // so `orthogonalizeIntersections` pre-curves every crossing/connecting road to meet the highway at 90°!
+      for (let si = 0; si < dense.length - 1; si++) {
+        const a = dense[si], b = dense[si + 1];
+        const mx = (a.x + b.x) * 0.5, mz = (a.z + b.z) * 0.5;
+        if (this.terrain.sampleElevationWorld(mx, mz) < 1.0) continue;
+        if (this.terrain.sampleRiverWorld(mx, mz) > 0.30) continue;
+        const hx = b.x - a.x, hz = b.z - a.z;
+        const hl = Math.hypot(hx, hz);
+        if (hl < 1e-3) continue;
+        const htx = hx / hl, htz = hz / hl;
+
+        const minX = Math.min(a.x, b.x), maxX = Math.max(a.x, b.x);
+        const minZ = Math.min(a.z, b.z), maxZ = Math.max(a.z, b.z);
+        const nearEdges = roadGraph.queryActiveEdgesInBox(minX, minZ, maxX, maxZ, 4.5);
+        for (let ei = 0; ei < nearEdges.length; ei++) {
+          const e = nearEdges[ei];
+          if (!e.active) continue;
+          const u = roadGraph.nodes[e.u], v = roadGraph.nodes[e.v];
+          // 1. Endpoint already resting on highway centerline
+          for (const endNd of [u, v]) {
+            const tProj = Math.max(0, Math.min(1, ((endNd.x - a.x) * hx + (endNd.z - a.z) * hz) / (hl * hl)));
+            if (Math.hypot(endNd.x - (a.x + hx * tProj), endNd.z - (a.z + hz * tProj)) <= 4.0) {
+              endNd.fixedAxisDir = { tx: htx, tz: htz };
+            }
+          }
+          // 2. Street segment crosses across the highway centerline -> split at crossing point & assign highway axis
+          const ix = segIntersect(a.x, a.z, b.x, b.z, u.x, u.z, v.x, v.z);
+          if (ix) {
+            const nid = roadGraph.splitEdgeAt(e.id, ix.x, ix.z);
+            if (roadGraph.nodes[nid]) {
+              roadGraph.nodes[nid].fixedAxisDir = { tx: htx, tz: htz };
+            }
+          }
+        }
+      }
+    }
+
+    // Pre-curve skewed roads ahead of intersections so junctions meet at crisp 90° perpendicular angles
+    roadGraph.orthogonalizeIntersections({
+      minSkewDeg: 8,
+      maxSkewDeg: 78,
+      curveSegments: 4,
+      isPointAllowed: (px, pz, touchesHwy) =>
+        isBuildable(px, pz, 320) &&
+        isPointClearOfStationBoxes(px, pz, 4.8) &&
+        (touchesHwy || isPointClearOfHighways(px, pz, 6.6)),
+      isSubSegAllowed: (x0, z0, x1, z1, halfW, touchesHwy) =>
+        isSegClearOfInfra(x0, z0, x1, z1, halfW, {
+          allowRailCrossAngle: 0.62,
+          allowHighwaySnap: Boolean(touchesHwy)
+        })
+    });
+
     roadGraph.filletSharpBends({
       minTurnDeg: 12,
       arcSegments: 3,
       isPointAllowed: (px, pz) =>
-        isBuildable(px, pz, 220) &&
+        isBuildable(px, pz, 320) &&
         isPointClearOfStationBoxes(px, pz, 4.8) &&
-        isPointClearOfHighways(px, pz, 10.5)
+        isPointClearOfHighways(px, pz, 6.5)
     });
 
     const { avenues, localStreets, allSegments, topologyReport } = roadGraph.exportNetwork(allTodNodes);
@@ -2686,6 +2918,17 @@ export class UrbanWorldGenerator {
     };
 
     const registerBuilding = (b) => {
+      // Strict anti-pencil proportion invariant across ALL urban & residential buildings:
+      // - Routine buildings keep 3D visual H : min(W,D) <= 2.84:1 (< 3:1; nominal <= 2.50:1)
+      // - Peak hub landmarks keep 3D visual H : min(W,D) <= 3.52:1 (strictly < 4:1; nominal <= 3.10:1)
+      if (b.category !== 'pier') {
+        const minSide = Math.max(4.5, Math.min(b.w, b.d));
+        const maxRatio = b.isLandmarkPeak ? 3.10 : 2.50;
+        if (b.h > minSide * maxRatio) {
+          b.h = +(minSide * maxRatio).toFixed(2);
+        }
+        b.isHighRise = b.h >= 26;
+      }
       const footRad = Math.hypot(b.w * 0.5, b.d * 0.5);
       b._footRad = footRad;
       const idx = buildings.length;
@@ -2867,36 +3110,37 @@ export class UrbanWorldGenerator {
   }
 
   _populateStrictTwoTierBuildings(allSegments, evaluateTodAtPoint, canPlaceBuilding, registerBuilding, rng) {
-    // Warm cream limestone, chalk off-white, Japanese curtain-wall silver-slate & mansion pearl palettes
+    // Cohesive Gongbi / Jiehua (工笔界画) Mineral & Xuan-Paper Palette:
+    // Unified warm Xuan-paper ivory / clam-shell chalk walls + deep ink-slate roofs & restrained mineral accents
     const PAL_WALL_HISTORIC = [
-      0xf3ede2, 0xeee6d8, 0xf5f0e7, 0xebe2d3, 0xf0e9dd, 0xe8e0d2
+      0xf2ece0, 0xeee7d9, 0xf4efe4, 0xebe4d5, 0xf0eadc, 0xe8e0d1
     ];
     const PAL_WALL_JP_GLASS = [
-      0xe7eef5, 0xdce6f0, 0xedf1f5, 0xd6e1ec, 0xe4e9ef, 0xf0eee9
+      0xefeae0, 0xeae5db, 0xf2ede3, 0xe6e2d8, 0xede8de, 0xe8e4da
     ];
     const PAL_WALL_JP_MANSION = [
-      0xf4f2ec, 0xedeae2, 0xf0f2f4, 0xe8e4db, 0xf6f4ef, 0xe6eaee
+      0xf3efe5, 0xeee9dd, 0xf5f1e8, 0xebe6da, 0xf0ece2, 0xede8dc
     ];
     const PAL_WALL_HOUSE = [
-      0xf6f4ee, 0xf1ede5, 0xefeff1, 0xf4efe6,
-      0xebe7de, 0xe7eaed, 0xf7f5f0, 0xedeae2
+      0xf4f0e6, 0xf0ebe0, 0xede7db, 0xf2ede2,
+      0xeae4d8, 0xf5f1e8, 0xeee8dc, 0xebe5d9
     ];
 
-    // Roof & parapet palettes
-    const PAL_ROOF_TERRACOTTA = [0xd38f73, 0xca8468, 0xd99b80, 0xc47e63, 0xd5967c];
-    const PAL_ROOF_COPPER = [0x33776e, 0x3c8379, 0x2e6d65, 0x438b81];
-    const PAL_ROOF_SLATE = [0x6f7882, 0x7b848e, 0x656e77, 0x828a93];
-    const PAL_CROWN_MODERN = [0xcfd8e0, 0xdbe1e7, 0xdedbd2, 0xc6d0da];
+    // Gongbi ink-slate tiles (`青黛墨瓦`, primary ~84%), muted mineral ochre (`淡赭石`, ~11%), & patina slate (`灰石绿`, ~5%)
+    const PAL_ROOF_TERRACOTTA = [0x8b6754, 0x936f5b, 0x83604e, 0x8f6b58];
+    const PAL_ROOF_COPPER = [0x4a645f, 0x516b66, 0x445c58];
+    const PAL_ROOF_SLATE = [0x454f57, 0x4d5760, 0x3f4850, 0x545e67, 0x49535b];
+    const PAL_CROWN_MODERN = [0x48525a, 0x515b64, 0x434c54, 0x58626a];
 
-    const pickEuroRoof = (preferCopper = false) => {
+    const pickEuroRoof = (preferPatina = false) => {
       const r = rng();
-      if (preferCopper) {
-        return r < 0.68
+      if (preferPatina) {
+        return r < 0.34
           ? PAL_ROOF_COPPER[Math.floor(rng() * PAL_ROOF_COPPER.length)]
           : PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)];
       }
-      if (r < 0.62) return PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)];
-      if (r < 0.86) return PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)];
+      if (r < 0.80) return PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)];
+      if (r < 0.94) return PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)];
       return PAL_ROOF_COPPER[Math.floor(rng() * PAL_ROOF_COPPER.length)];
     };
 
@@ -2915,7 +3159,7 @@ export class UrbanWorldGenerator {
       const streetHalf = seg.isArterial ? 5.6 : 3.4;
 
       const midEval = evaluateTodAtPoint((seg.x0 + seg.x1) * 0.5, (seg.z0 + seg.z1) * 0.5);
-      const plotStride = !midEval ? 22.0 : midEval.zone === 2 ? 18.5 : 10.4;
+      const plotStride = !midEval ? 22.0 : midEval.zone === 2 ? 23.5 : 10.4;
       const steps = Math.max(1, Math.floor(segLen / plotStride));
 
       for (let s = 0; s < steps; s++) {
@@ -2961,7 +3205,7 @@ export class UrbanWorldGenerator {
                 angle: fShape === 'euro_row_gables' ? segAngle : segAngle + (rng() < 0.5 ? 0 : Math.PI * 0.5),
                 colorHex: PAL_WALL_HOUSE[Math.floor(rng() * PAL_WALL_HOUSE.length)],
                 roofColorHex:
-                  fShape === 'ikkodate_shed' || rr >= 0.62
+                  fShape === 'ikkodate_shed' || rr >= 0.16
                     ? PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)]
                     : PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)],
                 category: 'house',
@@ -2988,122 +3232,179 @@ export class UrbanWorldGenerator {
             const shapeRoll = rng();
             let shape = 'euro_mansard';
             let w, d, h, colorHex, roofColorHex;
+            let isLandmarkPeak = false;
 
             if (era === 0) {
               if (shapeRoll < 0.34) {
                 shape = 'euro_row_gables';
-                w = 15.5 + rng() * 6.5;
-                d = 10.0 + rng() * 3.5;
+                w = 16.5 + rng() * 6.5;
+                d = 12.0 + rng() * 3.8;
               } else if (shapeRoll < 0.64) {
                 shape = 'euro_mansard';
-                w = 14.0 + rng() * 7.5;
-                d = 11.5 + rng() * 5.0;
+                w = 16.0 + rng() * 7.5;
+                d = 13.5 + rng() * 5.0;
               } else if (shapeRoll < 0.84) {
                 shape = 'euro_turret_corner';
-                w = 14.5 + rng() * 6.5;
-                d = 13.5 + rng() * 5.5;
+                w = 16.5 + rng() * 6.5;
+                d = 15.0 + rng() * 5.5;
               } else {
                 shape = 'euro_courtyard';
-                w = 19.0 + rng() * 7.0;
-                d = 17.5 + rng() * 6.5;
+                w = 20.0 + rng() * 7.5;
+                d = 18.5 + rng() * 6.5;
               }
-              h = 12.5 + rng() * Math.min(15.0, maxStationH * 0.32);
+              h = 12.5 + rng() * Math.min(13.5, maxStationH * 0.30);
               colorHex = PAL_WALL_HISTORIC[Math.floor(rng() * PAL_WALL_HISTORIC.length)];
               roofColorHex = pickEuroRoof(shape === 'euro_turret_corner');
             } else if (era === 1) {
-              // Mid-Rise Japanese Mansions (`マンション`), L-Corner Office Buildings, & Heritage Apartments
-              const distMod = 0.48 + 0.52 * Math.pow(tod.prox, 0.85);
-              if (shapeRoll < 0.28) {
+              // Diverse Mid-Rise Modernist Mix: Horizontal Ribbon Slabs, Staggered Slots, Stepped Cantilevers, Vertical Fins & L-Corner Blocks
+              const distMod = 0.55 + 0.45 * Math.pow(tod.prox, 0.85);
+              if (shapeRoll < 0.19) {
                 shape = 'jp_mansion_slab';
-                w = 19.5 + rng() * 10.5;
-                d = 11.0 + rng() * 4.0;
+                w = 21.5 + rng() * 8.5;
+                d = 16.5 + rng() * 4.5;
                 colorHex = PAL_WALL_JP_MANSION[Math.floor(rng() * PAL_WALL_JP_MANSION.length)];
                 roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
-              } else if (shapeRoll < 0.48) {
+              } else if (shapeRoll < 0.36) {
+                shape = 'jp_slot_complex';
+                w = 22.0 + rng() * 8.0;
+                d = 18.0 + rng() * 5.5;
+                colorHex = PAL_WALL_JP_MANSION[Math.floor(rng() * PAL_WALL_JP_MANSION.length)];
+                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
+              } else if (shapeRoll < 0.52) {
+                shape = 'jp_stepped_ribbon';
+                w = 21.5 + rng() * 8.0;
+                d = 18.0 + rng() * 5.5;
+                colorHex = PAL_WALL_JP_GLASS[Math.floor(rng() * PAL_WALL_JP_GLASS.length)];
+                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
+              } else if (shapeRoll < 0.67) {
+                shape = 'jp_vert_fin_tower';
+                w = 19.5 + rng() * 7.0;
+                d = 18.0 + rng() * 5.5;
+                colorHex = PAL_WALL_JP_GLASS[Math.floor(rng() * PAL_WALL_JP_GLASS.length)];
+                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
+              } else if (shapeRoll < 0.80) {
                 shape = 'jp_l_tower';
-                w = 16.5 + rng() * 7.5;
-                d = 15.5 + rng() * 6.5;
+                w = 19.5 + rng() * 7.0;
+                d = 18.0 + rng() * 6.0;
                 colorHex = PAL_WALL_JP_GLASS[Math.floor(rng() * PAL_WALL_JP_GLASS.length)];
                 roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
-              } else if (shapeRoll < 0.66) {
+              } else if (shapeRoll < 0.90) {
                 shape = 'jp_curtain_tower';
-                w = 15.5 + rng() * 6.5;
-                d = 14.5 + rng() * 6.0;
+                w = 19.5 + rng() * 7.0;
+                d = 17.5 + rng() * 5.5;
                 colorHex = PAL_WALL_JP_GLASS[Math.floor(rng() * PAL_WALL_JP_GLASS.length)];
                 roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
-              } else if (shapeRoll < 0.84) {
+              } else {
                 shape = 'euro_mansard';
-                w = 16.5 + rng() * 8.0;
-                d = 13.0 + rng() * 5.0;
+                w = 18.5 + rng() * 7.5;
+                d = 15.5 + rng() * 5.0;
                 colorHex = PAL_WALL_HISTORIC[Math.floor(rng() * PAL_WALL_HISTORIC.length)];
                 roofColorHex = pickEuroRoof(false);
-              } else {
-                shape = 'euro_turret_corner';
-                w = 16.0 + rng() * 7.0;
-                d = 14.5 + rng() * 6.0;
-                colorHex = PAL_WALL_HISTORIC[Math.floor(rng() * PAL_WALL_HISTORIC.length)];
-                roofColorHex = pickEuroRoof(true);
               }
-              h = 19.0 + maxStationH * (0.24 + 0.32 * rng()) * distMod;
+              h = 18.0 + maxStationH * (0.24 + 0.28 * rng()) * distMod;
             } else {
-              // Modern Japanese TOD Skyline: 6 Diverse Straight-Profile Japanese High-Rises (Zero Podium Setbacks!)
-              const distMod = 0.64 + 0.36 * Math.pow(tod.prox, 0.75);
+              // High-Variety Broad-Shouldered Futuristic Core (Horizontal Ribbons, Vertical Fins, Blade Pairs, Stepped & Staggered Complexes)
+              const distMod = 0.66 + 0.34 * Math.pow(tod.prox, 0.78);
               let isMansion = false;
-              if (shapeRoll < 0.22) {
+              if (shapeRoll < 0.13) {
                 shape = 'jp_curtain_tower';
-                w = 17.0 + rng() * 8.5;
-                d = 16.0 + rng() * 8.0;
-              } else if (shapeRoll < 0.41) {
+                w = 22.0 + rng() * 8.5;
+                d = 20.0 + rng() * 7.5;
+              } else if (shapeRoll < 0.26) {
+                shape = 'jp_vert_fin_tower';
+                w = 22.0 + rng() * 8.0;
+                d = 20.0 + rng() * 7.0;
+              } else if (shapeRoll < 0.39) {
+                shape = 'jp_vert_blade_pair';
+                w = 23.5 + rng() * 8.5;
+                d = 20.0 + rng() * 7.0;
+              } else if (shapeRoll < 0.51) {
+                shape = 'jp_stepped_ribbon';
+                w = 23.5 + rng() * 8.5;
+                d = 20.5 + rng() * 7.0;
+                isMansion = true;
+              } else if (shapeRoll < 0.63) {
+                shape = 'jp_slot_complex';
+                w = 24.0 + rng() * 8.5;
+                d = 20.0 + rng() * 7.0;
+                isMansion = true;
+              } else if (shapeRoll < 0.74) {
                 shape = 'jp_twin_fins';
-                w = 18.5 + rng() * 9.0;
-                d = 16.0 + rng() * 7.5;
-              } else if (shapeRoll < 0.58) {
+                w = 23.0 + rng() * 8.5;
+                d = 20.0 + rng() * 7.0;
+              } else if (shapeRoll < 0.84) {
                 shape = 'jp_chamfer_oct';
-                w = 17.0 + rng() * 8.5;
-                d = w * (0.86 + rng() * 0.24);
-              } else if (shapeRoll < 0.72) {
+                w = 22.0 + rng() * 8.0;
+                d = w * (0.88 + rng() * 0.18);
+              } else if (shapeRoll < 0.92) {
                 shape = 'jp_l_tower';
-                w = 18.0 + rng() * 8.5;
-                d = 17.0 + rng() * 8.0;
-              } else if (shapeRoll < 0.87) {
+                w = 22.5 + rng() * 8.0;
+                d = 20.5 + rng() * 7.0;
+              } else if (shapeRoll < 0.96) {
                 shape = 'jp_tower_mansion';
-                w = 17.5 + rng() * 8.0;
-                d = 17.5 + rng() * 8.0;
+                w = 22.0 + rng() * 8.0;
+                d = 21.0 + rng() * 7.5;
                 isMansion = true;
               } else {
                 shape = 'jp_mansion_slab';
-                w = 22.0 + rng() * 11.0;
-                d = 11.5 + rng() * 4.2;
+                w = 24.0 + rng() * 9.0;
+                d = 18.0 + rng() * 5.0;
                 isMansion = true;
               }
-              h = Math.max(25, maxStationH * (0.56 + 0.44 * rng()) * distMod);
+              isLandmarkPeak = tod.prox > 0.62 && ridership >= 35 && rng() < 0.32;
+              const minFoot = Math.min(w, d);
+              const targetRatio = isLandmarkPeak ? (2.35 + rng() * 0.65) : (1.75 + rng() * 0.72);
+              h = Math.min(maxStationH * (0.64 + 0.36 * rng()) * distMod, minFoot * targetRatio);
+              h = Math.max(22, h);
               colorHex = isMansion
                 ? PAL_WALL_JP_MANSION[Math.floor(rng() * PAL_WALL_JP_MANSION.length)]
                 : PAL_WALL_JP_GLASS[Math.floor(rng() * PAL_WALL_JP_GLASS.length)];
               roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
             }
 
-            const off = streetHalf + d * 0.5 + 2.3;
-            const fx = px + nx * side * off;
-            const fz = pz + nz * side * off;
-
-            const elev = this.terrain.sampleElevationWorld(fx, fz);
-            if (elev < 1.8 || this.terrain.sampleRiverWorld(fx, fz) > 0.28) continue;
-            if (!canPlaceBuilding(fx, fz, w, d, 1.4)) continue;
+            // Try generous broad footprint first; on tight curved inner blocks, fall back to a proportionally scaled block
+            let placedW = w;
+            let placedD = d;
+            let placedH = h;
+            let fx = 0;
+            let fz = 0;
+            let elev = 0;
+            let fits = false;
+            for (const scaleTry of [1.0, 0.78]) {
+              const tw = w * scaleTry;
+              const td = d * scaleTry;
+              const off = streetHalf + td * 0.5 + 2.2;
+              const cxTry = px + nx * side * off;
+              const czTry = pz + nz * side * off;
+              const eTry = this.terrain.sampleElevationWorld(cxTry, czTry);
+              if (eTry < 1.8 || this.terrain.sampleRiverWorld(cxTry, czTry) > 0.28) break;
+              if (canPlaceBuilding(cxTry, czTry, tw, td, 1.3)) {
+                placedW = tw;
+                placedD = td;
+                placedH = h * scaleTry;
+                fx = cxTry;
+                fz = czTry;
+                elev = eTry;
+                fits = true;
+                break;
+              }
+            }
+            if (!fits) continue;
 
             registerBuilding({
               x: fx,
               z: fz,
               y: elev,
-              w,
-              d,
-              h,
+              w: placedW,
+              d: placedD,
+              h: placedH,
               shape,
               angle: segAngle,
               colorHex,
               roofColorHex,
               category: era === 2 ? 'tod_tower' : 'commercial',
-              isHighRise: h >= 28
+              isLandmarkPeak,
+              isHighRise: placedH >= 26
             });
           } else {
             // === DENSE SHEET-LIKE RESIDENTIAL NEIGHBORHOODS & STATION VILLAGES (一户建 + 小窗户) ===
@@ -3166,13 +3467,11 @@ export class UrbanWorldGenerator {
               h = 5.6 + (1.0 - tod.houseProgress) * 1.8 + rng() * 2.0;
               const rr = rng();
               roofHex =
-                shape === 'ikkodate_shed'
+                shape === 'ikkodate_shed' || rr < 0.82
                   ? PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)]
-                  : rr < 0.54
+                  : rr < 0.95
                     ? PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)]
-                    : rr < 0.90
-                      ? PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)]
-                      : PAL_ROOF_COPPER[Math.floor(rng() * PAL_ROOF_COPPER.length)];
+                    : PAL_ROOF_COPPER[Math.floor(rng() * PAL_ROOF_COPPER.length)];
             }
 
             const off = streetHalf + d * 0.5 + 2.15;
@@ -3224,7 +3523,7 @@ export class UrbanWorldGenerator {
                     angle: segAngle + (rng() < 0.5 ? 0 : Math.PI * 0.5) + (rng() - 0.5) * 0.06,
                     colorHex: PAL_WALL_HOUSE[Math.floor(rng() * PAL_WALL_HOUSE.length)],
                     roofColorHex:
-                      shape2 === 'ikkodate_shed' || rr2 >= 0.56
+                      shape2 === 'ikkodate_shed' || rr2 >= 0.14
                         ? PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)]
                         : PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)],
                     category: 'house',
@@ -3295,7 +3594,8 @@ export class UrbanWorldGenerator {
           colorHex: spec.colorHex,
           roofColorHex: spec.roofColorHex,
           category: spec.funcType,
-          isHighRise: spec.h >= 28
+          isLandmarkPeak: Boolean(spec.isLandmarkPeak),
+          isHighRise: spec.h >= 26
         });
 
         todPois.push({
@@ -3312,18 +3612,18 @@ export class UrbanWorldGenerator {
     };
 
     const pop = st.populationWan || 30;
-    const scaleH = Math.min(1.25, Math.max(0.45, pop / 65));
+    const scaleH = Math.min(1.22, Math.max(0.55, pop / 68));
 
     placeFacility(innerSlots, {
       funcType: 'commercial',
       label: '站前商业百货大厦',
       shortTag: '商业',
       shape: 'jp_chamfer_oct',
-      w: pop >= 55 ? 32 : 26,
-      d: pop >= 55 ? 28 : 22,
-      h: Math.round(74 * scaleH),
-      colorHex: 0xe8eff5,
-      roofColorHex: 0xcdd6df
+      w: pop >= 55 ? 34 : 28,
+      d: pop >= 55 ? 30 : 24,
+      h: Math.round(54 * scaleH),
+      colorHex: 0xf1ece1,
+      roofColorHex: 0x48525a
     });
 
     placeFacility(innerSlots, {
@@ -3331,11 +3631,12 @@ export class UrbanWorldGenerator {
       label: '核心办公双子大厦',
       shortTag: '办公',
       shape: rng() < 0.5 ? 'jp_twin_fins' : 'jp_curtain_tower',
-      w: pop >= 55 ? 32 : 25,
-      d: pop >= 55 ? 28 : 22,
-      h: Math.round(138 * scaleH),
-      colorHex: 0xdde7f0,
-      roofColorHex: 0xc9d3dd
+      w: pop >= 55 ? 36 : 29,
+      d: pop >= 55 ? 30 : 25,
+      h: Math.round(68 * scaleH),
+      isLandmarkPeak: true,
+      colorHex: 0xeee9de,
+      roofColorHex: 0x444e56
     });
 
     placeFacility(midTodSlots.length ? midTodSlots : innerSlots, {
@@ -3343,11 +3644,11 @@ export class UrbanWorldGenerator {
       label: '✚ 综合医院',
       shortTag: '✚医院',
       shape: 'euro_courtyard',
-      w: pop >= 55 ? 34 : 26,
-      d: pop >= 55 ? 26 : 22,
-      h: Math.round(38 * scaleH),
-      colorHex: 0xf4f5f2,
-      roofColorHex: 0x6f7882
+      w: pop >= 55 ? 34 : 28,
+      d: pop >= 55 ? 28 : 23,
+      h: Math.round(30 * scaleH),
+      colorHex: 0xf4f0e6,
+      roofColorHex: 0x4c565e
     });
 
     placeFacility(midTodSlots.length ? midTodSlots : innerSlots, {
@@ -3355,11 +3656,11 @@ export class UrbanWorldGenerator {
       label: '消防署',
       shortTag: '消防',
       shape: 'euro_turret_corner',
-      w: 22,
-      d: 19,
-      h: 24,
-      colorHex: 0xf3eee6,
-      roofColorHex: 0xc97b5f
+      w: 23,
+      d: 20,
+      h: 21,
+      colorHex: 0xf2ece0,
+      roofColorHex: 0x8b6754
     });
 
     if (pop >= 32) {
@@ -3368,11 +3669,11 @@ export class UrbanWorldGenerator {
         label: '市役所',
         shortTag: '市政',
         shape: 'euro_chateau',
-        w: 32,
-        d: 26,
-        h: Math.round(48 * scaleH),
-        colorHex: 0xf3ede2,
-        roofColorHex: 0x2f6f66
+        w: 34,
+        d: 28,
+        h: Math.round(36 * scaleH),
+        colorHex: 0xf2ece0,
+        roofColorHex: 0x4a645f
       });
     }
   }

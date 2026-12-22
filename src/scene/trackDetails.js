@@ -312,25 +312,30 @@ export function build3DTrackBedGeometry(trackPaths) {
         yBotB = Math.min(yTopB - 0.0008, b.uy + deckYOff - 0.0001);
       } else {
         const minDrop = isTramPaved ? 0.0022 : 0.0052;
-        const maxDrop = isTramPaved ? 0.0065 : 0.0195;
-        yBotA = Math.max(yTopA - maxDrop, Math.min(yTopA - minDrop, (a.terrY ?? (yTopA - minDrop)) - 0.0032));
-        yBotB = Math.max(yTopB - maxDrop, Math.min(yTopB - minDrop, (b.terrY ?? (yTopB - minDrop)) - 0.0032));
+        const maxDrop = isTramPaved ? 0.0065 : 0.0560;
+        yBotA = Math.max(yTopA - maxDrop, Math.min(yTopA - minDrop, (a.terrY ?? (yTopA - minDrop)) - 0.0038));
+        yBotB = Math.max(yTopB - maxDrop, Math.min(yTopB - minDrop, (b.terrY ?? (yTopB - minDrop)) - 0.0038));
       }
+
+      const dropA = Math.max(0.001, yTopA - yBotA);
+      const dropB = Math.max(0.001, yTopB - yBotB);
+      const hToeA = isSlab || isTramPaved ? hToe : Math.max(halfToeBallast, halfCrown + dropA * 1.15);
+      const hToeB = isSlab || isTramPaved ? hToe : Math.max(halfToeBallast, halfCrown + dropB * 1.15);
 
       const alx = a.ux - a.nx * halfCrown, alz = a.uz - a.nz * halfCrown;
       const arx = a.ux + a.nx * halfCrown, arz = a.uz + a.nz * halfCrown;
       const blx = b.ux - b.nx * halfCrown, blz = b.uz - b.nz * halfCrown;
       const brx = b.ux + b.nx * halfCrown, brz = b.uz + b.nz * halfCrown;
 
-      const atlx = a.ux - a.nx * hToe, atlz = a.uz - a.nz * hToe;
-      const atrx = a.ux + a.nx * hToe, atrz = a.uz + a.nz * hToe;
-      const btlx = b.ux - b.nx * hToe, btlz = b.uz - b.nz * hToe;
-      const btrx = b.ux + b.nx * hToe, btrz = b.uz + b.nz * hToe;
+      const atlx = a.ux - a.nx * hToeA, atlz = a.uz - a.nz * hToeA;
+      const atrx = a.ux + a.nx * hToeA, atrz = a.uz + a.nz * hToeA;
+      const btlx = b.ux - b.nx * hToeB, btlz = b.uz - b.nz * hToeB;
+      const btrx = b.ux + b.nx * hToeB, btrz = b.uz + b.nz * hToeB;
 
       const avgNx = (a.nx + b.nx) * 0.5;
       const avgNz = (a.nz + b.nz) * 0.5;
-      const dropAvg = Math.max(0.001, ((yTopA - yBotA) + (yTopB - yBotB)) * 0.5);
-      const runW = Math.max(0.0008, hToe - halfCrown);
+      const dropAvg = (dropA + dropB) * 0.5;
+      const runW = Math.max(0.0008, ((hToeA + hToeB) * 0.5) - halfCrown);
 
       // 1. Flat Ballast/Slab Crown (+Y)
       pushOrientedQuad(
@@ -1290,7 +1295,7 @@ export class TrackDetailChunkSystem {
       let chosenSide = poleSide;
       let wMast = laneW + chosenSide * baseOff;
       if (this.isClearOfTracksFn) {
-        const yArmLo = yRail + contactH + 0.0004;
+        const yArmLo = yRail + contactH - 0.0055;
         const yArmHi = yRail + (isTram ? 0.053 : 0.061);
         const tryPos = (s, extra) => {
           const wm = laneW + s * (baseOff + extra);
@@ -1374,7 +1379,7 @@ export class TrackDetailChunkSystem {
           let beamClear = true;
           for (let bs = 0; bs <= beamSamples; bs++) {
             const wb = candWL + ((candWR - candWL) * bs) / beamSamples;
-            if (!this.isClearOfTracksFn(fc.ux + fc.nx * wb, fc.uz + fc.nz * wb, 0.0055, candBeamLo - 0.002, candBeamHi + 0.002)) {
+            if (!this.isClearOfTracksFn(fc.ux + fc.nx * wb, fc.uz + fc.nz * wb, 0.0075, candBeamLo - 0.011, candBeamHi + 0.004)) {
               beamClear = false;
               break;
             }
@@ -1439,7 +1444,7 @@ export class TrackDetailChunkSystem {
         const yDropBot = yRail + contactH + 0.0004;
         if (
           this.isClearOfTracksFn &&
-          !this.isClearOfTracksFn(fc.ux + fc.nx * lw, fc.uz + fc.nz * lw, 0.004, yDropBot, yBeamLo)
+          !this.isClearOfTracksFn(fc.ux + fc.nx * lw, fc.uz + fc.nz * lw, 0.005, yDropBot - 0.010, yBeamLo)
         ) {
           continue;
         }

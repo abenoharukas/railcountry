@@ -105,8 +105,9 @@ function getBakedMaterials() {
   if (!_sharedBakedOpaqueMat) {
     _sharedBakedOpaqueMat = new THREE.MeshStandardMaterial({
       vertexColors: true,
-      roughness: 0.42,
-      metalness: 0.18
+      roughness: 0.36,
+      metalness: 0.16,
+      envMapIntensity: 0.95
     });
   }
   if (!_sharedBakedGlassMat) {
@@ -116,8 +117,9 @@ function getBakedMaterials() {
       opacity: 0.46 + _currentNightGlow * 0.28,
       emissive: new THREE.Color(0xffdf9a),
       emissiveIntensity: _currentNightGlow * 0.78,
-      roughness: 0.08,
-      metalness: 0.15,
+      roughness: 0.06,
+      metalness: 0.12,
+      envMapIntensity: 1.35,
       side: THREE.DoubleSide
     });
   }
@@ -217,6 +219,13 @@ function buildMergedPbrCarGroup(pivot) {
     if (mat.transparent && (mat.opacity ?? 1) < 0.85 && mat.emissive) {
       _lod0GlassMats.add(mat);
     }
+    // Ensure flush exterior label/logo decals (SSB, DB, fleet numbers, route boards) never z-fight the car skin
+    if (mat.map && !mat.polygonOffset) {
+      mat.polygonOffset = true;
+      mat.polygonOffsetFactor = -2;
+      mat.polygonOffsetUnits = -2;
+      mat.needsUpdate = true;
+    }
     const mesh = new THREE.Mesh(merged, mat);
     mesh.renderOrder = renderOrder;
     mesh.userData.sharedResources = true;
@@ -282,9 +291,13 @@ function bakeCarGroup(pivot, lengthM = 20) {
     const minXM = minX * invM, maxXM = maxX * invM;
     const minYM = minY * invM, maxYM = maxY * invM;
     const minZM = minZ * invM, maxZM = maxZ * invM;
-    const maxDimM = Math.max(maxXM - minXM, maxYM - minYM, maxZM - minZM);
+    const dxM = maxXM - minXM, dyM = maxYM - minYM, dzM = maxZM - minZM;
+    const maxDimM = Math.max(dxM, dyM, dzM);
+    const minDimM = Math.min(dxM, dyM, dzM);
     const isEmissiveLamp = Boolean(mat.emissive && mat.emissive.isColor && (mat.emissiveIntensity ?? 0) > 0.25);
     const isGlass = Boolean(mat.transparent) && (mat.opacity ?? 1) < 0.85;
+    // Flat textured decals (PlaneGeometry logos/numbers) lose their texture in LOD1 vertex-color baking and would become coplanar patches
+    const isFlatTexturedDecal = Boolean(mat.map) && minDimM < 0.005;
 
     // 1. Cull strictly interior cabin parts (even pre-merged full-length seat rows: width < 2.66m, y in [0.34m, 2.98m], inside ends)
     const widthM = maxXM - minXM;
@@ -300,7 +313,7 @@ function bakeCarGroup(pivot, lengthM = 20) {
     // 3. Cull interior glass partitions inside the car shell
     const isInteriorGlass = isGlass && widthM < 2.56 && minXM > -1.28 && maxXM < 1.28 && minZM > cabinMinZM && maxZM < cabinMaxZM;
 
-    if (strictlyInsideCabin || isTinyMicroPart || isInteriorGlass) {
+    if (strictlyInsideCabin || isTinyMicroPart || isInteriorGlass || isFlatTexturedDecal) {
       g.dispose();
       return;
     }

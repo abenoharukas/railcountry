@@ -54,40 +54,57 @@
 
     <!-- Floating Train Track & Onboard Ride HUD (visible when locked onto a moving train) -->
     <div class="train-follow-hud hidden" id="train-follow-hud">
-      <div class="hud-left">
-        <span class="hud-train-no" id="hud-train-no">G101</span>
-        <div class="hud-meta">
-          <strong id="hud-train-type">特快动车组 (8节编组)</strong>
-          <span id="hud-train-line">白苍本线 · 复复线</span>
+      <div class="hud-row hud-telemetry-row">
+        <div class="hud-left">
+          <span class="hud-train-no" id="hud-train-no">G101</span>
+          <div class="hud-meta">
+            <strong id="hud-train-type">特快动车组 (8节编组)</strong>
+            <span id="hud-train-line">白苍本线 · 复复线</span>
+          </div>
+        </div>
+        <div class="hud-speed-box">
+          <span class="hud-speed-val" id="hud-speed-val">198</span>
+          <span class="hud-speed-unit">km/h</span>
+          <span class="hud-sim-rate" id="hud-sim-rate" title="当前时间仿真倍率">1.0×</span>
+        </div>
+        <div class="hud-status-box">
+          <span class="hud-status" id="hud-status">区间巡航</span>
+        </div>
+        <div class="hud-next-stop" id="hud-next-stop" title="列车下一停靠站及剩余里程">
+          <span class="hud-next-label" id="hud-next-label">下一站</span>
+          <strong class="hud-next-name" id="hud-next-name">—</strong>
+          <span class="hud-next-dist" id="hud-next-dist">—</span>
         </div>
       </div>
-      <div class="hud-speed-box">
-        <span class="hud-speed-val" id="hud-speed-val">198</span>
-        <span class="hud-speed-unit">km/h</span>
-        <span class="hud-sim-rate" id="hud-sim-rate" title="当前时间仿真倍率">1.0×</span>
+
+      <div class="hud-row hud-controls-row">
+        <div class="hud-mode-group" title="切换空中直升机追踪 / 车厢内游览视角">
+          <button class="pill-btn hud-mode-btn active" id="btn-hud-mode-track">🚁 空中追踪</button>
+          <button class="pill-btn hud-mode-btn" id="btn-hud-mode-ride">🪟 车内游览</button>
+        </div>
+        <div class="hud-actions">
+          <button class="pill-btn hud-sound-btn active" id="btn-hud-sound" title="开关车内轮轨滚动声与阿尔斯通 ONIX VVVF 牵引电机音">
+            <span class="hud-sound-icon" id="hud-sound-icon" aria-hidden="true">🔊</span>
+            <span class="hud-sound-label" id="hud-sound-label">阿尔斯通牵引音</span>
+          </button>
+          <select class="hud-train-select" id="hud-train-select" title="按速度等级和车种选择要追踪的列车"></select>
+          <button class="pill-btn" id="btn-next-train">换乘下一列</button>
+          <button class="pill-btn hud-exit-btn" id="btn-exit-follow">退出 (ESC)</button>
+        </div>
       </div>
-      <div class="hud-status" id="hud-status">区间巡航</div>
-      <div class="hud-next-stop" id="hud-next-stop" title="列车下一停靠站及剩余里程">
-        <span class="hud-next-label" id="hud-next-label">下一站</span>
-        <strong class="hud-next-name" id="hud-next-name">—</strong>
-        <span class="hud-next-dist" id="hud-next-dist">—</span>
-      </div>
-      <div class="hud-mode-group" title="切换空中直升机追踪 / 车厢内游览视角">
-        <button class="pill-btn hud-mode-btn active" id="btn-hud-mode-track">🚁 空中追踪</button>
-        <button class="pill-btn hud-mode-btn" id="btn-hud-mode-ride">🪟 车内游览</button>
-      </div>
-      <div class="hud-seat-group hidden" id="hud-seat-group" title="车内观景座位（拖拽环视 · 滚轮调焦 · 双击回正）">
-        <button class="pill-btn hud-seat-btn active" data-seat="front">前窗</button>
-        <button class="pill-btn hud-seat-btn" data-seat="left">左窗</button>
-        <button class="pill-btn hud-seat-btn" data-seat="right">右窗</button>
-        <button class="pill-btn" id="btn-hud-reset-look" title="将车内视线回正">回正</button>
-        <button class="pill-btn hud-depart-btn" id="btn-hud-depart" title="立即体验静止松制动与阿尔斯通 ONIX VVVF 牵引音阶起步加速">⚡ 牵引起步</button>
-      </div>
-      <div class="hud-actions">
-        <button class="pill-btn hud-sound-btn active" id="btn-hud-sound" title="开关车内轮轨滚动声与阿尔斯通 ONIX VVVF 牵引电机音">🔊 <span id="hud-sound-label">阿尔斯通牵引音</span></button>
-        <select class="hud-train-select" id="hud-train-select" title="按速度等级和车种选择要追踪的列车"></select>
-        <button class="pill-btn" id="btn-next-train">换乘下一列</button>
-        <button class="pill-btn hud-exit-btn" id="btn-exit-follow">退出 (ESC)</button>
+
+      <div class="hud-row hud-seat-group hidden" id="hud-seat-group" title="车内观景座位（拖拽环视 · 滚轮调焦 · 双击回正）">
+        <div class="hud-seat-left">
+          <span class="hud-seat-label">车内视角</span>
+          <button class="pill-btn hud-seat-btn active" data-seat="front">前窗</button>
+          <button class="pill-btn hud-seat-btn" data-seat="left">左窗</button>
+          <button class="pill-btn hud-seat-btn" data-seat="right">右窗</button>
+          <button class="pill-btn" id="btn-hud-reset-look" title="将车内视线回正">回正</button>
+        </div>
+        <div class="hud-seat-right">
+          <span class="hud-seat-hint">拖拽环视 · 滚轮调焦 · 双击回正</span>
+          <button class="pill-btn hud-depart-btn" id="btn-hud-depart" title="立即体验静止松制动与阿尔斯通 ONIX VVVF 牵引音阶起步加速">⚡ 牵引起步</button>
+        </div>
       </div>
     </div>
 

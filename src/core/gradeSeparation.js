@@ -5,7 +5,7 @@
 //    Intercity x Intercity) and enforces >= 7.8m vertical deck separation with smooth
 //    grade-limited ramps so no two lines ever collide on the same vertical level.
 
-const VERTICAL_CLEARANCE_M = 7.2; // Safe vertical clearance: lower train (~3.1m) + upper box girder (~2.1m) + air gap (~2.0m)
+const VERTICAL_CLEARANCE_M = 6.90; // Standardized ~6.5m vertical tier step (>= 6.4m deck-to-deck clearance across all seeds)
 const CROSSING_PROXIMITY_M = 11.0; // True crossing lateral proximity
 const PARALLEL_PROXIMITY_M = 7.4;  // Parallel side-by-side tracks >= 7.4m apart stay flat on the same deck
 
@@ -80,10 +80,10 @@ function smoothstep01(t) {
 
 function computeUrbanRadiusM(st) {
   const pop = st.populationWan || 25;
-  if (pop >= 95) return 2350;
-  if (pop >= 55) return 1650;
-  if (pop >= 30) return 1100;
-  return 780;
+  if (pop >= 95) return 1050;
+  if (pop >= 55) return 740;
+  if (pop >= 30) return 500;
+  return 360;
 }
 
 function computeUrbanFactor(x, z, cityZones, rampWidthM = 650) {
@@ -124,8 +124,8 @@ function sampleElevationAtStakeIndex(stakes, segIdx, t) {
 function isDeepTunnelAt(stakes, segIdx) {
   const a = stakes[segIdx];
   const b = stakes[Math.min(stakes.length - 1, segIdx + 1)];
-  const depthA = (a.terrainY ?? 0) - (a.designY ?? 0);
-  const depthB = (b.terrainY ?? 0) - (b.designY ?? 0);
+  const depthA = Math.max(0, a.terrainY ?? 0) - (a.designY ?? 0);
+  const depthB = Math.max(0, b.terrainY ?? 0) - (b.designY ?? 0);
   return (a.struct === 'tunnel' || b.struct === 'tunnel') && Math.max(depthA, depthB) > 10.5;
 }
 
@@ -142,13 +142,41 @@ function arcDist(stakes, isLoop, dA, dB) {
  */
 export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayLines, urbanRailData) {
   const urbanLines = urbanRailData?.urbanLines || [];
-  const cityZones = stations.map(st => ({
+  const primaryCityZones = stations.map(st => ({
     id: st.id,
     x: st.x,
     z: st.z,
     elevR: computeUrbanRadiusM(st),
     elevation: st.elevation
   }));
+  const cityZones = [...primaryCityZones];
+  const seenZoneIds = new Set(primaryCityZones.map(z => z.id));
+  for (const w of urbanRailData?.wardStations || []) {
+    if ((w.tier === 'commuter_town' || w.tier === 'subcenter') && !seenZoneIds.has(w.id)) {
+      seenZoneIds.add(w.id);
+      cityZones.push({
+        id: w.id,
+        x: w.x,
+        z: w.z,
+        elevR: w.tier === 'subcenter' ? 310 : 275,
+        elevation: w.elevation ?? terrain.sampleElevationWorld(w.x, w.z)
+      });
+    }
+  }
+  for (const line of railwayLines) {
+    for (const cs of line.commuterStops || []) {
+      if (cs && !seenZoneIds.has(cs.id)) {
+        seenZoneIds.add(cs.id);
+        cityZones.push({
+          id: cs.id,
+          x: cs.x,
+          z: cs.z,
+          elevR: 275,
+          elevation: cs.elevation ?? terrain.sampleElevationWorld(cs.x, cs.z)
+        });
+      }
+    }
+  }
 
   // =========================================================================
   // PHASE A: Urban-Center Viaduct Elevation & Rural Ground-Level Descent
@@ -176,21 +204,23 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
         }
       }
     }
+    let hasTramUnder = false;
     for (const ul of urbanLines) {
       if ((ul.spec?.code || '') !== 'urban_tram' || !ul.stakes) continue;
       for (const s of ul.stakes) {
         if (Math.hypot(s.x - st.x, s.z - st.z) <= 165) {
+          hasTramUnder = true;
           const sh = s.terrainY ?? terrain.sampleElevationWorld(s.x, s.z);
           if (sh > maxH) maxH = sh;
         }
       }
     }
-    const deckY = Math.max(8.8, maxH + 7.8);
+    const deckY = Math.max(7.2, maxH + (hasTramUnder ? 7.2 : 5.8));
     stationIntercityY.set(st.id, deckY);
     st.intercityDesignY = deckY;
   }
 
-  // 2. Intercity lines: elevated viaduct (+8.0m) inside city centers, smooth descent to ground (+1.6m) in rural stretches
+  // 2. Intercity lines: Tier L1 viaduct (+5.6m) inside city TOD cores, prompt descent to Tier L0 ground (+0.9m) outside cities
   for (const line of railwayLines) {
     const stakes = line.stakes;
     const n = stakes.length;
@@ -211,12 +241,13 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
         targetY[i] = s.designY;
         minFloorY[i] = -Infinity;
       } else {
-        const uFac = computeUrbanFactor(s.x, s.z, cityZones, 720);
-        const urbanRelH = 1.6 + uFac * 6.4; // +1.6m rural ground -> +8.0m urban viaduct
-        const waterClear = h < 0 ? 14.5 : rf > 0.34 ? h + 8.5 : -Infinity;
-        const baseDeck = Math.max(s.designY, h + urbanRelH, waterClear);
+        const uFac = computeUrbanFactor(s.x, s.z, cityZones, 380);
+        const urbanRelH = 0.9 + uFac * 4.7; // Tier L0 (+0.9m ground) -> Tier L1 (+5.6m urban viaduct)
+        const waterClear = h < 0 ? 9.8 : rf > 0.34 ? h + 5.8 : -Infinity;
+        const floorBase = origStruct[i] === 'ground' ? Math.min(s.designY, h + 1.1) : s.designY;
+        const baseDeck = Math.max(floorBase, h + urbanRelH, waterClear);
         targetY[i] = baseDeck;
-        minFloorY[i] = Math.max(waterClear, uFac > 0.85 ? h + 7.6 : -Infinity);
+        minFloorY[i] = Math.max(waterClear, uFac > 0.85 ? h + 5.3 : -Infinity);
       }
     }
 
@@ -300,36 +331,36 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
       const h = s.terrainY ?? terrain.sampleElevationWorld(s.x, s.z);
       s.terrainY = h;
       const rf = terrain.sampleRiverWorld(s.x, s.z);
-      const waterClear = h < 0 ? 7.8 : rf > 0.34 ? h + 6.5 : -Infinity;
+      const waterClear = h < 0 ? 6.4 : rf > 0.34 ? h + 5.5 : -Infinity;
 
       if (code === 'urban_tram') {
-        s.designY = Math.max(waterClear, h + 0.8);
+        s.designY = Math.max(waterClear, h + 0.35);
       } else if (code === 'urban_loop') {
-        s.designY = Math.max(waterClear, h + 8.0);
+        s.designY = Math.max(waterClear, h + 5.6);
       } else if (code === 'urban_metro' && subDepth > 0) {
-        // Subway runs underground at dedicated per-line depth (-13m / -21m / -29m) EVERYWHERE,
-        // including under-river / under-bay submarine tunnels, so metro lines NEVER pop up onto
-        // 30-50m sky bridges or stack 3-5 levels at transfer stations!
+        // Tier L-1/L-2: Subway runs underground at dedicated per-line depth (-13m / -21m / -29m) EVERYWHERE!
         s.designY = Math.min(h, 0) - subDepth;
         s.struct = 'tunnel';
       } else {
-        // coastal_rail: dips underground (-12.5m) inside dense city-hub cores so hubs NEVER exceed 2 above-ground levels
-        // (Intercity +8m + Urban Loop +15m), while running scenic ground/low-viaduct along the coast!
-        const uFac = computeUrbanFactor(s.x, s.z, cityZones, 420);
+        // coastal_rail: Tier L-1 (-12.5m) inside dense primary city-hub cores, Tier L0 (+0.9m) along scenic coast, Tier L1 over water!
+        const uFac = computeUrbanFactor(s.x, s.z, primaryCityZones, 380);
         if (waterClear > -Infinity) {
-          s.designY = Math.max(waterClear, h + 1.1);
+          s.designY = Math.max(waterClear, h + 0.9);
           s.struct = 'bridge';
-        } else if (uFac > 0.35) {
-          const depthT = smoothstep01((uFac - 0.35) / 0.45);
-          s.designY = h + 1.1 - depthT * 13.6;
-          if (h - s.designY > 10.5) s.struct = 'tunnel';
+        } else if (uFac > 0.48) {
+          const depthT = smoothstep01((uFac - 0.48) / 0.32);
+          const deepY = Math.min(h, 0) - 12.8;
+          const surfY = Math.max(2.4, h + 0.9);
+          s.designY = depthT > 0.65 ? deepY : (surfY + (deepY - surfY) * depthT);
+          if (Math.max(0, h) - s.designY > 10.5) s.struct = 'tunnel';
+          else if (s.designY < 2.4) s.designY = 2.4;
         } else {
-          s.designY = h + 1.1;
+          s.designY = Math.max(2.2, h + 0.9);
         }
       }
     }
 
-    // Tension & straighten elevated urban loop viaducts across local terrain bumps (cyclic loop-aware smoothing)
+    // Tension & straighten Tier L1 elevated urban loop viaducts across local terrain bumps (cyclic loop-aware smoothing)
     if (code === 'urban_loop' && n >= 4) {
       const isClosed = Boolean(ul.isLoop);
       const minLoopY = new Float32Array(n);
@@ -337,8 +368,8 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
       for (let i = 0; i < n; i++) {
         const s = stakes[i];
         const rf = terrain.sampleRiverWorld(s.x, s.z);
-        const wc = s.terrainY < 0 ? 7.8 : rf > 0.34 ? s.terrainY + 6.5 : -Infinity;
-        minLoopY[i] = Math.max(wc, s.terrainY + 7.5);
+        const wc = s.terrainY < 0 ? 6.4 : rf > 0.34 ? s.terrainY + 5.5 : -Infinity;
+        minLoopY[i] = Math.max(wc, s.terrainY + 5.3);
         ly[i] = s.designY;
       }
       const loopSlope = 0.022;
@@ -1283,20 +1314,25 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
           stakes[k].designY = targetY;
         }
       }
-      // Flatten 4-track passing/commuter stations (±135m dead-flat, 135..310m smooth ramp)
+      // Flatten 4-track passing/commuter stations onto a standard Tier-L1 (+5.7m) elevated station deck
+      // so station plaza loops & town roads pass unobstructed underneath without any level crossing inside stations!
       if (line.commuterStops && line.commuterStops.length > 0) {
         const CS_FLAT_M = 135;
-        const CS_RAMP_M = 310;
+        const CS_RAMP_M = 320;
         for (const cs of line.commuterStops) {
           const cd = cs.distM;
           if (cd < IC_RAMP_M + 80 || totalM - cd < IC_RAMP_M + 80) continue;
-          let platY = -Infinity;
+          let maxTerr = terrain.sampleElevationWorld(cs.x, cs.z);
+          let maxCenterY = -Infinity;
           for (let k = 0; k < n; k++) {
-            if (Math.abs(stakes[k].distM - cd) <= CS_FLAT_M && stakes[k].designY > platY) {
-              platY = stakes[k].designY;
+            const dk = Math.abs(stakes[k].distM - cd);
+            if (dk <= CS_FLAT_M) {
+              const th = stakes[k].terrainY ?? terrain.sampleElevationWorld(stakes[k].x, stakes[k].z);
+              if (th > maxTerr) maxTerr = th;
+              if (dk <= 65 && stakes[k].designY > maxCenterY) maxCenterY = stakes[k].designY;
             }
           }
-          if (!Number.isFinite(platY)) continue;
+          const platY = Math.max(7.0, maxTerr + 5.7, maxCenterY);
           for (let k = 0; k < n; k++) {
             const dk = Math.abs(stakes[k].distM - cd);
             if (dk >= CS_RAMP_M) continue;
@@ -1311,6 +1347,8 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
     }
     // Flatten urban rail stops (±55m dead-flat, 55..140m smooth ramp)
     for (const ul of urbanLines) {
+      const uCode = ul.spec?.code || 'urban_metro';
+      if (uCode === 'urban_tram' || uCode === 'urban_metro') continue;
       const stakes = ul.stakes;
       const n = stakes?.length || 0;
       if (n < 2 || !ul.stops?.length) continue;
@@ -1412,17 +1450,17 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
       const rf = terrain.sampleRiverWorld(s.x, s.z);
       if (h - z > 10.5) {
         structs[i] = 'tunnel';
-      } else if (h < 0.2 || rf > 0.34 || z - h >= 3.8) {
+      } else if (h < 0.2 || rf > 0.34 || z - h >= 2.8) {
         structs[i] = 'bridge';
       } else {
         structs[i] = 'ground';
       }
     }
 
-    // Debounce isolated 1-stake flickers (never demote a high viaduct >= 3.8m or deep tunnel)
+    // Debounce isolated 1-stake flickers (never demote an elevated viaduct >= 2.8m or deep tunnel)
     for (let i = 1; i < n - 1; i++) {
       if (structs[i - 1] === structs[i + 1] && structs[i] !== structs[i - 1]) {
-        if (structs[i] === 'bridge' && stakes[i].designY - stakes[i].terrainY >= 3.8) continue;
+        if (structs[i] === 'bridge' && stakes[i].designY - stakes[i].terrainY >= 2.8) continue;
         if (structs[i] === 'tunnel' && stakes[i].terrainY - stakes[i].designY > 10.5) continue;
         structs[i] = structs[i - 1];
       }
@@ -1500,9 +1538,10 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
       const h = s.terrainY;
       const z = s.designY;
       const rf = terrain.sampleRiverWorld(s.x, s.z);
-      if (h - z > 10.5) {
+      const tunThresh = uCode === 'coastal_rail' ? 5.5 : 10.5;
+      if (Math.max(0, h) - z > tunThresh || (uCode === 'coastal_rail' && z < 0.2)) {
         s.struct = 'tunnel';
-      } else if (h < 0.2 || rf > 0.34 || z - h >= 3.6) {
+      } else if (h < 0.2 || rf > 0.34 || (uCode !== 'urban_tram' && z - h >= 2.7)) {
         s.struct = 'bridge';
       } else {
         s.struct = 'ground';
@@ -1511,8 +1550,8 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
     if (uCode !== 'urban_metro') {
       for (let i = 1; i < n - 1; i++) {
         if (stakes[i - 1].struct === stakes[i + 1].struct && stakes[i].struct !== stakes[i - 1].struct) {
-          if (stakes[i].struct === 'bridge' && stakes[i].designY - stakes[i].terrainY >= 3.6) continue;
-          if (stakes[i].struct === 'tunnel' && stakes[i].terrainY - stakes[i].designY > 10.5) continue;
+          if (stakes[i].struct === 'bridge' && stakes[i].designY - stakes[i].terrainY >= 2.7) continue;
+          if (stakes[i].struct === 'tunnel' && Math.max(0, stakes[i].terrainY) - stakes[i].designY > 10.5) continue;
           stakes[i].struct = stakes[i - 1].struct;
         }
       }
@@ -1536,7 +1575,7 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
         if (d < bestD) { bestD = d; curIdx = k; }
       }
       const curAbove = stakes[curIdx].designY - stakes[curIdx].terrainY;
-      if (curAbove <= 13.5 && stakes[curIdx].struct !== 'tunnel') {
+      if (curAbove <= 16.8 && stakes[curIdx].struct !== 'tunnel') {
         kept.push(cs);
         continue;
       }
@@ -1547,7 +1586,7 @@ export function applyUrbanViaductsAndGradeSeparation(terrain, stations, railwayL
         if (s.distM < 450 || totalM - s.distM < 450) continue;
         if (s.struct === 'tunnel') continue;
         const above = s.designY - s.terrainY;
-        if (above > 11.5 || s.terrainY < 1.5) continue;
+        if (above > 14.5 || s.terrainY < 1.5) continue;
         const d = Math.abs(s.distM - cs.distM);
         if (d <= 900 && d < altDist) { altDist = d; altIdx = k; }
       }

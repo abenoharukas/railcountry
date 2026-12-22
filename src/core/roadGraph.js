@@ -104,8 +104,8 @@ export class PlanarRoadGraph {
     snapTolM = 5.5,
     nodeCellM = 24,
     edgeCellM = 80,
-    minIncidentAngleRad = 0.94, // ~53.9 deg: eliminates razor-sharp acute V-wedge street intersections
-    minCurbGapM = 4.2           // >= 4.2m clear ground between outer curbs of non-incident streets
+    minIncidentAngleRad = 0.56, // ~32.1 deg: allows clean corner spokes & diagonal avenues while preventing acute V-wedges
+    minCurbGapM = 3.6           // >= 3.6m clear ground between outer curbs of non-incident streets
   } = {}) {
     this.snapTolM = snapTolM;
     this.nodeCellM = nodeCellM;
@@ -230,6 +230,8 @@ export class PlanarRoadGraph {
       z,
       adj: new Set(),
       isPlazaLoop: Boolean(meta?.isPlazaLoop),
+      isOrthoCurve: Boolean(meta?.isOrthoCurve),
+      fixedAxisDir: meta?.fixedAxisDir ?? null,
       stationId: meta?.stationId ?? null
     };
     this.nodes.push(nd);
@@ -364,7 +366,7 @@ export class PlanarRoadGraph {
     }
 
     const halfW = this._halfW(isArterial);
-    const minAng = kind === 'station_loop' ? 0.84 : this.minIncidentAngleRad;
+    const minAng = kind === 'station_loop' ? 0.68 : this.minIncidentAngleRad;
 
     // 1. Check incident angles at u
     for (const eid of nu.adj) {
@@ -810,10 +812,343 @@ export class PlanarRoadGraph {
     return { nodeComp, components };
   }
 
-  bridgeAndCleanComponents({ maxBridgeDistM = 125, minComponentEdges = 5, canConnectBridge = null } = {}) {
+  /**
+   * Guarantees every station's `station_loop` (`回形道路`) connects outward across all surrounding
+   * directional sectors to its adjacent `Ring 0`, `rail_flank`, and radial/collector streets (`其他几个道路`).
+   */
+  connectPlazaLoopsToSurroundingStreets(maxSearchDistM = 155, canConnectBridge = null) {
+    const loopsByStation = new Map();
+    for (let i = 0; i < this.nodes.length; i++) {
+      const nd = this.nodes[i];
+      if (nd.isPlazaLoop && nd.stationId && nd.adj.size > 0) {
+        let list = loopsByStation.get(nd.stationId);
+        if (!list) {
+          list = [];
+          loopsByStation.set(nd.stationId, list);
+        }
+        list.push(nd);
+      }
+    }
+
+    const NUM_SECTORS = 6;
+    const TWO_PI = Math.PI * 2;
+    const sectorOf = (ang) => {
+      let a = ang % TWO_PI;
+      if (a < 0) a += TWO_PI;
+      return Math.min(NUM_SECTORS - 1, Math.floor((a / TWO_PI) * NUM_SECTORS));
+    };
+
+    let connected = 0;
+    for (const [stId, pNodes] of loopsByStation.entries()) {
+      if (pNodes.length < 2) continue;
+      let cx = 0, cz = 0;
+      const plazaIdSet = new Set();
+      for (let i = 0; i < pNodes.length; i++) {
+        cx += pNodes[i].x;
+        cz += pNodes[i].z;
+        plazaIdSet.add(pNodes[i].id);
+      }
+      cx /= pNodes.length;
+      cz /= pNodes.length;
+
+      const sectorConnected = new Uint8Array(NUM_SECTORS);
+      let totalOut = 0;
+      for (let i = 0; i < pNodes.length; i++) {
+        const u = pNodes[i];
+        for (const eid of u.adj) {
+          const e = this.edges[eid];
+          if (!e || !e.active || e.kind === 'station_loop') continue;
+          const vid = e.u === u.id ? e.v : e.u;
+          if (plazaIdSet.has(vid)) continue;
+          const v = this.nodes[vid];
+          const sec = sectorOf(Math.atan2(v.x - cx, v.z - cz));
+          sectorConnected[sec] = 1;
+          totalOut++;
+        }
+      }
+
+      let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+      for (let i = 0; i < pNodes.length; i++) {
+        if (pNodes[i].x < minX) minX = pNodes[i].x;
+        if (pNodes[i].x > maxX) maxX = pNodes[i].x;
+        if (pNodes[i].z < minZ) minZ = pNodes[i].z;
+        if (pNodes[i].z > maxZ) maxZ = pNodes[i].z;
+      }
+
+      const tryConnectSector = (targetSec, searchDistM) => {
+        const nearEdges = this.queryActiveEdgesInBox(
+          minX - searchDistM,
+          minZ - searchDistM,
+          maxX + searchDistM,
+          maxZ + searchDistM,
+          4
+        );
+        let best = null;
+        let bestScore = Infinity;
+
+        for (let pi = 0; pi < pNodes.length; pi++) {
+          const u = pNodes[pi];
+          const uOutLen = Math.hypot(u.x - cx, u.z - cz) || 1;
+          const uOutX = (u.x - cx) / uOutLen;
+          const uOutZ = (u.z - cz) / uOutLen;
+
+          for (let ei = 0; ei < nearEdges.length; ei++) {
+            const e = nearEdges[ei];
+            if (e.kind === 'station_loop' || e.stationId === stId && plazaIdSet.has(e.u) && plazaIdSet.has(e.v)) continue;
+            if (plazaIdSet.has(e.u) || plazaIdSet.has(e.v)) continue;
+
+            const a = this.nodes[e.u];
+            const b = this.nodes[e.v];
+            const proj = pointToSegProjection(u.x, u.z, a.x, a.z, b.x, b.z);
+            if (proj.dist < 7.5 || proj.dist > searchDistM) continue;
+
+            const nearA = Math.hypot(proj.x - a.x, proj.z - a.z) <= 8.5;
+            const nearB = Math.hypot(proj.x - b.x, proj.z - b.z) <= 8.5;
+            const tx = nearA ? a.x : nearB ? b.x : proj.x;
+            const tz = nearA ? a.z : nearB ? b.z : proj.z;
+            const d = Math.hypot(tx - u.x, tz - u.z);
+            if (d < 7.5 || d > searchDistM) continue;
+
+            if (targetSec >= 0) {
+              const sec = sectorOf(Math.atan2(tx - cx, tz - cz));
+              if (sec !== targetSec) continue;
+            }
+
+            const dirX = (tx - u.x) / d;
+            const dirZ = (tz - u.z) / d;
+            const outDot = dirX * uOutX + dirZ * uOutZ;
+            if (outDot < 0.15) continue;
+
+            // Check incident angle against u's existing edges
+            let angOk = true;
+            for (const uEid of u.adj) {
+              const ue = this.edges[uEid];
+              if (!ue || !ue.active) continue;
+              const o = this.nodes[ue.u === u.id ? ue.v : ue.u];
+              if (rayAngleBetween(tx - u.x, tz - u.z, o.x - u.x, o.z - u.z) < this.minIncidentAngleRad) {
+                angOk = false;
+                break;
+              }
+            }
+            if (!angOk) continue;
+
+            if (nearA) {
+              for (const aEid of a.adj) {
+                const ae = this.edges[aEid];
+                if (!ae || !ae.active) continue;
+                const o = this.nodes[ae.u === a.id ? ae.v : ae.u];
+                if (rayAngleBetween(u.x - a.x, u.z - a.z, o.x - a.x, o.z - a.z) < this.minIncidentAngleRad) {
+                  angOk = false;
+                  break;
+                }
+              }
+            } else if (nearB) {
+              for (const bEid of b.adj) {
+                const be = this.edges[bEid];
+                if (!be || !be.active) continue;
+                const o = this.nodes[be.u === b.id ? be.v : be.u];
+                if (rayAngleBetween(u.x - b.x, u.z - b.z, o.x - b.x, o.z - b.z) < this.minIncidentAngleRad) {
+                  angOk = false;
+                  break;
+                }
+              }
+            } else if (unsignedAngleBetween(dirX, dirZ, b.x - a.x, b.z - a.z) < this.minIncidentAngleRad) {
+              angOk = false;
+            }
+            if (!angOk) continue;
+
+            if (canConnectBridge && !canConnectBridge(u.x, u.z, tx, tz)) continue;
+
+            const artBonus = e.isArterial ? 0.84 : 1.0;
+            const score = (d * artBonus) / (0.55 + 0.45 * outDot);
+            if (score < bestScore) {
+              bestScore = score;
+              best = { ux: u.x, uz: u.z, tx, tz, isArterial: Boolean(e.isArterial) };
+            }
+          }
+        }
+
+        if (best) {
+          const res = this.addSegment(best.ux, best.uz, best.tx, best.tz, {
+            isArterial: best.isArterial,
+            kind: 'spoke',
+            stationId: stId,
+            stopAtFirstHit: true,
+            snapEndRadiusM: 8.5,
+            minLenM: 7.5,
+            isSubSegAllowed: canConnectBridge
+          });
+          if (res.added) {
+            connected++;
+            totalOut++;
+            return true;
+          }
+        }
+        return false;
+      };
+
+      for (let sec = 0; sec < NUM_SECTORS; sec++) {
+        if (!sectorConnected[sec]) {
+          if (tryConnectSector(sec, maxSearchDistM)) {
+            sectorConnected[sec] = 1;
+          }
+        }
+      }
+      if (totalOut === 0) {
+        tryConnectSector(-1, Math.max(maxSearchDistM, 320));
+      }
+    }
+    return connected;
+  }
+
+  /**
+   * Ensures dark-gray arterial roads (`深色道路`, `isArterial === true`) connect continuously
+   * into `station_loop` (`回形道路`) or another arterial trunk instead of chopping off 1-2 blocks short
+   * or floating as isolated dark stubs.
+   */
+  ensureArterialContinuity(maxPathM = 420) {
+    const artDegree = (nid) => {
+      const nd = this.nodes[nid];
+      let c = 0;
+      for (const eid of nd.adj) {
+        const e = this.edges[eid];
+        if (e && e.active && e.isArterial) c++;
+      }
+      return c;
+    };
+
+    let promotedPaths = 0;
+    const distArr = new Float32Array(this.nodes.length).fill(Infinity);
+    const prevNode = new Int32Array(this.nodes.length).fill(-1);
+    const prevEdge = new Int32Array(this.nodes.length).fill(-1);
+    const touched = [];
+
+    for (let startId = 0; startId < this.nodes.length; startId++) {
+      const startNd = this.nodes[startId];
+      if (startNd.isPlazaLoop || startNd.adj.size < 2) continue;
+      if (artDegree(startId) !== 1) continue;
+
+      let ownArtEid = -1;
+      for (const eid of startNd.adj) {
+        const e = this.edges[eid];
+        if (e && e.active && e.isArterial) {
+          ownArtEid = eid;
+          break;
+        }
+      }
+      if (ownArtEid < 0) continue;
+
+      for (let i = 0; i < touched.length; i++) {
+        const tid = touched[i];
+        distArr[tid] = Infinity;
+        prevNode[tid] = -1;
+        prevEdge[tid] = -1;
+      }
+      touched.length = 0;
+
+      distArr[startId] = 0;
+      touched.push(startId);
+      // Simple binary-heap / sorted frontier for bounded local radius (<= 420m -> ~25-80 nodes)
+      const frontier = [{ id: startId, d: 0 }];
+      let hitTarget = -1;
+
+      while (frontier.length > 0) {
+        let bestIdx = 0;
+        for (let i = 1; i < frontier.length; i++) {
+          if (frontier[i].d < frontier[bestIdx].d) bestIdx = i;
+        }
+        const cur = frontier[bestIdx];
+        frontier[bestIdx] = frontier[frontier.length - 1];
+        frontier.pop();
+
+        if (cur.d > distArr[cur.id] + 1e-5) continue;
+        if (cur.id !== startId) {
+          const cNd = this.nodes[cur.id];
+          if (cNd.isPlazaLoop || artDegree(cur.id) >= 1) {
+            hitTarget = cur.id;
+            break;
+          }
+        }
+
+        const u = this.nodes[cur.id];
+        for (const eid of u.adj) {
+          if (eid === ownArtEid) continue;
+          const e = this.edges[eid];
+          if (!e || !e.active) continue;
+          const vid = e.u === cur.id ? e.v : e.u;
+          const ndist = cur.d + e.len;
+          if (ndist <= maxPathM && ndist < distArr[vid]) {
+            if (distArr[vid] === Infinity) touched.push(vid);
+            distArr[vid] = ndist;
+            prevNode[vid] = cur.id;
+            prevEdge[vid] = eid;
+            frontier.push({ id: vid, d: ndist });
+          }
+        }
+      }
+
+      if (hitTarget >= 0) {
+        let cur = hitTarget;
+        while (cur !== startId && cur >= 0) {
+          const eid = prevEdge[cur];
+          if (eid >= 0 && this.edges[eid]) {
+            this.edges[eid].isArterial = true;
+            this.edges[eid].halfW = this._halfW(true);
+          }
+          cur = prevNode[cur];
+        }
+        promotedPaths++;
+      }
+    }
+
+    // Demote tiny isolated dark-road islands (< 3 edges & < 220m total) that touch no plaza loop
+    const visitedArt = new Uint8Array(this.nodes.length);
+    let demotedStubs = 0;
+    for (let i = 0; i < this.nodes.length; i++) {
+      if (visitedArt[i] || artDegree(i) === 0) continue;
+      const q = [i];
+      visitedArt[i] = 1;
+      let head = 0;
+      let hasPlaza = false;
+      const compEdges = new Set();
+      while (head < q.length) {
+        const uid = q[head++];
+        const u = this.nodes[uid];
+        if (u.isPlazaLoop) hasPlaza = true;
+        for (const eid of u.adj) {
+          const e = this.edges[eid];
+          if (!e || !e.active || !e.isArterial) continue;
+          compEdges.add(eid);
+          const vid = e.u === uid ? e.v : e.u;
+          if (!visitedArt[vid]) {
+            visitedArt[vid] = 1;
+            q.push(vid);
+          }
+        }
+      }
+      if (!hasPlaza && compEdges.size <= 3) {
+        let sumLen = 0;
+        for (const eid of compEdges) sumLen += this.edges[eid].len;
+        if (sumLen < 220) {
+          for (const eid of compEdges) {
+            const e = this.edges[eid];
+            if (e.kind !== 'station_loop') {
+              e.isArterial = false;
+              e.halfW = this._halfW(false);
+              demotedStubs++;
+            }
+          }
+        }
+      }
+    }
+
+    return { promotedPaths, demotedStubs };
+  }
+
+  bridgeAndCleanComponents({ maxBridgeDistM = 340, minComponentEdges = 6, canConnectBridge = null } = {}) {
     let bridged = 0;
 
-    for (let round = 0; round < 2; round++) {
+    for (let round = 0; round < 5; round++) {
       const { nodeComp, components } = this.computeComponents();
       if (components.length <= 1) break;
 
@@ -821,13 +1156,23 @@ export class PlanarRoadGraph {
       const mergedComps = new Set();
 
       for (const comp of order) {
-        if (comp.edgeCount === 0 || comp.edgeCount > 450 || mergedComps.has(comp.id)) continue;
-        const stride = Math.max(1, Math.floor(comp.nodes.length / 24));
+        if (comp.edgeCount === 0 || comp.edgeCount > 25000 || mergedComps.has(comp.id)) continue;
+        const probeIds = [];
+        for (let k = 0; k < comp.nodes.length && probeIds.length < 44; k++) {
+          const nid = comp.nodes[k];
+          const nd = this.nodes[nid];
+          if (nd.adj.size === 1 || nd.isPlazaLoop) probeIds.push(nid);
+        }
+        const stride = Math.max(1, Math.floor(comp.nodes.length / 64));
+        for (let idx = 0; idx < comp.nodes.length && probeIds.length < 108; idx += stride) {
+          probeIds.push(comp.nodes[idx]);
+        }
+
         let bestPair = null;
         let bestDist = maxBridgeDistM;
 
-        for (let idx = 0; idx < comp.nodes.length; idx += stride) {
-          const u = this.nodes[comp.nodes[idx]];
+        for (let pi = 0; pi < probeIds.length; pi++) {
+          const u = this.nodes[probeIds[pi]];
           const nearEdges = this.queryActiveEdgesInBox(
             u.x - bestDist,
             u.z - bestDist,
@@ -842,10 +1187,10 @@ export class PlanarRoadGraph {
             const a = this.nodes[e.u];
             const b = this.nodes[e.v];
             const proj = pointToSegProjection(u.x, u.z, a.x, a.z, b.x, b.z);
-            if (proj.dist >= 8.0 && proj.dist < bestDist) {
+            if (proj.dist >= 7.5 && proj.dist < bestDist) {
               if (!canConnectBridge || canConnectBridge(u.x, u.z, proj.x, proj.z)) {
                 bestDist = proj.dist;
-                bestPair = { ux: u.x, uz: u.z, tx: proj.x, tz: proj.z };
+                bestPair = { ux: u.x, uz: u.z, tx: proj.x, tz: proj.z, isArterial: Boolean(e.isArterial || comp.edgeCount >= 40) };
               }
             }
           }
@@ -853,7 +1198,7 @@ export class PlanarRoadGraph {
 
         if (bestPair) {
           const res = this.addSegment(bestPair.ux, bestPair.uz, bestPair.tx, bestPair.tz, {
-            isArterial: true,
+            isArterial: bestPair.isArterial,
             kind: 'connector',
             stopAtFirstHit: true,
             snapEndRadiusM: 8.5,
@@ -895,6 +1240,411 @@ export class PlanarRoadGraph {
   }
 
   /**
+   * Pre-curves non-orthogonal roads BEFORE they enter intersections so streets meet at clean 90° right angles:
+   * - Assigns each degree >= 3 junction (and any highway-crossing node carrying `fixedAxisDir`) an orthogonal
+   *   4-slot cross frame (+T, +N, -T, -N) aligned with through-arterials / station loops / highway tangent.
+   * - Any approaching road deviating > 8° from its 90° slot curves smoothly ahead of the junction via an
+   *   orthogonal collar + C1-continuous Cubic Bezier transition so the final junction approach is perpendicular.
+   */
+  orthogonalizeIntersections({
+    minSkewDeg = 8,
+    maxSkewDeg = 76,
+    curveSegments = 4,
+    isPointAllowed = null,
+    isSubSegAllowed = null
+  } = {}) {
+    const cosMinSkew = Math.cos((minSkewDeg * Math.PI) / 180);
+    const cosMaxSkew = Math.cos((maxSkewDeg * Math.PI) / 180);
+    const origNodeCount = this.nodes.length;
+    const origEdgeCount = this.edges.length;
+
+    // Map: edgeId -> { dirU: {x, z} | null, dirV: {x, z} | null, uFixedHwy: bool, vFixedHwy: bool }
+    const edgeTargets = new Map();
+    const setEdgeEndTarget = (eid, atNodeId, dirX, dirZ, isHwyNode) => {
+      const e = this.edges[eid];
+      if (!e || !e.active) return;
+      // Keep tight polygonal station plaza loop perimeter edges crisp around canopy footprints
+      if (e.kind === 'station_loop') return;
+      let rec = edgeTargets.get(eid);
+      if (!rec) {
+        rec = { dirU: null, dirV: null, uFixedHwy: false, vFixedHwy: false };
+        edgeTargets.set(eid, rec);
+      }
+      if (e.u === atNodeId) {
+        rec.dirU = { x: dirX, z: dirZ };
+        rec.uFixedHwy = isHwyNode;
+      } else if (e.v === atNodeId) {
+        rec.dirV = { x: dirX, z: dirZ };
+        rec.vFixedHwy = isHwyNode;
+      }
+    };
+
+    for (let vid = 0; vid < origNodeCount; vid++) {
+      const v = this.nodes[vid];
+      if (!v) continue;
+      const deg = v.adj.size;
+      const hasFixedHwy = Boolean(v.fixedAxisDir);
+      if (!hasFixedHwy && deg < 3) continue;
+      if (deg === 0 || deg > 6) continue;
+
+      const inc = [];
+      for (const eid of v.adj) {
+        const e = this.edges[eid];
+        if (!e || !e.active) continue;
+        const oid = e.u === vid ? e.v : e.u;
+        const o = this.nodes[oid];
+        const dx = o.x - v.x;
+        const dz = o.z - v.z;
+        const len = Math.hypot(dx, dz);
+        if (len < 1e-3) continue;
+        const rx = dx / len;
+        const rz = dz / len;
+        const tierW = e.kind === 'station_loop' ? 10.0 : e.isArterial ? 4.0 : 1.0;
+        inc.push({
+          eid,
+          e,
+          rx,
+          rz,
+          len,
+          ang: Math.atan2(rz, rx),
+          weight: tierW * Math.min(len, 65)
+        });
+      }
+      if (inc.length === 0) continue;
+
+      // Case A: Highway crossing or T-connector on ground intercity highway -> force perpendicular 90° normal to highway!
+      if (hasFixedHwy) {
+        const htx = v.fixedAxisDir.tx;
+        const htz = v.fixedAxisDir.tz;
+        const hnx = -htz;
+        const hnz = htx;
+        for (let i = 0; i < inc.length; i++) {
+          const item = inc[i];
+          const dotN = item.rx * hnx + item.rz * hnz;
+          const sign = dotN >= 0 ? 1 : -1;
+          const tx = hnx * sign;
+          const tz = hnz * sign;
+          const align = item.rx * tx + item.rz * tz;
+          if (align < cosMinSkew && align > cosMaxSkew) {
+            setEdgeEndTarget(item.eid, vid, tx, tz, true);
+          }
+        }
+        continue;
+      }
+
+      if (inc.length < 3 || inc.length > 4) continue;
+      inc.sort((a, b) => a.ang - b.ang);
+
+      // Determine primary through-axis (+T / -T) of the junction
+      let axisTx = 1, axisTz = 0;
+      let straightPair = null;
+      let bestPairScore = -Infinity;
+      for (let i = 0; i < inc.length; i++) {
+        for (let j = i + 1; j < inc.length; j++) {
+          const dot = inc[i].rx * inc[j].rx + inc[i].rz * inc[j].rz;
+          if (dot < -0.68) {
+            // Favor collinear station_loop / arterial pairs as the undisturbed through-road
+            const collinearity = -dot; // 0.68 .. 1.0
+            const score = collinearity * 120 + (inc[i].weight + inc[j].weight) * 0.25;
+            if (score > bestPairScore) {
+              bestPairScore = score;
+              straightPair = [i, j];
+            }
+          }
+        }
+      }
+
+      if (straightPair) {
+        const a = inc[straightPair[0]];
+        const b = inc[straightPair[1]];
+        const sx = a.rx - b.rx;
+        const sz = a.rz - b.rz;
+        const sl = Math.hypot(sx, sz) || 1;
+        axisTx = sx / sl;
+        axisTz = sz / sl;
+      } else {
+        let bestIdx = 0;
+        for (let i = 1; i < inc.length; i++) {
+          if (inc[i].weight > inc[bestIdx].weight) bestIdx = i;
+        }
+        axisTx = inc[bestIdx].rx;
+        axisTz = inc[bestIdx].rz;
+      }
+
+      // 4 orthogonal 90° slots sorted in CCW cyclic order
+      const rawSlots = [
+        { x: axisTx, z: axisTz },
+        { x: -axisTz, z: axisTx },
+        { x: -axisTx, z: -axisTz },
+        { x: axisTz, z: -axisTx }
+      ].map(s => ({ ...s, ang: Math.atan2(s.z, s.x) }));
+      rawSlots.sort((a, b) => a.ang - b.ang);
+
+      // Find order-preserving cyclic assignment of `inc` (length 3 or 4) into the 4 orthogonal 90° slots
+      let bestAssign = null;
+      let bestSum = -Infinity;
+
+      if (inc.length === 4) {
+        for (let rot = 0; rot < 4; rot++) {
+          let sum = 0;
+          let valid = true;
+          for (let k = 0; k < 4; k++) {
+            const s = rawSlots[(k + rot) % 4];
+            const dot = inc[k].rx * s.x + inc[k].rz * s.z;
+            if (dot < cosMaxSkew) { valid = false; break; }
+            sum += dot * (1 + inc[k].weight * 0.01);
+          }
+          if (valid && sum > bestSum) {
+            bestSum = sum;
+            bestAssign = [0, 1, 2, 3].map(k => rawSlots[(k + rot) % 4]);
+          }
+        }
+      } else if (inc.length === 3) {
+        // Choose which 1 of the 4 orthogonal slots is unused, preserving CCW order over the remaining 3 slots
+        for (let skip = 0; skip < 4; skip++) {
+          const sub3 = rawSlots.filter((_, idx) => idx !== skip);
+          for (let rot = 0; rot < 3; rot++) {
+            // Only cyclic shifts that don't wrap past the skipped slot preserve strict non-crossing order;
+            // rot === 0 always preserves sorted atan2 order, and rot === 1/2 may wrap around -PI..PI cleanly.
+            let sum = 0;
+            let valid = true;
+            for (let k = 0; k < 3; k++) {
+              const s = sub3[(k + rot) % 3];
+              const dot = inc[k].rx * s.x + inc[k].rz * s.z;
+              if (dot < cosMaxSkew) { valid = false; break; }
+              sum += dot * (1 + inc[k].weight * 0.01);
+            }
+            // Verify cyclic CCW order is preserved (no two neighbors cross over each other)
+            if (valid) {
+              const s0 = sub3[rot % 3], s1 = sub3[(1 + rot) % 3], s2 = sub3[(2 + rot) % 3];
+              const cross01 = s0.x * s1.z - s0.z * s1.x;
+              const cross12 = s1.x * s2.z - s1.z * s2.x;
+              const cross20 = s2.x * s0.z - s2.z * s0.x;
+              const negCount = (cross01 < -0.01 ? 1 : 0) + (cross12 < -0.01 ? 1 : 0) + (cross20 < -0.01 ? 1 : 0);
+              if (negCount > 1) valid = false;
+            }
+            if (valid && sum > bestSum) {
+              bestSum = sum;
+              bestAssign = [0, 1, 2].map(k => sub3[(k + rot) % 3]);
+            }
+          }
+        }
+      }
+
+      if (!bestAssign) continue;
+
+      // Keep collinear through-road pair straight if already within ~13° of 180°
+      const keepIdxA = straightPair && (inc[straightPair[0]].rx * inc[straightPair[1]].rx + inc[straightPair[0]].rz * inc[straightPair[1]].rz < -0.974)
+        ? straightPair[0] : -1;
+      const keepIdxB = keepIdxA >= 0 ? straightPair[1] : -1;
+
+      for (let k = 0; k < inc.length; k++) {
+        if (k === keepIdxA || k === keepIdxB) continue;
+        const item = inc[k];
+        const slot = bestAssign[k];
+        const align = item.rx * slot.x + item.rz * slot.z;
+        if (align < cosMinSkew && align > cosMaxSkew) {
+          setEdgeEndTarget(item.eid, vid, slot.x, slot.z, false);
+        }
+      }
+    }
+
+    // Apply pre-junction 90° approach curves across collected skewed edges
+    const evalBezier = (p0x, p0z, p1x, p1z, p2x, p2z, p3x, p3z, t) => {
+      const m = 1 - t;
+      const m2 = m * m, t2 = t * t;
+      const c0 = m2 * m, c1 = 3 * m2 * t, c2 = 3 * m * t2, c3 = t2 * t;
+      return {
+        x: c0 * p0x + c1 * p1x + c2 * p2x + c3 * p3x,
+        z: c0 * p0z + c1 * p1z + c2 * p2z + c3 * p3z
+      };
+    };
+
+    let curvedCount = 0;
+    for (const [eid, rec] of edgeTargets.entries()) {
+      if (eid >= origEdgeCount) continue;
+      const e = this.edges[eid];
+      if (!e || !e.active) continue;
+      if (!rec.dirU && !rec.dirV) continue;
+
+      const u = this.nodes[e.u];
+      const v = this.nodes[e.v];
+      const dx = v.x - u.x, dz = v.z - u.z;
+      const L = Math.hypot(dx, dz);
+      if (L < 12.5) continue;
+      const ex = dx / L, ez = dz / L;
+      const halfW = e.halfW;
+      const touchesHwy = Boolean(rec.uFixedHwy || rec.vFixedHwy || u.fixedAxisDir || v.fixedAxisDir);
+
+      // Try generous architectural lead-in curve first, falling back to tighter radii where blocks are compact
+      let builtPts = null;
+      for (const scale of [1.0, 0.68, 0.45]) {
+        const pts = [{ x: u.x, z: u.z }];
+        const collarBase = e.isArterial ? 7.2 : 5.2;
+
+        if (rec.dirU && rec.dirV) {
+          if (L >= 66 * scale) {
+            const d = Math.min(L * 0.38, 34.0 * scale);
+            const col = Math.min(collarBase * scale, d * 0.26);
+            const cuX = u.x + rec.dirU.x * col, cuZ = u.z + rec.dirU.z * col;
+            const auX = u.x + ex * d, auZ = u.z + ez * d;
+            const spanU = Math.hypot(auX - cuX, auZ - cuZ);
+            pts.push({ x: cuX, z: cuZ });
+            for (let s = 1; s <= curveSegments; s++) {
+              pts.push(evalBezier(
+                cuX, cuZ,
+                cuX + rec.dirU.x * (spanU * 0.42), cuZ + rec.dirU.z * (spanU * 0.42),
+                auX - ex * (spanU * 0.38), auZ - ez * (spanU * 0.38),
+                auX, auZ,
+                s / curveSegments
+              ));
+            }
+            const avX = v.x - ex * d, avZ = v.z - ez * d;
+            const cvX = v.x + rec.dirV.x * col, cvZ = v.z + rec.dirV.z * col;
+            const spanV = Math.hypot(avX - cvX, avZ - cvZ);
+            for (let s = 0; s < curveSegments; s++) {
+              pts.push(evalBezier(
+                avX, avZ,
+                avX + ex * (spanV * 0.38), avZ + ez * (spanV * 0.38),
+                cvX + rec.dirV.x * (spanV * 0.42), cvZ + rec.dirV.z * (spanV * 0.42),
+                cvX, cvZ,
+                s / curveSegments
+              ));
+            }
+            pts.push({ x: cvX, z: cvZ });
+          } else {
+            // Single full-span S-curve entering both intersections at 90°
+            const col = Math.min(collarBase * scale, L * 0.17);
+            const cuX = u.x + rec.dirU.x * col, cuZ = u.z + rec.dirU.z * col;
+            const cvX = v.x + rec.dirV.x * col, cvZ = v.z + rec.dirV.z * col;
+            const span = Math.hypot(cvX - cuX, cvZ - cuZ);
+            const segs = Math.max(curveSegments, 5);
+            pts.push({ x: cuX, z: cuZ });
+            for (let s = 1; s < segs; s++) {
+              pts.push(evalBezier(
+                cuX, cuZ,
+                cuX + rec.dirU.x * (span * 0.38), cuZ + rec.dirU.z * (span * 0.38),
+                cvX + rec.dirV.x * (span * 0.38), cvZ + rec.dirV.z * (span * 0.38),
+                cvX, cvZ,
+                s / segs
+              ));
+            }
+            pts.push({ x: cvX, z: cvZ });
+          }
+        } else if (rec.dirU) {
+          const d = Math.min(L * 0.76, Math.max(10.5, 34.0 * scale));
+          const useFull = d >= L - 4.5;
+          const endX = useFull ? v.x : u.x + ex * d;
+          const endZ = useFull ? v.z : u.z + ez * d;
+          const col = Math.min(collarBase * scale, d * 0.25);
+          const cuX = u.x + rec.dirU.x * col, cuZ = u.z + rec.dirU.z * col;
+          const span = Math.hypot(endX - cuX, endZ - cuZ);
+          pts.push({ x: cuX, z: cuZ });
+          for (let s = 1; s <= curveSegments; s++) {
+            if (useFull && s === curveSegments) break;
+            pts.push(evalBezier(
+              cuX, cuZ,
+              cuX + rec.dirU.x * (span * 0.44), cuZ + rec.dirU.z * (span * 0.44),
+              endX - ex * (span * 0.38), endZ - ez * (span * 0.38),
+              endX, endZ,
+              s / curveSegments
+            ));
+          }
+        } else if (rec.dirV) {
+          const d = Math.min(L * 0.76, Math.max(10.5, 34.0 * scale));
+          const useFull = d >= L - 4.5;
+          const startX = useFull ? u.x : v.x - ex * d;
+          const startZ = useFull ? u.z : v.z - ez * d;
+          const col = Math.min(collarBase * scale, d * 0.25);
+          const cvX = v.x + rec.dirV.x * col, cvZ = v.z + rec.dirV.z * col;
+          const span = Math.hypot(cvX - startX, cvZ - startZ);
+          if (!useFull) pts.push({ x: startX, z: startZ });
+          for (let s = 1; s < curveSegments; s++) {
+            pts.push(evalBezier(
+              startX, startZ,
+              startX + ex * (span * 0.38), startZ + ez * (span * 0.38),
+              cvX + rec.dirV.x * (span * 0.44), cvZ + rec.dirV.z * (span * 0.44),
+              cvX, cvZ,
+              s / curveSegments
+            ));
+          }
+          pts.push({ x: cvX, z: cvZ });
+        }
+
+        pts.push({ x: v.x, z: v.z });
+
+        // Validate point & segment constraints + curb separation against neighboring roads
+        let ok = true;
+        let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+        for (let i = 0; i < pts.length; i++) {
+          const p = pts[i];
+          if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+          if (p.z < minZ) minZ = p.z; if (p.z > maxZ) maxZ = p.z;
+          if (i > 0 && i < pts.length - 1 && isPointAllowed && !isPointAllowed(p.x, p.z, touchesHwy)) {
+            ok = false; break;
+          }
+        }
+        if (ok && isSubSegAllowed) {
+          for (let i = 0; i < pts.length - 1; i++) {
+            if (!isSubSegAllowed(pts[i].x, pts[i].z, pts[i + 1].x, pts[i + 1].z, halfW, touchesHwy)) {
+              ok = false; break;
+            }
+          }
+        }
+        if (ok) {
+          const near = this.queryActiveEdgesInBox(minX, minZ, maxX, maxZ, halfW + 8.5);
+          for (let ni = 0; ni < near.length && ok; ni++) {
+            const o = near[ni];
+            if (o.id === eid) continue;
+            const sharesU = o.u === e.u || o.v === e.u;
+            const sharesV = o.u === e.v || o.v === e.v;
+            const oa = this.nodes[o.u], ob = this.nodes[o.v];
+            const reqSep = halfW + o.halfW + 1.2;
+            // At a 90° junction, a point at distance r from the shared node is at distance ~r from the perpendicular sibling edge,
+            // so exempt the junction throat radius `reqSep * 1.45 + 2.5` against sibling edges sharing u or v!
+            const throatR = reqSep * 1.45 + 2.5;
+            for (let si = 0; si < pts.length - 1; si++) {
+              const a = pts[si], b = pts[si + 1];
+              if (sharesU && (Math.hypot(a.x - u.x, a.z - u.z) < throatR || Math.hypot(b.x - u.x, b.z - u.z) < throatR)) continue;
+              if (sharesV && (Math.hypot(a.x - v.x, a.z - v.z) < throatR || Math.hypot(b.x - v.x, b.z - v.z) < throatR)) continue;
+              if (segToSegDist(a.x, a.z, b.x, b.z, oa.x, oa.z, ob.x, ob.z) < reqSep) {
+                ok = false; break;
+              }
+            }
+          }
+        }
+        if (ok) {
+          builtPts = pts;
+          break;
+        }
+      }
+
+      if (!builtPts || builtPts.length < 3) continue;
+
+      this.deactivateEdge(eid);
+      const chainIds = [e.u];
+      for (let i = 1; i < builtPts.length - 1; i++) {
+        const p = builtPts[i];
+        const prevNode = this.nodes[chainIds[chainIds.length - 1]];
+        if (Math.hypot(p.x - prevNode.x, p.z - prevNode.z) < 2.2) continue;
+        if (Math.hypot(p.x - v.x, p.z - v.z) < 2.2) continue;
+        chainIds.push(this._createNodeRaw(p.x, p.z, {
+          isOrthoCurve: true,
+          stationId: e.stationId
+        }).id);
+      }
+      chainIds.push(e.v);
+
+      for (let i = 0; i < chainIds.length - 1; i++) {
+        this._insertRawEdgeUnchecked(chainIds[i], chainIds[i + 1], e.isArterial, e.kind, e.stationId);
+      }
+      curvedCount++;
+    }
+
+    return curvedCount;
+  }
+
+  /**
    * Smoothly rounds degree-2 sharp bends into natural Quadratic Bezier circular-arc street curves
    * before exportNetwork() so both roads and adjacent building frontages curve organically.
    */
@@ -905,7 +1655,7 @@ export class PlanarRoadGraph {
 
     for (let vid = 0; vid < origNodeCount; vid++) {
       const v = this.nodes[vid];
-      if (v.adj.size !== 2) continue;
+      if (v.isOrthoCurve || v.adj.size !== 2) continue;
       const [eid1, eid2] = [...v.adj];
       const e1 = this.edges[eid1];
       const e2 = this.edges[eid2];

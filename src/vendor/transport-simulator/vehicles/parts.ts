@@ -93,7 +93,7 @@ export function addSlidingVehicleDoor(
 ): void {
   const side = Math.sign(x) || 1;
   const opening = new THREE.Mesh(new THREE.PlaneGeometry(width, height), openingMaterial);
-  opening.position.set(x + side * 0.055, 1.75, z);
+  opening.position.set(x + side * 0.012, 1.75, z);
   opening.rotation.y = side > 0 ? Math.PI / 2 : -Math.PI / 2;
   car.add(opening);
   for (const direction of [-1, 1] as const) {
@@ -108,10 +108,10 @@ export function addSlidingVehicleDoor(
     const crystal = new THREE.Mesh(new THREE.BoxGeometry(0.082, height * 0.8, width * 0.37), glassMaterial);
     crystal.position.set(x + side * 0.018, 1.9, 0);
     leaf.add(crystal);
-    const frameTop = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.16, width * 0.48), doorMaterial);
+    const frameTop = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.16, width * 0.335), doorMaterial);
     frameTop.position.set(x + side * 0.032, 2.64, 0);
     leaf.add(frameTop);
-    const frameBottom = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.18, width * 0.48), doorMaterial);
+    const frameBottom = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.18, width * 0.335), doorMaterial);
     frameBottom.position.set(x + side * 0.032, 0.88, 0);
     leaf.add(frameBottom);
     car.add(leaf);

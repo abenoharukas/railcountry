@@ -1060,18 +1060,16 @@ input[type="range"] {
   top: 76px;
   left: 50%;
   transform: translateX(-50%);
-  max-width: calc(100vw - 28px);
+  width: min(940px, calc(100vw - 28px));
   background: rgba(23, 31, 38, 0.94);
   backdrop-filter: blur(10px);
   color: #f6f2e8;
   border: 1px solid rgba(242, 183, 5, 0.55);
   border-radius: 6px;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
-  padding: 8px 13px;
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
+  flex-direction: column;
+  overflow: hidden;
   z-index: 24;
   transition: opacity 0.18s ease, transform 0.18s ease;
 }
@@ -1082,10 +1080,32 @@ input[type="range"] {
   transform: translate(-50%, -12px);
 }
 
+.hud-row {
+  padding: 7px 14px;
+}
+
+.hud-telemetry-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 142px 190px 232px;
+  align-items: center;
+  min-height: 46px;
+}
+
+.hud-controls-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(15, 22, 28, 0.45);
+}
+
 .hud-left {
   display: flex;
   align-items: center;
   gap: 9px;
+  min-width: 0;
+  padding-right: 12px;
 }
 
 .hud-train-no {
@@ -1093,14 +1113,27 @@ input[type="range"] {
   font-size: 14px;
   font-weight: 700;
   padding: 3px 8px;
+  min-width: 54px;
+  text-align: center;
   border-radius: 3px;
   color: #fff;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .hud-meta {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.hud-meta strong,
+.hud-meta span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .hud-meta span {
@@ -1111,10 +1144,12 @@ input[type="range"] {
 .hud-speed-box {
   display: flex;
   align-items: baseline;
+  justify-content: center;
   gap: 4px;
   padding: 0 10px;
   border-left: 1px solid rgba(255, 255, 255, 0.16);
   border-right: 1px solid rgba(255, 255, 255, 0.16);
+  white-space: nowrap;
 }
 
 .hud-speed-val {
@@ -1122,6 +1157,9 @@ input[type="range"] {
   font-size: 20px;
   font-weight: 700;
   color: #ffd15c;
+  width: 3.1ch;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 .hud-speed-unit {
@@ -1137,38 +1175,57 @@ input[type="range"] {
   color: #162129;
   background: #ffd15c;
   padding: 1px 4px;
+  width: 42px;
+  text-align: center;
   border-radius: 2px;
   margin-left: 3px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-status-box {
+  min-width: 0;
+  padding: 0 12px;
+  border-right: 1px solid rgba(255, 255, 255, 0.16);
 }
 
 .hud-status {
+  display: block;
   font-size: 12px;
   font-weight: 600;
   color: #8ce0b1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .hud-next-stop {
-  display: inline-flex;
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) 86px;
   align-items: center;
   gap: 6px;
-  padding-left: 10px;
-  border-left: 1px solid rgba(255, 255, 255, 0.16);
+  padding-left: 12px;
   font-size: 12px;
   white-space: nowrap;
+  min-width: 0;
 }
 
-.hud-next-stop.hidden {
-  display: none;
+.hud-next-stop.is-empty {
+  opacity: 0.45;
 }
 
 .hud-next-label {
   font-size: 10.5px;
   color: #9fb0bc;
+  text-align: left;
 }
 
 .hud-next-name {
   color: #ffffff;
   font-weight: 700;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .hud-next-dist {
@@ -1178,21 +1235,54 @@ input[type="range"] {
   color: #7dd3fc;
   background: rgba(125, 211, 252, 0.14);
   border: 1px solid rgba(125, 211, 252, 0.32);
-  padding: 1px 6px;
+  padding: 0 6px;
+  height: 20px;
+  line-height: 18px;
   border-radius: 3px;
+  width: 86px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
 }
 
-.hud-mode-group,
-.hud-seat-group {
+.hud-mode-group {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding-left: 8px;
-  border-left: 1px solid rgba(255, 255, 255, 0.16);
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.hud-seat-group {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(11, 17, 23, 0.58);
 }
 
 .hud-seat-group.hidden {
   display: none;
+}
+
+.hud-seat-left,
+.hud-seat-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.hud-seat-label {
+  font-size: 10.5px;
+  color: #9fb0bc;
+  margin-right: 4px;
+  white-space: nowrap;
+}
+
+.hud-seat-hint {
+  font-size: 10.5px;
+  color: #8b9ba6;
+  margin-right: 6px;
+  white-space: nowrap;
 }
 
 .hud-mode-group .pill-btn,
@@ -1200,7 +1290,8 @@ input[type="range"] {
   color: #e4ebf0;
   border-color: rgba(255, 255, 255, 0.24);
   font-family: var(--font-sans);
-  padding: 3px 7px;
+  padding: 3px 8px;
+  white-space: nowrap;
 }
 
 .hud-mode-group .pill-btn.active {
@@ -1219,7 +1310,13 @@ input[type="range"] {
 
 .hud-actions {
   display: flex;
+  align-items: center;
   gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: flex-end;
+  padding-left: 10px;
+  border-left: 1px solid rgba(255, 255, 255, 0.14);
 }
 
 .hud-actions .pill-btn {
@@ -1227,6 +1324,8 @@ input[type="range"] {
   border-color: rgba(255, 255, 255, 0.28);
   font-family: var(--font-sans);
   padding: 3px 8px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .hud-actions .hud-exit-btn {
@@ -1237,11 +1336,28 @@ input[type="range"] {
 .hud-actions .hud-sound-btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  justify-content: flex-start;
+  gap: 5px;
+  width: 214px;
+  flex: 0 0 214px;
   background: rgba(255, 255, 255, 0.11);
   color: #e9e4d8;
   border-color: rgba(255, 255, 255, 0.24);
   font-variant-numeric: tabular-nums;
+}
+
+.hud-sound-icon {
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.hud-sound-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
 }
 
 .hud-actions .hud-sound-btn.active {
@@ -1258,6 +1374,45 @@ input[type="range"] {
 
 .hud-seat-group .hud-depart-btn:hover {
   background: rgba(242, 183, 5, 0.38);
+}
+
+@media (max-width: 960px) {
+  .train-follow-hud {
+    width: calc(100vw - 24px);
+  }
+  .hud-telemetry-row {
+    grid-template-columns: minmax(0, 1fr) 132px 150px 198px;
+  }
+  .hud-actions .hud-sound-btn {
+    width: 172px;
+    flex-basis: 172px;
+  }
+  .hud-seat-hint {
+    display: none;
+  }
+}
+
+@media (max-width: 760px) {
+  .hud-telemetry-row {
+    grid-template-columns: minmax(0, 1fr) 136px;
+    row-gap: 6px;
+  }
+  .hud-speed-box {
+    border-right: none;
+    padding-right: 0;
+  }
+  .hud-status-box {
+    padding-left: 0;
+  }
+  .hud-controls-row {
+    flex-wrap: wrap;
+  }
+  .hud-actions {
+    border-left: none;
+    padding-left: 0;
+    justify-content: flex-start;
+    flex-wrap: wrap;
+  }
 }
 
 .train-card-actions {
@@ -1672,7 +1827,8 @@ input[type="range"] {
   font-family: var(--font-sans);
   font-size: 11.5px;
   padding: 3px 6px;
-  max-width: 195px;
+  flex: 1 1 auto;
+  min-width: 150px;
   cursor: pointer;
 }
 

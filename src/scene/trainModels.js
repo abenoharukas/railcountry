@@ -921,10 +921,11 @@ let sharedMaterial = null;
 
 export function getTrainMaterial() {
   if (!sharedMaterial) {
-    sharedMaterial = new THREE.MeshPhongMaterial({
+    sharedMaterial = new THREE.MeshStandardMaterial({
       vertexColors: true,
-      shininess: 46,
-      specular: 0x2c2c2c
+      roughness: 0.34,
+      metalness: 0.16,
+      envMapIntensity: 0.92
     });
     sharedMaterial.onBeforeCompile = shader => {
       shader.vertexShader = shader.vertexShader
@@ -946,7 +947,7 @@ export function getTrainMaterial() {
           '#include <emissivemap_fragment>\ntotalEmissiveRadiance += diffuseColor.rgb * vGlow * 0.95;'
         );
     };
-    sharedMaterial.customProgramCacheKey = () => 'train-phong-glow-v1';
+    sharedMaterial.customProgramCacheKey = () => 'train-pbr-glow-v2';
   }
   return sharedMaterial;
 }

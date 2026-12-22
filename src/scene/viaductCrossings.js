@@ -1,15 +1,18 @@
 import * as THREE from 'three';
 
 /**
- * 3D Arched Viaduct Piers (`拱形桥墩`), Road-Rail Grade Separation (`公跨铁立交桥` / `铁跨公`),
- * Authentic Japanese At-Grade Level Crossings (`平交道 / 踏切`), and Smooth 3D Road Traffic (`汽车通行`).
+ * Multi-Tier Grade-Separated Transport, Pier-to-Pier Concave Crescent Arched Viaducts (`跨墩月牙形连续拱桥`),
+ * 100% Connected Road-Rail Crossings (`平交道 / 踏切` & `公跨铁 / 铁跨公`), and Smooth 3D Left-Hand Traffic (`汽车通行`).
  *
- * Coordinate scales (matching RailwayScene.js):
- * - `WORLD_SCALE = 0.01` (`1 u = 100 m`, `0.01 u = 1 m`)
- * - `ELEV_SCALE  = 0.0128` (`0.0128 u = 1 m` elevation)
+ * Standardized Vertical Transport Hierarchy (`WORLD_SCALE = 0.01 -> 1 u = 100 m`, `ELEV_SCALE = 0.0128`):
+ * - Tier L-1 (`-6 m .. -29 m`): Underground Metro, downtown Coastal underpasses & mountain/portal cutting trenches.
+ * - Tier L0  (`+0.0 m .. +1.1 m`): 100% connected surface street/avenue/highway network, street trams & rural ground railways,
+ *   meeting at flush Japanese At-Grade Level Crossings (`踏切 / 平交道`).
+ * - Tier L1  (`~+5.6 m`): 1st-level urban railway viaducts (supported by pier-to-pier concave crescent arches `⌒ ⌒ ⌒`)
+ *   and highway-over-ground-rail overpasses (`公跨铁`).
+ * - Tier L2  (`~+11.4 m`): 2nd-level railway flyovers strictly where two elevated railway lines cross (`L1 x L1`).
  */
 
-const CHUNK_SIZE_U = 80;
 const ROAD_GRID_CELL_U = 0.5;
 
 function packGridKey(cx, cz) {
@@ -103,186 +106,365 @@ function pointToSegDist2D(px, pz, ax, az, bx, bz) {
 }
 
 // ============================================================================
-// 1. 3D ARCHED PORTAL VIADUCT PIER GEOMETRY (`3D 双向拱形高架桥墩`)
+// 1. TRUE PIER-TO-PIER CONCAVE CRESCENT ARCHED VIADUCT BUILDER
+//    (`跨墩月牙形连续拱桥`: 两个桥墩之间形成向上凹进的月牙拱弧 `⌒ ⌒ ⌒`)
 // ============================================================================
 
-/**
- * Unit-normalized 3D Arched Portal Viaduct Pier (`x in [-0.5..+0.5]`, `y in [0..1]`, `z column in [-0.5..+0.5]`):
- * - Left & right outer reinforced-concrete pier legs (`x in [-0.50..-0.33]` & `[+0.33..+0.50]`)
- *   with flared foundation plinths (`y in [0..0.14]`).
- * - Wide central 10-segment 3D Transverse Arch Portal (`x in [-0.33..+0.33]`, springing at `y = 0.48`,
- *   crown at `y = 0.82`), allowing roads & cars to pass cleanly through the arch opening!
- * - Sweeping 3D Longitudinal Arch Haunches (`z flaring from +-0.50 at y = 0.54 out to +-1.85 at y = 0.93`)
- *   forming a classic arched viaduct arcade silhouette from side views while keeping ground footprint compact!
- * - Top cantilevered capital bearing crosshead (`y in [0.92..1.00]`) seating flush under the viaduct box girder.
- */
-let _cachedArchedPierGeo = null;
-
-export function getArchedViaductPierGeometry() {
-  if (_cachedArchedPierGeo) return _cachedArchedPierGeo;
-
-  const pos = [];
-  const norm = [];
-  const col = [];
-
-  const cBase = new THREE.Color(0xd2d8de);
-  const cShaft = new THREE.Color(0xe6ebf0);
-  const cArch = new THREE.Color(0xdce2e8);
-  const cCap = new THREE.Color(0xedf1f5);
-
-  const xOut = 0.50;
-  const xIn = 0.33; // 66% clear central portal opening width!
-  const zCol = 0.50;
-
-  const yPlinth = 0.14;
-  const ySpring = 0.48;
-  const yCrown = 0.82;
-  const yCapBot = 0.92;
-  const yTop = 1.00;
-
-  // 1. Left & Right Flared Base Plinths + Vertical Pier Columns up to ySpring
-  for (const s of [-1, 1]) {
-    const xa = s < 0 ? -xOut : xIn;
-    const xb = s < 0 ? -xIn : xOut;
-    pushBox(pos, norm, col, xa - 0.035, xb + 0.035, 0.0, yPlinth, -zCol - 0.08, zCol + 0.08, cBase, cBase, true);
-    pushBox(pos, norm, col, xa, xb, yPlinth, ySpring, -zCol, zCol, cShaft, cShaft, true);
+function ensurePierFrame(p) {
+  let tx = p.tx;
+  let tz = p.tz;
+  if (!Number.isFinite(tx) || !Number.isFinite(tz)) {
+    const ang = p.angle || 0;
+    tx = Math.sin(ang);
+    tz = Math.cos(ang);
   }
-
-  // 2. Central 10-Segment 3D Transverse Arch Spandrel & Intrados Vault (`y = ySpring .. yCapBot`)
-  const ARCH_SEGS = 10;
-  const rx = xIn;
-  const ry = yCrown - ySpring;
-
-  for (let i = 0; i < ARCH_SEGS; i++) {
-    // theta from PI (left springline x = -xIn) down to 0 (right springline x = +xIn)
-    const th0 = Math.PI * (1 - i / ARCH_SEGS);
-    const th1 = Math.PI * (1 - (i + 1) / ARCH_SEGS);
-    const ix0 = Math.cos(th0) * rx;
-    const iy0 = ySpring + Math.sin(th0) * ry;
-    const ix1 = Math.cos(th1) * rx;
-    const iy1 = ySpring + Math.sin(th1) * ry;
-
-    // Outer boundary of this spandrel slice along X (extends out to +-xOut on the two end segments)
-    const ox0 = i === 0 ? -xOut : ix0;
-    const ox1 = i === ARCH_SEGS - 1 ? +xOut : ix1;
-
-    // Front (+Z) & Back (-Z) spandrel wall quads from arch intrados up to yCapBot
-    for (const sz of [1, -1]) {
-      const zf = sz * zCol;
-      const pA = [ox0, i === 0 ? ySpring : iy0, zf];
-      const pB = [ox1, i === ARCH_SEGS - 1 ? ySpring : iy1, zf];
-      const pC = [ox1, yCapBot, zf];
-      const pD = [ox0, yCapBot, zf];
-      pushQuad(pos, norm, col, pA, pB, pC, pD, 0, 0, sz, cShaft.r, cShaft.g, cShaft.b);
-
-      if (i === 0) {
-        // Fill triangle between (-xOut, ySpring), (-xIn, ySpring), (-xIn, iy0=ySpring) — handled by column side wall below
-      }
-    }
-
-    // Smooth curved 3D Arch Intrados Soffit quad (facing inward/downward toward portal center!)
-    const midTh = 0.5 * (th0 + th1);
-    const inNx = -Math.cos(midTh);
-    const inNy = -Math.sin(midTh);
-    pushQuad(
-      pos, norm, col,
-      [ix0, iy0, -zCol],
-      [ix0, iy0, +zCol],
-      [ix1, iy1, +zCol],
-      [ix1, iy1, -zCol],
-      inNx, inNy, 0,
-      cArch.r * 0.94, cArch.g * 0.94, cArch.b * 0.94
-    );
-  }
-
-  // Outer left (-xOut) and outer right (+xOut) vertical walls from ySpring to yCapBot
-  pushQuad(
-    pos, norm, col,
-    [-xOut, ySpring, -zCol], [-xOut, ySpring, +zCol], [-xOut, yCapBot, +zCol], [-xOut, yCapBot, -zCol],
-    -1, 0, 0, cShaft.r, cShaft.g, cShaft.b
-  );
-  pushQuad(
-    pos, norm, col,
-    [+xOut, ySpring, +zCol], [+xOut, ySpring, -zCol], [+xOut, yCapBot, -zCol], [+xOut, yCapBot, +zCol],
-    +1, 0, 0, cShaft.r, cShaft.g, cShaft.b
-  );
-
-  // 3. Longitudinal Arch Haunches (`纵向拱形翼缘`: curved brackets flaring along +-Z on both outer columns!)
-  const HAUNCH_STEPS = 5;
-  const zMaxHaunch = 1.82;
-  for (const sx of [-1, 1]) {
-    const xa = sx < 0 ? -xOut : xIn + 0.02;
-    const xb = sx < 0 ? -xIn - 0.02 : xOut;
-    for (const sz of [-1, 1]) {
-      for (let k = 0; k < HAUNCH_STEPS; k++) {
-        const u0 = k / HAUNCH_STEPS;
-        const u1 = (k + 1) / HAUNCH_STEPS;
-        // Quarter-circle arch profile along Z: at u=0 -> (z=zCol, y=0.54); at u=1 -> (z=zMaxHaunch, y=yCapBot)
-        const ang0 = u0 * Math.PI * 0.5;
-        const ang1 = u1 * Math.PI * 0.5;
-        const z0 = sz * (zCol + (zMaxHaunch - zCol) * Math.sin(ang0));
-        const z1 = sz * (zCol + (zMaxHaunch - zCol) * Math.sin(ang1));
-        const y0 = 0.54 + (yCapBot - 0.54) * (1 - Math.cos(ang0));
-        const y1 = 0.54 + (yCapBot - 0.54) * (1 - Math.cos(ang1));
-
-        // Left & right side faces of longitudinal arch haunch
-        pushQuad(
-          pos, norm, col,
-          [xa, y0, z0], [xa, y1, z1], [xa, yCapBot, z1], [xa, yCapBot, z0],
-          -1, 0, 0, cArch.r, cArch.g, cArch.b
-        );
-        pushQuad(
-          pos, norm, col,
-          [xb, y0, z0], [xb, yCapBot, z0], [xb, yCapBot, z1], [xb, y1, z1],
-          +1, 0, 0, cArch.r, cArch.g, cArch.b
-        );
-        // Curved underside soffit of longitudinal arch haunch
-        pushQuad(
-          pos, norm, col,
-          [xa, y0, z0], [xb, y0, z0], [xb, y1, z1], [xa, y1, z1],
-          0, -Math.cos((ang0 + ang1) * 0.5), sz * Math.sin((ang0 + ang1) * 0.5),
-          cArch.r * 0.93, cArch.g * 0.93, cArch.b * 0.93
-        );
-      }
-    }
-  }
-
-  // 4. Top Cantilevered Capital Crosshead Beam (`盖梁`: spans full width & haunch length right under box girder)
-  pushBox(pos, norm, col, -xOut - 0.03, +xOut + 0.03, yCapBot, yTop, -zMaxHaunch, +zMaxHaunch, cCap, cCap, false);
-
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
-  geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-  geo.computeBoundingSphere();
-  _cachedArchedPierGeo = geo;
-  return geo;
+  const tl = Math.hypot(tx, tz) || 1;
+  tx /= tl;
+  tz /= tl;
+  return {
+    ...p,
+    tx,
+    tz,
+    nx: -tz,
+    nz: tx
+  };
 }
 
-export function buildInstancedArchedPiers(pierSpecs, tintHex = 0xffffff) {
-  const geo = getArchedViaductPierGeometry();
+class FastTriBuffer {
+  constructor(initTris = 32768) {
+    this.capFloats = initTris * 9;
+    this.pos = new Float32Array(this.capFloats);
+    this.norm = new Float32Array(this.capFloats);
+    this.col = new Float32Array(this.capFloats);
+    this.len = 0;
+  }
+
+  _ensure(extraFloats) {
+    if (this.len + extraFloats <= this.capFloats) return;
+    let nextCap = this.capFloats * 2;
+    while (nextCap < this.len + extraFloats) nextCap *= 2;
+    const np = new Float32Array(nextCap);
+    const nn = new Float32Array(nextCap);
+    const nc = new Float32Array(nextCap);
+    np.set(this.pos.subarray(0, this.len));
+    nn.set(this.norm.subarray(0, this.len));
+    nc.set(this.col.subarray(0, this.len));
+    this.pos = np;
+    this.norm = nn;
+    this.col = nc;
+    this.capFloats = nextCap;
+  }
+
+  pushTri(a, b, c, ox, oy, oz, r, g, bl) {
+    const abx = b[0] - a[0], aby = b[1] - a[1], abz = b[2] - a[2];
+    const acx = c[0] - a[0], acy = c[1] - a[1], acz = c[2] - a[2];
+    let nx = aby * acz - abz * acy;
+    let ny = abz * acx - abx * acz;
+    let nz = abx * acy - aby * acx;
+    const l = Math.hypot(nx, ny, nz);
+    if (l < 1e-11) return;
+    nx /= l; ny /= l; nz /= l;
+    let p1 = b, p2 = c;
+    if (nx * ox + ny * oy + nz * oz < 0) {
+      nx = -nx; ny = -ny; nz = -nz;
+      p1 = c; p2 = b;
+    }
+    const olen = Math.hypot(ox, oy, oz);
+    const fnx = olen > 0.5 ? ox / olen : nx;
+    const fny = olen > 0.5 ? oy / olen : ny;
+    const fnz = olen > 0.5 ? oz / olen : nz;
+
+    this._ensure(9);
+    const o = this.len;
+    const P = this.pos, N = this.norm, C = this.col;
+    P[o] = a[0];  P[o + 1] = a[1];  P[o + 2] = a[2];
+    P[o + 3] = p1[0]; P[o + 4] = p1[1]; P[o + 5] = p1[2];
+    P[o + 6] = p2[0]; P[o + 7] = p2[1]; P[o + 8] = p2[2];
+    N[o] = fnx; N[o + 1] = fny; N[o + 2] = fnz;
+    N[o + 3] = fnx; N[o + 4] = fny; N[o + 5] = fnz;
+    N[o + 6] = fnx; N[o + 7] = fny; N[o + 8] = fnz;
+    C[o] = r; C[o + 1] = g; C[o + 2] = bl;
+    C[o + 3] = r; C[o + 4] = g; C[o + 5] = bl;
+    C[o + 6] = r; C[o + 7] = g; C[o + 8] = bl;
+    this.len = o + 9;
+  }
+
+  pushQuad(a, b, c, d, ox, oy, oz, r, g, bl) {
+    this.pushTri(a, b, c, ox, oy, oz, r, g, bl);
+    this.pushTri(a, c, d, ox, oy, oz, r, g, bl);
+  }
+
+  pushOrientedBox(cx, cz, tx, tz, nx, nz, d0, d1, w0, w1, y0, y1, cObj, skipBottom = true, skipTop = false) {
+    const r = cObj.r, g = cObj.g, b = cObj.b;
+    const pt = (d, w, y) => [cx + tx * d + nx * w, y, cz + tz * d + nz * w];
+    const bFL = pt(d1, w0, y0), bFR = pt(d1, w1, y0), bBR = pt(d0, w1, y0), bBL = pt(d0, w0, y0);
+    const tFL = pt(d1, w0, y1), tFR = pt(d1, w1, y1), tBR = pt(d0, w1, y1), tBL = pt(d0, w0, y1);
+    this.pushQuad(bFL, bFR, tFR, tFL, tx, 0, tz, r, g, b);
+    this.pushQuad(bFR, bBR, tBR, tFR, nx, 0, nz, r, g, b);
+    this.pushQuad(bBR, bBL, tBL, tBR, -tx, 0, -tz, r, g, b);
+    this.pushQuad(bBL, bFL, tFL, tBL, -nx, 0, -nz, r, g, b);
+    if (!skipTop) this.pushQuad(tBL, tFL, tFR, tBR, 0, 1, 0, r, g, b);
+    if (!skipBottom) this.pushQuad(bBL, bBR, bFR, bFL, 0, -1, 0, r * 0.86, g * 0.86, b * 0.86);
+  }
+
+  toGeometry() {
+    if (this.len === 0) return null;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(this.pos.slice(0, this.len), 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(this.norm.slice(0, this.len), 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(this.col.slice(0, this.len), 3));
+    geo.computeBoundingSphere();
+    return geo;
+  }
+}
+
+function emitSingleVerticalPierFast(buf, p, cBase, cShaft, cArch, cCap) {
+  const h = Math.max(0.024, p.yTop - p.yBot);
+  const w = p.w || 0.10;
+  const d = p.d || 0.028;
+  const plinthH = Math.min(0.009, h * 0.18);
+  const capH = Math.min(0.0052, h * 0.10);
+  const yPlinthTop = p.yBot + plinthH;
+  const yCapBot = p.yTop - capH;
+  const yTopFlush = p.yTop + 0.0014;
+  const { ux, uz, tx, tz, nx, nz } = p;
+
+  if (!p.straddleRoad) {
+    const halfW = w * 0.45;
+    const halfD = d * 0.50;
+    buf.pushOrientedBox(ux, uz, tx, tz, nx, nz, -halfD - 0.003, +halfD + 0.003, -halfW - 0.003, +halfW + 0.003, p.yBot, yPlinthTop, cBase, true, false);
+    buf.pushOrientedBox(ux, uz, tx, tz, nx, nz, -halfD, +halfD, -halfW, +halfW, yPlinthTop, yCapBot, cShaft, true, true);
+    buf.pushOrientedBox(ux, uz, tx, tz, nx, nz, -halfD - 0.0022, +halfD + 0.0022, -halfW - 0.0025, +halfW + 0.0025, yCapBot, yTopFlush, cCap, false, true);
+  } else {
+    const wOut = w * 0.50;
+    const wIn = w * 0.35;
+    const halfD = d * 0.50;
+    const yPortalSpring = Math.max(yPlinthTop + 0.012, yCapBot - Math.min(0.022, h * 0.30));
+
+    for (const s of [-1, 1]) {
+      const wa = s < 0 ? -wOut : wIn;
+      const wb = s < 0 ? -wIn : wOut;
+      buf.pushOrientedBox(ux, uz, tx, tz, nx, nz, -halfD - 0.003, +halfD + 0.003, wa - 0.0025, wb + 0.0025, p.yBot, yPlinthTop, cBase, true, false);
+      buf.pushOrientedBox(ux, uz, tx, tz, nx, nz, -halfD, +halfD, wa, wb, yPlinthTop, yCapBot, cShaft, true, true);
+    }
+
+    const PORTAL_SEGS = 6;
+    const archRise = Math.max(0.003, (yCapBot - 0.002) - yPortalSpring);
+    const pt = (dOff, wOff, yVal) => [ux + tx * dOff + nx * wOff, yVal, uz + tz * dOff + nz * wOff];
+    for (let i = 0; i < PORTAL_SEGS; i++) {
+      const th0 = Math.PI * (1 - i / PORTAL_SEGS);
+      const th1 = Math.PI * (1 - (i + 1) / PORTAL_SEGS);
+      const x0 = Math.cos(th0) * wIn;
+      const x1 = Math.cos(th1) * wIn;
+      const y0 = yPortalSpring + Math.sin(th0) * archRise;
+      const y1 = yPortalSpring + Math.sin(th1) * archRise;
+
+      buf.pushQuad(pt(+halfD, x0, y0), pt(+halfD, x1, y1), pt(+halfD, x1, yCapBot), pt(+halfD, x0, yCapBot), tx, 0, tz, cShaft.r, cShaft.g, cShaft.b);
+      buf.pushQuad(pt(-halfD, x1, y1), pt(-halfD, x0, y0), pt(-halfD, x0, yCapBot), pt(-halfD, x1, yCapBot), -tx, 0, -tz, cShaft.r, cShaft.g, cShaft.b);
+
+      const midTh = 0.5 * (th0 + th1);
+      buf.pushQuad(pt(-halfD, x0, y0), pt(+halfD, x0, y0), pt(+halfD, x1, y1), pt(-halfD, x1, y1), -nx * Math.cos(midTh), -Math.sin(midTh), -nz * Math.cos(midTh), cArch.r * 0.94, cArch.g * 0.94, cArch.b * 0.94);
+    }
+
+    buf.pushOrientedBox(ux, uz, tx, tz, nx, nz, -halfD - 0.0022, +halfD + 0.0022, -wOut - 0.0025, +wOut + 0.0025, yCapBot, yTopFlush, cCap, false, true);
+  }
+}
+
+function emitPierToPierCrescentArchSpanFast(buf, P0, P1, cArch, cSoffit, isBoxClearOfTracksFn, roadIndex) {
+  const dxCenter = P1.ux - P0.ux;
+  const dzCenter = P1.uz - P0.uz;
+  const chordU = Math.hypot(dxCenter, dzCenter);
+  if (chordU < 0.065 || chordU > 0.78) return;
+
+  const dirX = dxCenter / chordU;
+  const dirZ = dzCenter / chordU;
+  const t0Sign = P0.tx * dirX + P0.tz * dirZ >= 0 ? 1 : -1;
+  const t1Sign = P1.tx * dirX + P1.tz * dirZ >= 0 ? 1 : -1;
+  const T0x = P0.tx * t0Sign, T0z = P0.tz * t0Sign;
+  const T1x = P1.tx * t1Sign, T1z = P1.tz * t1Sign;
+  if (T0x * dirX + T0z * dirZ < 0.35 || T1x * dirX + T1z * dirZ < 0.35) return;
+
+  const d0Half = (P0.d || 0.028) * 0.44;
+  const d1Half = (P1.d || 0.028) * 0.44;
+  const sx = P0.ux + T0x * d0Half;
+  const sz = P0.uz + T0z * d0Half;
+  const ex = P1.ux - T1x * d1Half;
+  const ez = P1.uz - T1z * d1Half;
+  const clearSpanU = Math.hypot(ex - sx, ez - sz);
+  if (clearSpanU < 0.032) return;
+
+  const h0 = Math.max(0.024, P0.yTop - P0.yBot);
+  const h1 = Math.max(0.024, P1.yTop - P1.yBot);
+  const hMin = Math.min(h0, h1);
+
+  const crescentProfile = v => {
+    const u = 2.0 * v - 1.0;
+    return 0.56 * Math.sqrt(Math.max(0, 1.0 - u * u)) + 0.44 * Math.sin(Math.PI * v);
+  };
+
+  const mScale = clearSpanU;
+  const evalCurve = v => {
+    const v2 = v * v, v3 = v2 * v;
+    const h00 = 2 * v3 - 3 * v2 + 1, h10 = v3 - 2 * v2 + v;
+    const h01 = -2 * v3 + 3 * v2, h11 = v3 - v2;
+    const cx = h00 * sx + h10 * (T0x * mScale) + h01 * ex + h11 * (T1x * mScale);
+    const cz = h00 * sz + h10 * (T0z * mScale) + h01 * ez + h11 * (T1z * mScale);
+    const dh00 = 6 * v2 - 6 * v, dh10 = 3 * v2 - 4 * v + 1;
+    const dh01 = -6 * v2 + 6 * v, dh11 = 3 * v2 - 2 * v;
+    let tx = dh00 * sx + dh10 * (T0x * mScale) + dh01 * ex + dh11 * (T1x * mScale);
+    let tz = dh00 * sz + dh10 * (T0z * mScale) + dh01 * ez + dh11 * (T1z * mScale);
+    const tl = Math.hypot(tx, tz) || 1;
+    tx /= tl; tz /= tl;
+    return { cx, cz, tx, tz, nx: -tz, nz: tx };
+  };
+
+  const maxDrop = Math.min(hMin * 0.64, clearSpanU * 0.42);
+  let ySpring0 = Math.max(P0.yBot + 0.011, P0.yTop - maxDrop);
+  let ySpring1 = Math.max(P1.yBot + 0.011, P1.yTop - maxDrop);
+  const crownWaist = Math.min(0.0076, hMin * 0.13);
+
+  if (roadIndex) {
+    const maxRoadY = roadIndex.maxRoadYUnderSegment(sx, sz, ex, ez, 0.035);
+    if (Number.isFinite(maxRoadY) && maxRoadY > -Infinity) {
+      const minSp = maxRoadY + 0.014;
+      if (ySpring0 < minSp) ySpring0 = Math.min(P0.yTop - 0.010, minSp);
+      if (ySpring1 < minSp) ySpring1 = Math.min(P1.yTop - 0.010, minSp);
+    }
+  }
+
+  const evalArchY = (v, sp0, sp1) => {
+    const yTopHere = P0.yTop * (1 - v) + P1.yTop * v;
+    const yCrown = 0.5 * (P0.yTop + P1.yTop) - crownWaist;
+    const baseSp = sp0 * (1 - v) + sp1 * v;
+    const rise = Math.max(0.004, yCrown - 0.5 * (sp0 + sp1));
+    return Math.min(yTopHere - 0.0032, baseSp + rise * crescentProfile(v));
+  };
+
+  const skipId = P0.lineId || P1.lineId || null;
+  if (isBoxClearOfTracksFn) {
+    let clear = false;
+    for (let liftStep = 0; liftStep <= 5; liftStep++) {
+      const candSp0 = Math.min(P0.yTop - 0.009, ySpring0 + liftStep * 0.010);
+      const candSp1 = Math.min(P1.yTop - 0.009, ySpring1 + liftStep * 0.010);
+      let ok = true;
+      for (const tv of [0.10, 0.24, 0.38, 0.50, 0.62, 0.76, 0.90]) {
+        const f = evalCurve(tv);
+        const wHere = (P0.w * (1 - tv) + P1.w * tv) * 0.37;
+        if (!isBoxClearOfTracksFn(f.cx, f.cz, wHere + 0.016, evalArchY(tv, candSp0, candSp1) - 0.012, P0.yTop * (1 - tv) + P1.yTop * tv + 0.002, skipId)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        ySpring0 = candSp0;
+        ySpring1 = candSp1;
+        clear = true;
+        break;
+      }
+    }
+    if (!clear) return;
+  }
+
+  const dualPortalRibs = Boolean(P0.straddleRoad && P1.straddleRoad);
+  const N_SEGS = 8;
+  const rings = new Array(N_SEGS + 1);
+  for (let k = 0; k <= N_SEGS; k++) {
+    const v = k / N_SEGS;
+    const f = evalCurve(v);
+    rings[k] = {
+      ...f,
+      wFull: (P0.w || 0.10) * (1 - v) + (P1.w || 0.10) * v,
+      yTop: P0.yTop * (1 - v) + P1.yTop * v + 0.0016,
+      yArch: evalArchY(v, ySpring0, ySpring1)
+    };
+  }
+
+  const ribBands = dualPortalRibs ? [[-0.48, -0.35], [+0.35, +0.48]] : [[-0.36, +0.36]];
+  for (let bi = 0; bi < ribBands.length; bi++) {
+    const [fL, fR] = ribBands[bi];
+    for (let k = 0; k < N_SEGS; k++) {
+      const A = rings[k], B = rings[k + 1];
+      const wAL = A.wFull * fL, wAR = A.wFull * fR;
+      const wBL = B.wFull * fL, wBR = B.wFull * fR;
+
+      const aBotL = [A.cx + A.nx * wAL, A.yArch, A.cz + A.nz * wAL];
+      const aTopL = [A.cx + A.nx * wAL, A.yTop,  A.cz + A.nz * wAL];
+      const bBotL = [B.cx + B.nx * wBL, B.yArch, B.cz + B.nz * wBL];
+      const bTopL = [B.cx + B.nx * wBL, B.yTop,  B.cz + B.nz * wBL];
+
+      const aBotR = [A.cx + A.nx * wAR, A.yArch, A.cz + A.nz * wAR];
+      const aTopR = [A.cx + A.nx * wAR, A.yTop,  A.cz + A.nz * wAR];
+      const bBotR = [B.cx + B.nx * wBR, B.yArch, B.cz + B.nz * wBR];
+      const bTopR = [B.cx + B.nx * wBR, B.yTop,  B.cz + B.nz * wBR];
+
+      const avgNx = (A.nx + B.nx) * 0.5, avgNz = (A.nz + B.nz) * 0.5;
+      buf.pushQuad(aBotL, bBotL, bTopL, aTopL, -avgNx, 0, -avgNz, cArch.r, cArch.g, cArch.b);
+      buf.pushQuad(aTopR, bTopR, bBotR, aBotR, +avgNx, 0, +avgNz, cArch.r, cArch.g, cArch.b);
+
+      const ds = Math.max(1e-5, Math.hypot(B.cx - A.cx, B.cz - A.cz));
+      const dy = B.yArch - A.yArch;
+      const avgTx = (A.tx + B.tx) * 0.5, avgTz = (A.tz + B.tz) * 0.5;
+      buf.pushQuad(aBotL, aBotR, bBotR, bBotL, avgTx * dy, -ds, avgTz * dy, cSoffit.r, cSoffit.g, cSoffit.b);
+    }
+  }
+}
+
+export function buildPierToPierArchedViaductMesh(
+  pierChains = [],
+  singlePiers = [],
+  {
+    isBoxClearOfTracksFn = null,
+    roadIndex = null,
+    tintHex = 0xffffff
+  } = {}
+) {
+  const buf = new FastTriBuffer(65536);
+
+  const cBase = new THREE.Color(0xcfd6dd);
+  const cShaft = new THREE.Color(0xe6ebf0);
+  const cArch = new THREE.Color(0xdbe1e7);
+  const cSoffit = new THREE.Color(0xc9d0d8);
+  const cCap = new THREE.Color(0xedf1f5);
+
+  for (let ci = 0; ci < pierChains.length; ci++) {
+    const rawChain = pierChains[ci];
+    if (!rawChain || rawChain.length === 0) continue;
+    const isClosed = Boolean(rawChain.isClosedLoop);
+    const chain = rawChain.map(ensurePierFrame);
+
+    for (let i = 0; i < chain.length; i++) {
+      emitSingleVerticalPierFast(buf, chain[i], cBase, cShaft, cArch, cCap);
+    }
+    for (let i = 0; i < chain.length - 1; i++) {
+      emitPierToPierCrescentArchSpanFast(buf, chain[i], chain[i + 1], cArch, cSoffit, isBoxClearOfTracksFn, roadIndex);
+    }
+    if (isClosed && chain.length >= 3) {
+      emitPierToPierCrescentArchSpanFast(buf, chain[chain.length - 1], chain[0], cArch, cSoffit, isBoxClearOfTracksFn, roadIndex);
+    }
+  }
+
+  for (let si = 0; si < singlePiers.length; si++) {
+    emitSingleVerticalPierFast(buf, ensurePierFrame(singlePiers[si]), cBase, cShaft, cArch, cCap);
+  }
+
+  const geo = buf.toGeometry();
+  if (!geo) return null;
+
   const mat = new THREE.MeshLambertMaterial({
     color: tintHex,
     vertexColors: true
   });
-  const inst = new THREE.InstancedMesh(geo, mat, pierSpecs.length);
-  const dummy = new THREE.Object3D();
-  for (let i = 0; i < pierSpecs.length; i++) {
-    const p = pierSpecs[i];
-    const h = Math.max(0.032, p.yTop - p.yBot);
-    dummy.position.set(p.ux, p.yBot, p.uz);
-    dummy.rotation.set(0, p.angle, 0);
-    dummy.scale.set(p.w, h, p.d);
-    dummy.updateMatrix();
-    inst.setMatrixAt(i, dummy.matrix);
-  }
-  inst.instanceMatrix.needsUpdate = true;
-  inst.computeBoundingSphere();
-  return inst;
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.renderOrder = 11;
+  return mesh;
+}
+
+export function buildInstancedArchedPiers(pierSpecs, tintHex = 0xffffff) {
+  return buildPierToPierArchedViaductMesh([], pierSpecs, { tintHex });
 }
 
 // ============================================================================
-// 2. ROAD CLEARANCE SPATIAL INDEX & ROAD-AWARE ARCHED PIER SOLVER
+// 2. ROAD CLEARANCE SPATIAL INDEX & STATION-SHED-SAFE PIER SOLVER
 // ============================================================================
 
 export class RoadClearanceIndex {
@@ -317,10 +499,6 @@ export class RoadClearanceIndex {
     }
   }
 
-  /**
-   * Returns true if a circular pier column leg at `(ux, uz)` with radius `legRadU` and vertical span `[yBot..yTop]`
-   * does NOT block any road carriageway below `yTop`.
-   */
   isColumnClearOfRoads(ux, uz, legRadU, yBot, yTop) {
     const pad = legRadU + 0.02;
     const c0 = Math.floor((ux - pad) / ROAD_GRID_CELL_U);
@@ -336,8 +514,6 @@ export class RoadClearanceIndex {
           const hit = pointToSegDist2D(ux, uz, s.ax, s.az, s.bx, s.bz);
           if (hit.dist < s.halfW + legRadU + 0.004) {
             const roadY = s.yA + (s.yB - s.yA) * hit.t;
-            // Block pier legs, catenary masts, signal posts & switch motors whose vertical span intersects the road carriageway,
-            // while allowing overhead catenary crossbeams/wires (yBot > roadY + 0.024) and viaduct-top masts (yBot > roadY + 0.024)!
             if (yBot <= roadY + 0.024 && yTop >= roadY - 0.004) {
               return false;
             }
@@ -348,12 +524,35 @@ export class RoadClearanceIndex {
     return true;
   }
 
+  maxRoadYUnderSegment(ax, az, bx, bz, padU = 0.03) {
+    const c0 = Math.floor((Math.min(ax, bx) - padU) / ROAD_GRID_CELL_U);
+    const c1 = Math.floor((Math.max(ax, bx) + padU) / ROAD_GRID_CELL_U);
+    const r0 = Math.floor((Math.min(az, bz) - padU) / ROAD_GRID_CELL_U);
+    const r1 = Math.floor((Math.max(az, bz) + padU) / ROAD_GRID_CELL_U);
+    let maxY = -Infinity;
+    for (let r = r0; r <= r1; r++) {
+      for (let c = c0; c <= c1; c++) {
+        const bkt = this.grid.get(packGridKey(c, r));
+        if (!bkt) continue;
+        for (let i = 0; i < bkt.length; i++) {
+          const s = bkt[i];
+          const ix = segIntersect2D(ax, az, bx, bz, s.ax, s.az, s.bx, s.bz);
+          if (ix) {
+            const ry = s.yA + (s.yB - s.yA) * ix.u;
+            if (ry > maxY) maxY = ry;
+          }
+        }
+      }
+    }
+    return maxY;
+  }
+
   /**
-   * Resolves an arched portal pier candidate `{ ux, uz, yTop, yBot, tx, tz, baseW, d, lineId }` so that:
-   * 1) Both outer column legs (`+-0.415 * w`) are 100% clear of all road carriageways (either as-is, by widening
-   *    the arch span `w` so the central 3D arch opening straddles cleanly over a sub-viaduct road, or by nudging
-   *    the pier station `+-5..16 m` along `(tx, tz)` off a cross-street!).
-   * 2) Both outer column legs AND the upper arch crossbeam clear all other railway tracks (`isBoxClearOfTracksFn`).
+   * Resolves a pier at `dCenterM` so that:
+   * - Prefer solid vertical pier (`wMul === 1.0`, `straddleRoad === false`) nudged cleanly off cross-streets;
+   * - Only widen into a twin-column street-straddling portal pier (`straddleRoad === true`) when a road runs
+   *   longitudinally underneath AND `!insideShed` (so zero pier ever pokes outside glass station shed walls!);
+   * - Strictly clears all roads AND all other railway kinematic envelopes (`isBoxClearOfTracksFn`).
    */
   resolveArchedPier({
     sampleAtDFn,
@@ -364,11 +563,13 @@ export class RoadClearanceIndex {
     d,
     lineId,
     isBoxClearOfTracksFn,
-    sampleTerrainYFn
+    sampleTerrainYFn,
+    isInsideStationShedFn = null,
+    worldScale = 0.01
   }) {
-    const dOffsets = [0, -5, +5, -10, +10, -15, +15];
-    const wMultipliers = [1.0, 1.22, 1.45, 1.72];
+    const dOffsets = [0, -4, +4, -8, +8, -12, +12];
 
+    // Pass 1: Try clean solid vertical pilaster pier (`straddleRoad = false`, `w = baseW * 0.94`) across small longitudinal nudges
     for (let oi = 0; oi < dOffsets.length; oi++) {
       const candD = dCenterM + dOffsets[oi];
       if (candD < dMinM || candD > dMaxM) continue;
@@ -376,33 +577,91 @@ export class RoadClearanceIndex {
       if (!frame) continue;
 
       const { ux, uz, yTop, tx, tz } = frame;
-      const nx = -tz;
-      const nz = tx;
-      const yBot = sampleTerrainYFn(ux, uz) - 0.045;
+      const nx = -tz, nz = tx;
+      const yBot = sampleTerrainYFn(ux, uz) - 0.042;
       const h = yTop - yBot;
-      if (h <= 0.030) continue;
+      if (h <= 0.024) continue;
+
+      const insideShed = isInsideStationShedFn ? Boolean(isInsideStationShedFn(ux / worldScale, uz / worldScale)) : false;
+      const w = Math.min(0.30, (frame.baseW || baseW) * (insideShed ? 0.88 : 0.94));
+      const halfSpan = w * 0.45;
+      const halfD = d * 0.52;
+
+      // Test center + left + right across the solid pier footprint against all road carriageways & other tracks
+      let roadClear = true;
+      for (const latF of [-0.85, -0.42, 0, +0.42, +0.85]) {
+        const px = ux + nx * (halfSpan * latF);
+        const pz = uz + nz * (halfSpan * latF);
+        const rad = Math.hypot(halfSpan * 0.24, halfD);
+        if (!this.isColumnClearOfRoads(px, pz, rad, yBot, yTop)) {
+          roadClear = false;
+          break;
+        }
+      }
+      if (!roadClear) continue;
+
+      if (isBoxClearOfTracksFn) {
+        let trackClear = true;
+        for (const latF of [-0.78, 0, +0.78]) {
+          const px = ux + nx * (halfSpan * latF);
+          const pz = uz + nz * (halfSpan * latF);
+          if (!isBoxClearOfTracksFn(px, pz, Math.hypot(halfSpan * 0.30, halfD) + 0.015, yBot, yTop + 0.010, lineId)) {
+            trackClear = false;
+            break;
+          }
+        }
+        if (!trackClear) continue;
+      }
+
+      return {
+        ux,
+        uz,
+        yTop,
+        yBot,
+        tx,
+        tz,
+        nx,
+        nz,
+        angle: Math.atan2(tx, tz),
+        w,
+        d,
+        straddleRoad: false,
+        distM: candD,
+        lineId
+      };
+    }
+
+    // Pass 2: Longitudinal road beneath viaduct (outside glass station sheds ONLY!) -> twin portal legs straddling road
+    const wMultipliers = [1.24, 1.46, 1.70];
+    for (let oi = 0; oi < dOffsets.length; oi++) {
+      const candD = dCenterM + dOffsets[oi];
+      if (candD < dMinM || candD > dMaxM) continue;
+      const frame = sampleAtDFn(candD);
+      if (!frame) continue;
+
+      const { ux, uz, yTop, tx, tz } = frame;
+      if (isInsideStationShedFn && isInsideStationShedFn(ux / worldScale, uz / worldScale)) continue;
+
+      const nx = -tz, nz = tx;
+      const yBot = sampleTerrainYFn(ux, uz) - 0.042;
+      const h = yTop - yBot;
+      if (h <= 0.045) continue;
 
       for (let wi = 0; wi < wMultipliers.length; wi++) {
-        const wMul = wMultipliers[wi];
-        if (wMul > 1.02 && h * 0.78 < 0.048) continue; // Only straddle-arch over a road when arch crown headroom >= 3.7m!
-        const w = Math.min(0.32, baseW * wMul);
-        const legOff = 0.415 * w;
-        const legRad = Math.hypot(0.088 * w, 0.52 * d);
-
+        const w = Math.min(0.32, (frame.baseW || baseW) * wMultipliers[wi]);
+        const legOff = 0.425 * w;
+        const legRad = Math.hypot(0.082 * w, 0.52 * d);
         const lx = ux - nx * legOff, lz = uz - nz * legOff;
         const rx = ux + nx * legOff, rz = uz + nz * legOff;
 
-        // 1. Check both column legs against all road carriageways
         if (!this.isColumnClearOfRoads(lx, lz, legRad, yBot, yTop)) continue;
         if (!this.isColumnClearOfRoads(rx, rz, legRad, yBot, yTop)) continue;
 
-        // 2. Check both column legs & upper arch spandrel against all railway kinematic envelopes
         if (isBoxClearOfTracksFn) {
-          if (!isBoxClearOfTracksFn(lx, lz, legRad + 0.016, yBot, yTop + 0.012, lineId)) continue;
-          if (!isBoxClearOfTracksFn(rx, rz, legRad + 0.016, yBot, yTop + 0.012, lineId)) continue;
-          // Upper arch vault & crosshead (`yBot + 0.55*h .. yTop`) spans across center `ux, uz`
-          const archLowY = yBot + h * 0.55;
-          if (!isBoxClearOfTracksFn(ux, uz, w * 0.36 + 0.014, archLowY, yTop + 0.012, lineId)) continue;
+          if (!isBoxClearOfTracksFn(lx, lz, legRad + 0.015, yBot, yTop + 0.010, lineId)) continue;
+          if (!isBoxClearOfTracksFn(rx, rz, legRad + 0.015, yBot, yTop + 0.010, lineId)) continue;
+          const portalLowY = yTop - Math.min(0.026, h * 0.34);
+          if (!isBoxClearOfTracksFn(ux, uz, w * 0.36 + 0.012, portalLowY, yTop + 0.010, lineId)) continue;
         }
 
         return {
@@ -410,38 +669,55 @@ export class RoadClearanceIndex {
           uz,
           yTop,
           yBot,
+          tx,
+          tz,
+          nx,
+          nz,
           angle: Math.atan2(tx, tz),
           w,
           d,
+          straddleRoad: true,
+          distM: candD,
           lineId
         };
       }
     }
+
     return null;
   }
 }
 
 /**
- * Generates evenly spaced (`~34–40 m` pitch) road-aware 3D Arched Portal Piers along any elevated span `[i0..i1]`.
+ * Samples an ordered chain of piers `[P_0, P_1, ..., P_m]` from end to end of an elevated viaduct span `[i0..i1]`,
+ * so `buildPierToPierArchedViaductMesh` connects every consecutive pair `(P_k, P_{k+1})` with a true
+ * concave crescent arch (`⌒ ⌒ ⌒`)!
  */
 export function sampleViaductSpanArchedPiers({
   stakes,
   i0,
   i1,
-  pitchM = 38,
+  pitchM = 30,
   evalFrameAtStakePairFn,
-  d,
+  d = 0.028,
   lineId,
   roadIndex,
   isBoxClearOfTracksFn,
   sampleTerrainYFn,
-  outPiers
+  isInsideStationShedFn = null,
+  worldScale = 0.01,
+  outPierChains = null,
+  outPiers = null
 }) {
-  if (!stakes || i1 <= i0) return;
+  if (!stakes || i1 <= i0) return null;
   const dStart = stakes[i0].distM ?? 0;
   const dEnd = stakes[i1].distM ?? dStart;
   const spanM = dEnd - dStart;
-  if (spanM < 18) return;
+  if (spanM < 14) return null;
+
+  const isClosedLoop =
+    i0 === 0 &&
+    i1 === stakes.length - 1 &&
+    Math.hypot(stakes[i0].x - stakes[i1].x, stakes[i0].z - stakes[i1].z) < 3.0;
 
   let cursor = i0;
   const sampleAtD = targetD => {
@@ -454,50 +730,79 @@ export function sampleViaductSpanArchedPiers({
     return evalFrameAtStakePairFn(sA, sB, t, targetD);
   };
 
-  const nBays = Math.max(2, Math.round(spanM / pitchM));
-  const actualPitch = spanM / nBays;
-  const endMargin = Math.min(10, actualPitch * 0.28);
+  const chain = [];
+  chain.isClosedLoop = isClosedLoop;
 
-  for (let k = 1; k < nBays; k++) {
-    const dCenter = dStart + k * actualPitch;
-    const f0 = sampleAtD(dCenter);
-    if (!f0) continue;
-    const resolved = roadIndex.resolveArchedPier({
-      sampleAtDFn: sampleAtD,
-      dCenterM: dCenter,
-      dMinM: dStart + endMargin,
-      dMaxM: dEnd - endMargin,
-      baseW: f0.baseW,
-      d,
-      lineId,
-      isBoxClearOfTracksFn,
-      sampleTerrainYFn
-    });
-    if (resolved) outPiers.push(resolved);
+  if (isClosedLoop) {
+    const nBays = Math.max(4, Math.round(spanM / pitchM));
+    const stepM = spanM / nBays;
+    for (let k = 0; k < nBays; k++) {
+      const dCenter = dStart + k * stepM;
+      const f0 = sampleAtD(dCenter);
+      if (!f0) continue;
+      const resolved = roadIndex.resolveArchedPier({
+        sampleAtDFn: sampleAtD,
+        dCenterM: dCenter,
+        dMinM: Math.max(dStart, dCenter - stepM * 0.36),
+        dMaxM: Math.min(dEnd, dCenter + stepM * 0.36),
+        baseW: f0.baseW,
+        d,
+        lineId,
+        isBoxClearOfTracksFn,
+        sampleTerrainYFn,
+        isInsideStationShedFn,
+        worldScale
+      });
+      if (resolved) chain.push(resolved);
+    }
+  } else {
+    const endInset = Math.min(4.5, spanM * 0.16);
+    const usableM = Math.max(6, spanM - 2 * endInset);
+    const nBays = Math.max(1, Math.round(usableM / pitchM));
+    const stepM = usableM / nBays;
+
+    for (let k = 0; k <= nBays; k++) {
+      const dCenter = dStart + endInset + k * stepM;
+      const f0 = sampleAtD(dCenter);
+      if (!f0) continue;
+      const prevD = chain.length > 0 ? chain[chain.length - 1].distM : dStart;
+      const resolved = roadIndex.resolveArchedPier({
+        sampleAtDFn: sampleAtD,
+        dCenterM: dCenter,
+        dMinM: Math.max(dStart + 1.5, prevD + 11, dCenter - stepM * 0.38),
+        dMaxM: Math.min(dEnd - 1.5, dCenter + stepM * 0.38),
+        baseW: f0.baseW,
+        d,
+        lineId,
+        isBoxClearOfTracksFn,
+        sampleTerrainYFn,
+        isInsideStationShedFn,
+        worldScale
+      });
+      if (resolved) chain.push(resolved);
+    }
   }
+
+  if (chain.length > 0) {
+    if (outPierChains) outPierChains.push(chain);
+    else if (outPiers) outPiers.push(...chain);
+  }
+  return chain;
 }
 
 // ============================================================================
-// 3. ROAD-RAIL CROSSING CLASSIFIER: AT-GRADE LEVEL CROSSINGS (`平交道 / 踏切`)
-//    & 3D ROAD OVERPASS BRIDGES (`公跨铁立交桥`)
+// 3. 100% CONNECTED, ZERO-CLIFF, ZERO-DEAD-END ROAD-RAIL CROSSING SOLVER
+//    (`平交道 / 踏切`, `铁跨公`, `隧道敞口路堑平桥 / 双端完整接地跨线桥`)
 // ============================================================================
 
-/**
- * Classifies all urban avenues & local streets against `trackClearGrid`:
- * - Clean Underpasses (`铁跨公`, `seg.isBridge` with girder soffit >= 2.3m above ground road): stays ground-draped.
- * - Same-Plane Level Crossings (`平交道 / 踏切`, `!seg.isBridge`, outside portal trenches, `railY - groundRoadY` in `[-0.012..+0.048]`):
- *   records exact level-crossing clusters so ground roads ramp flush to `railY - 0.00030` AND builds 3D Japanese
- *   crossing deck slabs, white stop lines, and black-yellow striped warning signals/gates!
- * - Grade-Separated Road Overpasses (`公跨铁立交桥`, cuttings, portal trenches, or low viaduct approach ramps):
- *   lifts connected road chains (`~145 m` smooth cosine vertical ramps) onto 3D concrete overpass box-girder bridges
- *   supported by 3D arched piers!
- */
 export function analyzeUrbanRoadRailCrossings({
   avenues = [],
   localStreets = [],
   trackClearGrid,
   sampleTerrainYFn,
   isTerrainCutOutFn,
+  isBoxClearOfTracksFn = null,
+  isNearAnyStationFn = null,
   worldScale = 0.01
 }) {
   const queryTrackHitsAlongSeg = (ax, az, bx, bz, roadHalfW) => {
@@ -530,6 +835,7 @@ export function analyzeUrbanRoadRailCrossings({
               railY,
               slopeU,
               isBridge: Boolean(ts.isBridge),
+              isTram: Boolean(ts.isTram),
               halfClearU: ts.halfClearU,
               lineId: ts.lineId,
               ttx: tdx / tLen,
@@ -543,7 +849,6 @@ export function analyzeUrbanRoadRailCrossings({
     return hits;
   };
 
-  // Build vertex adjacency over combined roads so overpass ramps propagate smoothly across connected street segments!
   const vertKey = (xM, zM) => `${Math.round(xM * 2)},${Math.round(zM * 2)}`;
 
   const processRoadClass = (segments, roadHalfW, yLift, isArterial) => {
@@ -559,154 +864,303 @@ export function analyzeUrbanRoadRailCrossings({
       }
     }
 
-    const segNeedsOverpass = new Float32Array(n).fill(-Infinity);
     const segUnderViaduct = new Uint8Array(n);
-    const segMaxRailY = new Float32Array(n).fill(-Infinity);
+    const segHasAnyTrack = new Uint8Array(n);
+    const segTrenchCross = new Uint8Array(n);
+    const segTrenchReqY = new Float32Array(n).fill(-Infinity);
     const rawLevelHits = [];
 
     for (let i = 0; i < n; i++) {
       const s = segments[i];
       const ax = s.x0 * worldScale, az = s.z0 * worldScale;
       const bx = s.x1 * worldScale, bz = s.z1 * worldScale;
+      const g0 = Math.max(0.005, sampleTerrainYFn(ax, az)) + yLift;
+      const g1 = Math.max(0.005, sampleTerrainYFn(bx, bz)) + yLift;
       const mx = (ax + bx) * 0.5, mz = (az + bz) * 0.5;
-      const midTerrY = Math.max(0.005, sampleTerrainYFn(mx, mz));
-      const midCut = isTerrainCutOutFn(mx, midTerrY + yLift, mz);
+      const gMid = Math.max(0.005, sampleTerrainYFn(mx, mz)) + yLift;
+
+      const cut0 = isTerrainCutOutFn(ax, g0, az);
+      const cutMid = isTerrainCutOutFn(mx, gMid, mz);
+      const cut1 = isTerrainCutOutFn(bx, g1, bz);
+      const anyCut = cut0 || cutMid || cut1;
 
       const hits = queryTrackHitsAlongSeg(ax, az, bx, bz, roadHalfW);
-      if (hits.length === 0 && !midCut) continue;
+      if (hits.length > 0) segHasAnyTrack[i] = 1;
+      if (hits.length === 0 && !anyCut) continue;
 
-      let mustOverpass = midCut;
       let hasViaductOverhead = false;
-      let maxNonBridgeRailY = -Infinity;
-      let maxAnyRailY = -Infinity;
+      let hasTrenchTrack = anyCut;
+      let hasBlockedLowObstacle = false;
+      let maxLowRailY = -Infinity;
+      const validAtGradeHits = [];
 
       for (let hi = 0; hi < hits.length; hi++) {
         const h = hits[hi];
-        if (h.railY > maxAnyRailY) maxAnyRailY = h.railY;
-        const gY = Math.max(0.005, sampleTerrainYFn(h.ux, h.uz)) + yLift;
-        const cutHere = isTerrainCutOutFn(h.ux, gY, h.uz);
-        const diff = h.railY - gY;
+        const gHere = Math.max(0.005, sampleTerrainYFn(h.ux, h.uz)) + yLift;
+        const cutHere = isTerrainCutOutFn(h.ux, gHere, h.uz);
+        const diff = h.railY - gHere;
+        const inStation = Boolean(isNearAnyStationFn && isNearAnyStationFn(h.ux, h.uz));
 
-        if (h.isBridge && diff >= 0.048) {
-          // Elevated railway viaduct passes cleanly overhead (`铁跨公`): never lift this street up into the viaduct!
+        if ((h.isBridge && diff >= 0.034) || diff >= 0.042) {
+          // Tier L1/L2 Railway Viaduct overhead (`铁跨公`): street & cars pass flat on Tier L0 ground underneath!
           hasViaductOverhead = true;
-        } else {
-          if (h.railY > maxNonBridgeRailY) maxNonBridgeRailY = h.railY;
-          if (cutHere || diff < -0.012) {
-            // Track is in an earthwork/portal cutting below ground road -> road bridges OVER cutting!
-            mustOverpass = true;
-          } else if (diff > 0.056) {
-            // High railway embankment too steep for level crossing -> road bridges OVER railway!
-            mustOverpass = true;
-          }
+        } else if (cutHere || diff < -0.015) {
+          if (h.railY > maxLowRailY) maxLowRailY = h.railY;
+          hasTrenchTrack = true;
+        } else if (!inStation && !h.isBridge && diff <= 0.0155) {
+          // True at-grade Tier-L0 ground railway strictly outside all station/platform zones -> Japanese Level Crossing (`平交道 / 踏切`)!
+          validAtGradeHits.push(h);
+        } else if (!h.isTram) {
+          // Never allow a road or level crossing through a ground-level concrete station platform or semi-elevated embankment!
+          hasBlockedLowObstacle = true;
         }
       }
 
-      if (hasViaductOverhead) {
+      if (hasViaductOverhead && !hasBlockedLowObstacle) {
         segUnderViaduct[i] = 1;
-        mustOverpass = false;
+        continue;
       }
-      if (maxAnyRailY > -Infinity) segMaxRailY[i] = maxAnyRailY;
 
-      if (mustOverpass) {
-        const refRailY = Number.isFinite(maxNonBridgeRailY) && maxNonBridgeRailY > -Infinity
-          ? maxNonBridgeRailY
-          : (midTerrY + 0.022);
-        // Clear 5.0m contact wire & 6.4m catenary portal beam cleanly (+0.098 u = +7.66m above railY!)
-        segNeedsOverpass[i] = Math.max(segNeedsOverpass[i], refRailY + 0.098);
-      } else {
-        // Group ground-track hits on this segment into clean At-Grade Level Crossings (`平交道 / 踏切`)
-        const groundHits = hits.filter(h => !h.isBridge);
-        if (groundHits.length > 0) {
-          rawLevelHits.push({ segIdx: i, seg: s, roadHalfW, yLift, isArterial, groundHits });
-        }
+      if (hasTrenchTrack && !hasBlockedLowObstacle) {
+        // Road crosses an L-1 tunnel portal cutting trench!
+        segTrenchCross[i] = 1;
+        // Required bridge roadway elevation to clear the recessed railway (+0.076 u = ~5.6m clear over rail)
+        const needY = Number.isFinite(maxLowRailY) && maxLowRailY > -Infinity
+          ? maxLowRailY + 0.076
+          : Math.max(g0, g1);
+        segTrenchReqY[i] = needY;
+      } else if (hasBlockedLowObstacle) {
+        segHasAnyTrack[i] = 2;
+      } else if (validAtGradeHits.length > 0) {
+        rawLevelHits.push({ segIdx: i, seg: s, roadHalfW, yLift, isArterial, groundHits: validAtGradeHits });
       }
     }
 
-    // Propagate overpass elevation smoothly outward across connected vertices (stopping strictly before any railway underpass or other track!)
-    const vertLiftY = new Map();
-    const rampLenM = isArterial ? 145 : 110;
-    const elevatedSegSet = new Set();
+    const girderThick = isArterial ? 0.016 : 0.013;
+    const parapetH = isArterial ? 0.010 : 0.008;
+    const isSpanClearOfTracks = (s, y0, y1) => {
+      if (!isBoxClearOfTracksFn) return true;
+      const ax = s.x0 * worldScale, az = s.z0 * worldScale;
+      const bx = s.x1 * worldScale, bz = s.z1 * worldScale;
+      const lenM = Math.hypot(s.x1 - s.x0, s.z1 - s.z0);
+      const subs = Math.max(1, Math.min(12, Math.ceil(lenM / 10)));
+      for (let k = 0; k < subs; k++) {
+        const tm = (k + 0.5) / subs;
+        const px = ax + (bx - ax) * tm;
+        const pz = az + (bz - az) * tm;
+        const py = y0 + (y1 - y0) * tm;
+        if (!isBoxClearOfTracksFn(px, pz, roadHalfW + 0.015, py - girderThick - 0.003, py + parapetH + 0.003)) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const overpassMap = new Map(); // segIdx -> { seg, y0, y1, g0, g1, roadHalfW, isArterial, chainId }
+    const omittedTrenchSegs = new Set();
+    let nextChainId = 1;
+    const targetRampM = isArterial ? 105 : 85;
 
     for (let seedIdx = 0; seedIdx < n; seedIdx++) {
-      const reqY = segNeedsOverpass[seedIdx];
-      if (reqY <= -Infinity) continue;
-
+      if (!segTrenchCross[seedIdx] || overpassMap.has(seedIdx)) continue;
       const seed = segments[seedIdx];
-      elevatedSegSet.add(seedIdx);
-      const q = [];
-      for (const [vx, vz] of [[seed.x0, seed.z0], [seed.x1, seed.z1]]) {
-        const vk = vertKey(vx, vz);
-        if ((vertLiftY.get(vk) ?? -Infinity) < reqY) vertLiftY.set(vk, reqY);
-        q.push({ x: vx, z: vz, distM: 0 });
-      }
+      const g0 = Math.max(0.005, sampleTerrainYFn(seed.x0 * worldScale, seed.z0 * worldScale)) + yLift;
+      const g1 = Math.max(0.005, sampleTerrainYFn(seed.x1 * worldScale, seed.z1 * worldScale)) + yLift;
+      const reqY = segTrenchReqY[seedIdx];
 
-      const visitedV = new Map();
-      while (q.length > 0) {
-        const cur = q.shift();
-        const ck = vertKey(cur.x, cur.z);
-        if ((visitedV.get(ck) ?? Infinity) <= cur.distM) continue;
-        visitedV.set(ck, cur.distM);
-
-        const inc = adj.get(ck) || [];
-        for (let ii = 0; ii < inc.length; ii++) {
-          const ei = inc[ii];
-          // Never propagate a sloping overpass ramp onto a segment passing under a railway viaduct or across another track!
-          if (ei !== seedIdx && (segUnderViaduct[ei] || (segMaxRailY[ei] > -Infinity && segNeedsOverpass[ei] <= -Infinity))) {
-            continue;
-          }
-          const es = segments[ei];
-          const at0 = Math.hypot(es.x0 - cur.x, es.z0 - cur.z) < 1.5;
-          const nxM = at0 ? es.x1 : es.x0;
-          const nzM = at0 ? es.z1 : es.z0;
-          const stepM = Math.hypot(nxM - cur.x, nzM - cur.z);
-          const nextDist = cur.distM + stepM;
-          if (cur.distM < rampLenM) {
-            elevatedSegSet.add(ei);
-          }
-          if (nextDist < rampLenM) {
-            const u = nextDist / rampLenM;
-            const gNext = Math.max(0.005, sampleTerrainYFn(nxM * worldScale, nzM * worldScale)) + yLift;
-            const rampFactor = 0.5 * (1 + Math.cos(Math.PI * u));
-            const targetY = gNext + Math.max(0, reqY - gNext) * rampFactor;
-            const nk = vertKey(nxM, nzM);
-            if (targetY > (vertLiftY.get(nk) ?? -Infinity)) {
-              vertLiftY.set(nk, targetY);
-            }
-            q.push({ x: nxM, z: nzM, distM: nextDist });
+      // Case 1: Deep L-1 cutting trench (`reqY <= min(g0, g1) + 0.002`):
+      // ONLY emit a flat trench bridge if the terrain underneath is ACTUALLY excavated by a portal cutting trench!
+      // If the track is simply an underground subway/tunnel bore deep beneath intact ground (`!hasActualCut`),
+      // leave it as a normal ground street so no fake bridge parapets or color seam appear on flat streets!
+      if (reqY <= Math.min(g0, g1) + 0.002) {
+        let hasActualCut = false;
+        const segLenM = Math.hypot(seed.x1 - seed.x0, seed.z1 - seed.z0);
+        const cSteps = Math.max(2, Math.ceil(segLenM / 5));
+        for (let ck = 1; ck < cSteps; ck++) {
+          const ct = ck / cSteps;
+          const cx = (seed.x0 + (seed.x1 - seed.x0) * ct) * worldScale;
+          const cz = (seed.z0 + (seed.z1 - seed.z0) * ct) * worldScale;
+          const cg = Math.max(0.005, sampleTerrainYFn(cx, cz)) + yLift;
+          if (isTerrainCutOutFn(cx, cg, cz)) {
+            hasActualCut = true;
+            break;
           }
         }
+        if (!hasActualCut) {
+          continue; // Intact surface over deep tunnel: render as regular ground road!
+        }
+        if (
+          !isTerrainCutOutFn(seed.x0 * worldScale, g0, seed.z0 * worldScale) &&
+          !isTerrainCutOutFn(seed.x1 * worldScale, g1, seed.z1 * worldScale) &&
+          isSpanClearOfTracks(seed, g0, g1)
+        ) {
+          overpassMap.set(seedIdx, {
+            seg: seed,
+            y0: g0,
+            y1: g1,
+            g0,
+            g1,
+            roadHalfW,
+            isArterial,
+            chainId: nextChainId++
+          });
+          continue;
+        }
+      }
+
+      // Case 2: Shallow trench mouth -> Must form a strict two-sided degree-2 ramp chain touching exact L0 ground at both outer ends!
+      const traceRampSide = (startX, startZ, prevX, prevZ) => {
+        const steps = [];
+        let curX = startX, curZ = startZ;
+        let pX = prevX, pZ = prevZ;
+        let cumM = 0;
+
+        while (cumM < targetRampM) {
+          const ck = vertKey(curX, curZ);
+          const inc = adj.get(ck) || [];
+          // Interior lifted vertex MUST have degree === 2 so zero side street suffers a vertical cliff tear!
+          if (inc.length !== 2) return null;
+
+          let nextEi = -1;
+          for (let k = 0; k < inc.length; k++) {
+            const cand = inc[k];
+            if (cand === seedIdx || steps.some(st => st.ei === cand)) continue;
+            nextEi = cand;
+          }
+          if (nextEi < 0) return null;
+          if (overpassMap.has(nextEi) || segUnderViaduct[nextEi] || (segHasAnyTrack[nextEi] && !segTrenchCross[nextEi])) {
+            return null;
+          }
+
+          const es = segments[nextEi];
+          const from0 = Math.hypot(es.x0 - curX, es.z0 - curZ) < 1.5;
+          const nxM = from0 ? es.x1 : es.x0;
+          const nzM = from0 ? es.z1 : es.z0;
+
+          // Avoid sharp U-turn hairpins on overpass ramps
+          const dxIn = curX - pX, dzIn = curZ - pZ;
+          const dxOut = nxM - curX, dzOut = nzM - curZ;
+          const lIn = Math.hypot(dxIn, dzIn) || 1;
+          const lOut = Math.hypot(dxOut, dzOut) || 1;
+          if ((dxIn * dxOut + dzIn * dzOut) / (lIn * lOut) < 0.25) return null;
+
+          const segM = lOut;
+          steps.push({ ei: nextEi, from0, d0: cumM, d1: cumM + segM });
+          cumM += segM;
+          pX = curX; pZ = curZ;
+          curX = nxM; curZ = nzM;
+        }
+
+        // Verify outer touchdown vertex is outside any portal trench cutout
+        const gEnd = Math.max(0.005, sampleTerrainYFn(curX * worldScale, curZ * worldScale)) + yLift;
+        if (isTerrainCutOutFn(curX * worldScale, gEnd, curZ * worldScale)) return null;
+        return { steps, totalM: cumM };
+      };
+
+      const sideA = traceRampSide(seed.x0, seed.z0, seed.x1, seed.z1);
+      const sideB = traceRampSide(seed.x1, seed.z1, seed.x0, seed.z0);
+
+      if (!sideA || !sideB) {
+        omittedTrenchSegs.add(seedIdx);
+        continue;
+      }
+
+      const plateauY = Math.max(reqY, g0 + 0.012, g1 + 0.012);
+      const candEntries = [];
+      const evalRampY = (xM, zM, distM, maxM) => {
+        const g = Math.max(0.005, sampleTerrainYFn(xM * worldScale, zM * worldScale)) + yLift;
+        if (distM >= maxM - 1e-4) return g; // Exact 0.000 lift touchdown at outer ramp endpoint!
+        const u = Math.max(0, Math.min(1, distM / maxM));
+        const w = 0.5 * (1 + Math.cos(Math.PI * u));
+        return g + Math.max(0, plateauY - g) * w;
+      };
+
+      // Assemble ordered chain from SideA outer touchdown -> seed -> SideB outer touchdown
+      const cid = nextChainId++;
+      for (let k = sideA.steps.length - 1; k >= 0; k--) {
+        const st = sideA.steps[k];
+        const es = segments[st.ei];
+        const gA0 = Math.max(0.005, sampleTerrainYFn(es.x0 * worldScale, es.z0 * worldScale)) + yLift;
+        const gA1 = Math.max(0.005, sampleTerrainYFn(es.x1 * worldScale, es.z1 * worldScale)) + yLift;
+        const yNear = evalRampY(st.from0 ? es.x0 : es.x1, st.from0 ? es.z0 : es.z1, st.d0, sideA.totalM);
+        const yFar = evalRampY(st.from0 ? es.x1 : es.x0, st.from0 ? es.z1 : es.z0, st.d1, sideA.totalM);
+        candEntries.push({
+          ei: st.ei,
+          ov: {
+            seg: es,
+            y0: st.from0 ? yNear : yFar,
+            y1: st.from0 ? yFar : yNear,
+            g0: gA0,
+            g1: gA1,
+            roadHalfW,
+            isArterial,
+            chainId: cid
+          }
+        });
+      }
+      candEntries.push({
+        ei: seedIdx,
+        ov: { seg: seed, y0: plateauY, y1: plateauY, g0, g1, roadHalfW, isArterial, chainId: cid }
+      });
+      for (let k = 0; k < sideB.steps.length; k++) {
+        const st = sideB.steps[k];
+        const es = segments[st.ei];
+        const gB0 = Math.max(0.005, sampleTerrainYFn(es.x0 * worldScale, es.z0 * worldScale)) + yLift;
+        const gB1 = Math.max(0.005, sampleTerrainYFn(es.x1 * worldScale, es.z1 * worldScale)) + yLift;
+        const yNear = evalRampY(st.from0 ? es.x0 : es.x1, st.from0 ? es.z0 : es.z1, st.d0, sideB.totalM);
+        const yFar = evalRampY(st.from0 ? es.x1 : es.x0, st.from0 ? es.z1 : es.z0, st.d1, sideB.totalM);
+        candEntries.push({
+          ei: st.ei,
+          ov: {
+            seg: es,
+            y0: st.from0 ? yNear : yFar,
+            y1: st.from0 ? yFar : yNear,
+            g0: gB0,
+            g1: gB1,
+            roadHalfW,
+            isArterial,
+            chainId: cid
+          }
+        });
+      }
+
+      // Verify 100% of sub-quads across the entire bridge chain clear all railway envelopes (zero mid-air culling!)
+      let allClear = true;
+      for (let k = 0; k < candEntries.length; k++) {
+        const { ov } = candEntries[k];
+        if (!isSpanClearOfTracks(ov.seg, ov.y0, ov.y1)) {
+          allClear = false;
+          break;
+        }
+      }
+      if (allClear) {
+        for (let k = 0; k < candEntries.length; k++) {
+          overpassMap.set(candEntries[k].ei, candEntries[k].ov);
+        }
+      } else {
+        omittedTrenchSegs.add(seedIdx);
       }
     }
 
-    // Partition segments into groundSegments (with level crossings!) vs overpassSegments (3D bridges!)
+    for (let i = 0; i < n; i++) {
+      if (segHasAnyTrack[i] === 2) omittedTrenchSegs.add(i);
+    }
+
     const groundSegments = [];
     const overpassSegments = [];
     for (let i = 0; i < n; i++) {
-      const s = segments[i];
-      if (elevatedSegSet.has(i) && !segUnderViaduct[i]) {
-        const k0 = vertKey(s.x0, s.z0);
-        const k1 = vertKey(s.x1, s.z1);
-        const g0 = Math.max(0.005, sampleTerrainYFn(s.x0 * worldScale, s.z0 * worldScale)) + yLift;
-        const g1 = Math.max(0.005, sampleTerrainYFn(s.x1 * worldScale, s.z1 * worldScale)) + yLift;
-        let y0 = Math.max(g0, vertLiftY.get(k0) ?? g0);
-        let y1 = Math.max(g1, vertLiftY.get(k1) ?? g1);
-        // Guarantee full +0.098 u clearance across the entire track-crossing span itself!
-        if (segNeedsOverpass[i] > -Infinity) {
-          y0 = Math.max(y0, segNeedsOverpass[i]);
-          y1 = Math.max(y1, segNeedsOverpass[i]);
-        }
-        overpassSegments.push({ seg: s, y0, y1, g0, g1, roadHalfW, isArterial });
-      } else {
-        groundSegments.push(s);
+      if (overpassMap.has(i)) {
+        overpassSegments.push(overpassMap.get(i));
+      } else if (!omittedTrenchSegs.has(i)) {
+        groundSegments.push(segments[i]);
       }
     }
 
-    // Finalize deduplicated At-Grade Level Crossings (`平交道 / 踏切`) on non-elevated ground segments
+    // Finalize deduplicated At-Grade Level Crossings (`平交道 / 踏切`) on ground segments
     const crossings = [];
     for (let li = 0; li < rawLevelHits.length; li++) {
       const item = rawLevelHits[li];
-      if (elevatedSegSet.has(item.segIdx)) continue;
+      if (overpassMap.has(item.segIdx) || omittedTrenchSegs.has(item.segIdx)) continue;
       const s = item.seg;
       const ax = s.x0 * worldScale, az = s.z0 * worldScale;
       const bx = s.x1 * worldScale, bz = s.z1 * worldScale;
@@ -714,7 +1168,6 @@ export function analyzeUrbanRoadRailCrossings({
       const rLen = Math.hypot(rdx, rdz) || 1e-5;
       const rux = rdx / rLen, ruz = rdz / rLen;
 
-      // Cluster hits along this segment within 26 m (0.26 u) into one unified multi-track level crossing!
       let cluster = [item.groundHits[0]];
       const flushCluster = cl => {
         let sumX = 0, sumZ = 0, maxRY = -Infinity;
@@ -727,10 +1180,9 @@ export function analyzeUrbanRoadRailCrossings({
           if (p < minProj) minProj = p;
           if (p > maxProj) maxProj = p;
         }
-        // Reject near-parallel tangential grazes (< 24 deg between road and track)
         const refH = cl[0];
         const crossSin = Math.abs(rux * refH.ttz - ruz * refH.ttx);
-        if (crossSin < 0.38) return;
+        if (crossSin < 0.36) return;
 
         const flatHalfU = Math.max(0.024, Math.max(Math.abs(minProj), Math.abs(maxProj)) + 0.020 / Math.max(0.5, crossSin));
         crossings.push({
@@ -742,7 +1194,7 @@ export function analyzeUrbanRoadRailCrossings({
           rnz: rux,
           ttx: refH.ttx,
           ttz: refH.ttz,
-          deckY: maxRY - 0.00028, // Flush with steel rail head top, 1.3mm above gravel ballast crown!
+          deckY: maxRY - 0.00028,
           railY: maxRY,
           roadHalfW,
           isArterial,
@@ -771,7 +1223,6 @@ export function analyzeUrbanRoadRailCrossings({
   const aveRes = processRoadClass(avenues, 0.044, 0.024, true);
   const locRes = processRoadClass(localStreets, 0.026, 0.018, false);
 
-  // Deduplicate crossings within 9m (e.g. split road vertex right on a track)
   const allCrossings = [];
   const crossCellU = 0.5;
   const crossGrid = new Map();
@@ -810,10 +1261,6 @@ export function analyzeUrbanRoadRailCrossings({
     }
   }
 
-  /**
-   * Evaluates exact ground-road elevation at `(ux, uz)` with smooth cosine level-crossing ramps (`平交道坡道`)
-   * up to `deckY = railY - 0.00028` so roads NEVER dive underneath gravel ballast or float above steel rails!
-   */
   const evalGroundRoadY = (ux, uz, yLift, liftScale = 1.0) => {
     const baseY = Math.max(0.005, sampleTerrainYFn(ux, uz)) + yLift;
     const bkt = crossGrid.get(packGridKey(Math.floor(ux / crossCellU), Math.floor(uz / crossCellU)));
@@ -889,43 +1336,48 @@ export function analyzeUrbanRoadRailCrossings({
 }
 
 // ============================================================================
-// 4. 3D ROAD OVERPASS BRIDGE DECKS, PARAPETS & ARCHED PIERS (`公跨铁立交桥`)
+// 4. 3D ROAD OVERPASS BRIDGE DECKS, ABUTMENTS & PIER-TO-PIER CRESCENT ARCHES
 // ============================================================================
 
-/**
- * Builds merged 3D Concrete Overpass Bridge Box-Girders, Asphalt Roadways, Curbs & Concrete Side Parapets
- * for elevated urban road overpasses (`overpassSegments`) and elevated national highway bridge spans (`highwayBridgeRuns`),
- * plus populates `outPiers` with road-aware & track-clear 3D Arched Overpass Piers!
- */
 export function build3DRoadOverpassesAndPiers({
   overpassSegments = [],
   highwayBridgeRuns = [],
   roadIndex,
   isBoxClearOfTracksFn,
   sampleTerrainYFn,
+  isInsideStationShedFn = null,
   worldScale = 0.01
 }) {
   const pos = [];
   const norm = [];
   const col = [];
+  const pierChains = [];
   const piers = [];
 
-  const cAsphaltAve = new THREE.Color(0x586068);
-  const cAsphaltHwy = new THREE.Color(0x4d555e);
-  const cAsphaltLoc = new THREE.Color(0x70777e);
-  const cCurb = new THREE.Color(0xd5dce2);
-  const cGirder = new THREE.Color(0xc2cad1);
-  const cParapet = new THREE.Color(0xd9e0e6);
+  // Unified road asphalt & warm concrete curb/parapet palette matching ground streets (`0x5e6164` / `0xb5afa2`)
+  const cAsphaltAve = new THREE.Color(0x5e6164);
+  const cAsphaltHwy = new THREE.Color(0x5e6164);
+  const cAsphaltLoc = new THREE.Color(0x5e6164);
+  const cCurb = new THREE.Color(0xb8b2a5);
+  const cGirder = new THREE.Color(0xb4aea2);
+  const cParapet = new THREE.Color(0xc2bcb0);
 
-  const emitBridgeSubQuad = (ax, az, ay, bx, bz, by, nx, nz, roadHalfW, girderThick, parapetH, cRoad, emitStartCap, emitEndCap) => {
+  const emitBridgeSubQuad = (
+    ax, az, ay, bx, bz, by, nx, nz,
+    roadHalfW, girderThick, parapetH, cRoad,
+    emitStartAbut, emitEndAbut,
+    skipParapetLeft = false,
+    skipParapetRight = false
+  ) => {
     const curbW = 0.0055;
     const deckHalfW = roadHalfW + curbW;
-    const botA = ay - girderThick;
-    const botB = by - girderThick;
-    const parTopA = ay + parapetH;
-    const parTopB = by + parapetH;
+    const terrA = sampleTerrainYFn(ax, az);
+    const terrB = sampleTerrainYFn(bx, bz);
+    const safeStartAbut = emitStartAbut && (!isBoxClearOfTracksFn || isBoxClearOfTracksFn(ax, az, deckHalfW + 0.022, terrA - 0.005, ay + 0.005));
+    const safeEndAbut = emitEndAbut && (!isBoxClearOfTracksFn || isBoxClearOfTracksFn(bx, bz, deckHalfW + 0.022, terrB - 0.005, by + 0.005));
+    const botA = safeStartAbut ? Math.min(ay - girderThick, terrA - 0.012) : (ay - girderThick);
+    const botB = safeEndAbut ? Math.min(by - girderThick, terrB - 0.012) : (by - girderThick);
 
-    // 1. Asphalt roadway surface (+Y)
     pushQuad(
       pos, norm, col,
       [ax - nx * roadHalfW, ay, az - nz * roadHalfW],
@@ -935,28 +1387,32 @@ export function build3DRoadOverpassesAndPiers({
       0, 1, 0, cRoad.r, cRoad.g, cRoad.b
     );
 
-    // 2. Left & Right Concrete Parapet Walls (top, inner face, outer girder+parapet fascia) & Box-Girder Soffit
     for (const s of [-1, 1]) {
+      const skipPar = s < 0 ? skipParapetLeft : skipParapetRight;
+      const effParH = skipPar ? 0 : parapetH;
+      const parTopA = ay + effParH;
+      const parTopB = by + effParH;
       const wIn = s * roadHalfW;
       const wOut = s * deckHalfW;
-      // Top of parapet
       const pA0 = [ax + nx * Math.min(wIn, wOut), parTopA, az + nz * Math.min(wIn, wOut)];
       const pB0 = [bx + nx * Math.min(wIn, wOut), parTopB, bz + nz * Math.min(wIn, wOut)];
       const pB1 = [bx + nx * Math.max(wIn, wOut), parTopB, bz + nz * Math.max(wIn, wOut)];
       const pA1 = [ax + nx * Math.max(wIn, wOut), parTopA, az + nz * Math.max(wIn, wOut)];
-      pushQuad(pos, norm, col, pA0, pB0, pB1, pA1, 0, 1, 0, cParapet.r, cParapet.g, cParapet.b);
+      // When crossing another elevated bridge deck (`skipPar`), trim the raised parapet wall flush to deck height
+      const topCol = skipPar ? cRoad : cParapet;
+      pushQuad(pos, norm, col, pA0, pB0, pB1, pA1, 0, 1, 0, topCol.r, topCol.g, topCol.b);
 
-      // Inner parapet curb face
-      pushQuad(
-        pos, norm, col,
-        [ax + nx * wIn, ay, az + nz * wIn],
-        [bx + nx * wIn, by, bz + nz * wIn],
-        [bx + nx * wIn, parTopB, bz + nz * wIn],
-        [ax + nx * wIn, parTopA, az + nz * wIn],
-        -nx * s, 0, -nz * s, cCurb.r, cCurb.g, cCurb.b
-      );
+      if (!skipPar) {
+        pushQuad(
+          pos, norm, col,
+          [ax + nx * wIn, ay, az + nz * wIn],
+          [bx + nx * wIn, by, bz + nz * wIn],
+          [bx + nx * wIn, parTopB, bz + nz * wIn],
+          [ax + nx * wIn, parTopA, az + nz * wIn],
+          -nx * s, 0, -nz * s, cCurb.r, cCurb.g, cCurb.b
+        );
+      }
 
-      // Outer full-depth box-girder + parapet fascia
       pushQuad(
         pos, norm, col,
         [ax + nx * wOut, botA, az + nz * wOut],
@@ -967,7 +1423,6 @@ export function build3DRoadOverpassesAndPiers({
       );
     }
 
-    // Underside box-girder soffit (-Y)
     pushQuad(
       pos, norm, col,
       [ax - nx * deckHalfW, botA, az - nz * deckHalfW],
@@ -980,7 +1435,7 @@ export function build3DRoadOverpassesAndPiers({
     const dx = bx - ax, dz = bz - az;
     const dl = Math.hypot(dx, dz) || 1;
     const tx = dx / dl, tz = dz / dl;
-    if (emitStartCap) {
+    if (safeStartAbut) {
       pushQuad(
         pos, norm, col,
         [ax - nx * deckHalfW, botA, az - nz * deckHalfW],
@@ -990,7 +1445,7 @@ export function build3DRoadOverpassesAndPiers({
         -tx, 0, -tz, cGirder.r, cGirder.g, cGirder.b
       );
     }
-    if (emitEndCap) {
+    if (safeEndAbut) {
       pushQuad(
         pos, norm, col,
         [bx - nx * deckHalfW, botB, bz - nz * deckHalfW],
@@ -1002,75 +1457,111 @@ export function build3DRoadOverpassesAndPiers({
     }
   };
 
-  // 1. Urban Avenue & Local Street Overpass Bridges
+  // Collect all sub-quads across urban overpasses & highway bridges first so elevated intersections
+  // can automatically open crossing parapets and apply micro height offsets to prevent coplanar deck z-fighting!
+  const pendingSubs = [];
+  let nextChainOrder = 0;
+
+  // Group urban overpassSegments by chainId into continuous multi-stake bridge polylines!
+  const chainsById = new Map();
   for (let i = 0; i < overpassSegments.length; i++) {
     const ov = overpassSegments[i];
-    const s = ov.seg;
-    const ax = s.x0 * worldScale, az = s.z0 * worldScale;
-    const bx = s.x1 * worldScale, bz = s.z1 * worldScale;
-    const dx = bx - ax, dz = bz - az;
-    const lenU = Math.hypot(dx, dz);
-    if (lenU < 1e-4) continue;
-    const tx = dx / lenU, tz = dz / lenU;
-    const nx = -tz, nz = tx;
+    const cid = ov.chainId ?? (-1 - i);
+    let list = chainsById.get(cid);
+    if (!list) { list = []; chainsById.set(cid, list); }
+    list.push(ov);
+  }
 
-    const lenM = lenU / worldScale;
-    const subs = Math.max(1, Math.min(12, Math.ceil(lenM / 12)));
-    const girderThick = ov.isArterial ? 0.018 : 0.015;
-    const parapetH = ov.isArterial ? 0.011 : 0.009;
-    const cRoad = ov.isArterial ? cAsphaltAve : cAsphaltLoc;
-    const deckFullW = (ov.roadHalfW + 0.0055) * 1.94;
+  for (const [cid, ovList] of chainsById.entries()) {
+    const chainOrder = nextChainOrder++;
+    const chainKey = `ov:${cid}`;
+    const yMicro = (chainOrder % 11) * 0.00024;
+    const stakes = [];
+    let cumM = 0;
+    for (let i = 0; i < ovList.length; i++) {
+      const ov = ovList[i];
+      const s = ov.seg;
+      const ax = s.x0 * worldScale, az = s.z0 * worldScale;
+      const bx = s.x1 * worldScale, bz = s.z1 * worldScale;
+      const dx = bx - ax, dz = bz - az;
+      const lenU = Math.hypot(dx, dz);
+      if (lenU < 1e-4) continue;
+      const tx = dx / lenU, tz = dz / lenU;
+      const nx = -tz, nz = tx;
+      const lenM = lenU / worldScale;
+      const subs = Math.max(1, Math.min(16, Math.ceil(lenM / 6.5)));
+      const girderThick = ov.isArterial ? 0.016 : 0.013;
+      const parapetH = ov.isArterial ? 0.010 : 0.008;
+      const cRoad = ov.isArterial ? cAsphaltAve : cAsphaltLoc;
 
-    for (let k = 0; k < subs; k++) {
-      const t0 = k / subs, t1 = (k + 1) / subs;
-      const x0 = ax + dx * t0, z0 = az + dz * t0;
-      const x1 = ax + dx * t1, z1 = az + dz * t1;
-      const y0 = ov.y0 + (ov.y1 - ov.y0) * t0;
-      const y1 = ov.y0 + (ov.y1 - ov.y0) * t1;
-      if (
-        isBoxClearOfTracksFn &&
-        !isBoxClearOfTracksFn((x0 + x1) * 0.5, (z0 + z1) * 0.5, ov.roadHalfW + 0.016, Math.min(y0, y1) - girderThick - 0.004, Math.max(y0, y1) + parapetH + 0.004)
-      ) {
-        continue;
+      for (let k = 0; k < subs; k++) {
+        const t0 = k / subs, t1 = (k + 1) / subs;
+        const x0 = ax + dx * t0, z0 = az + dz * t0;
+        const x1 = ax + dx * t1, z1 = az + dz * t1;
+        const y0 = ov.y0 + (ov.y1 - ov.y0) * t0 + yMicro;
+        const y1 = ov.y0 + (ov.y1 - ov.y0) * t1 + yMicro;
+        pendingSubs.push({
+          chainKey,
+          ax: x0, az: z0, ay: y0,
+          bx: x1, bz: z1, by: y1,
+          nx, nz,
+          roadHalfW: ov.roadHalfW,
+          girderThick,
+          parapetH,
+          cRoad,
+          emitStartAbut: i === 0 && k === 0,
+          emitEndAbut: i === ovList.length - 1 && k === subs - 1
+        });
       }
-      emitBridgeSubQuad(x0, z0, y0, x1, z1, y1, nx, nz, ov.roadHalfW, girderThick, parapetH, cRoad, k === 0, k === subs - 1);
+
+      if (stakes.length === 0) {
+        stakes.push({ x: s.x0, z: s.z0, distM: 0, yRoad: ov.y0, tx, tz, ov });
+      }
+      cumM += lenM;
+      stakes.push({ x: s.x1, z: s.z1, distM: cumM, yRoad: ov.y1, tx, tz, ov });
     }
 
-    // Place 3D Arched Overpass Piers every ~32m where bridge deck clears ground by >= 2.6m (0.034 u)
-    const nPiers = Math.max(1, Math.round(lenM / 32));
-    for (let pk = 1; pk <= nPiers; pk++) {
-      const frac = nPiers === 1 ? 0.5 : pk / (nPiers + 1);
-      const dM = frac * lenM;
-      const sampleFn = candM => {
-        const u = Math.max(0.05, Math.min(0.95, candM / Math.max(1, lenM)));
-        const px = ax + dx * u;
-        const pz = az + dz * u;
-        const py = ov.y0 + (ov.y1 - ov.y0) * u;
-        return { ux: px, uz: pz, yTop: py - girderThick + 0.002, tx, tz, baseW: deckFullW };
-      };
-      const resolved = roadIndex.resolveArchedPier({
-        sampleAtDFn: sampleFn,
-        dCenterM: dM,
-        dMinM: 2,
-        dMaxM: Math.max(3, lenM - 2),
-        baseW: deckFullW,
-        d: 0.030,
+    if (stakes.length >= 2) {
+      const ov0 = ovList[0];
+      const girderThick = ov0.isArterial ? 0.016 : 0.013;
+      const deckFullW = (ov0.roadHalfW + 0.0055) * 1.92;
+      sampleViaductSpanArchedPiers({
+        stakes,
+        i0: 0,
+        i1: stakes.length - 1,
+        pitchM: 26,
+        evalFrameAtStakePairFn: (sA, sB, t) => {
+          const ux = (sA.x + (sB.x - sA.x) * t) * worldScale;
+          const uz = (sA.z + (sB.z - sA.z) * t) * worldScale;
+          const yRoad = sA.yRoad * (1 - t) + sB.yRoad * t;
+          let tx = sA.tx + (sB.tx - sA.tx) * t;
+          let tz = sA.tz + (sB.tz - sA.tz) * t;
+          const tl = Math.hypot(tx, tz) || 1;
+          return { ux, uz, yTop: yRoad - girderThick + 0.0015, tx: tx / tl, tz: tz / tl, baseW: deckFullW };
+        },
+        d: 0.026,
         lineId: '__road_overpass__',
+        roadIndex,
         isBoxClearOfTracksFn,
-        sampleTerrainYFn
+        sampleTerrainYFn,
+        isInsideStationShedFn,
+        worldScale,
+        outPierChains: pierChains
       });
-      if (resolved) piers.push(resolved);
     }
   }
 
-  // 2. Intercity National Highway Elevated Overpass Spans (3D box-girder + parapets + dense 34m arched piers)
+  // 2. Intercity National Highway Overpass Spans (subdivided so junction parapets open cleanly + micro-staggered Y!)
   for (let hi = 0; hi < highwayBridgeRuns.length; hi++) {
     const run = highwayBridgeRuns[hi];
-    const { stakes, i0, i1, roadHalfW = 0.058, sampleYFn } = run;
+    const { stakes, i0, i1, roadHalfW = 0.056, sampleYFn } = run;
     if (!stakes || i1 <= i0) continue;
-    const girderThick = 0.022;
-    const parapetH = 0.012;
-    const deckFullW = (roadHalfW + 0.006) * 1.95;
+    const chainOrder = nextChainOrder++;
+    const chainKey = `hwy:${hi}`;
+    const yMicro = (chainOrder % 11) * 0.00024;
+    const girderThick = 0.020;
+    const parapetH = 0.011;
+    const deckFullW = (roadHalfW + 0.0055) * 1.92;
 
     for (let i = i0; i < i1; i++) {
       const a = stakes[i], b = stakes[i + 1];
@@ -1081,14 +1572,29 @@ export function build3DRoadOverpassesAndPiers({
       const nx = -dz / dl, nz = dx / dl;
       const ay = sampleYFn(a);
       const by = sampleYFn(b);
-      emitBridgeSubQuad(ax, az, ay, bx, bz, by, nx, nz, roadHalfW, girderThick, parapetH, cAsphaltHwy, i === i0, i === i1 - 1);
+      const subs = Math.max(1, Math.min(8, Math.ceil((dl / worldScale) / 6.5)));
+      for (let k = 0; k < subs; k++) {
+        const t0 = k / subs, t1 = (k + 1) / subs;
+        pendingSubs.push({
+          chainKey,
+          ax: ax + dx * t0, az: az + dz * t0, ay: ay + (by - ay) * t0 + yMicro,
+          bx: ax + dx * t1, bz: az + dz * t1, by: ay + (by - ay) * t1 + yMicro,
+          nx, nz,
+          roadHalfW,
+          girderThick,
+          parapetH,
+          cRoad: cAsphaltHwy,
+          emitStartAbut: i === i0 && k === 0,
+          emitEndAbut: i === i1 - 1 && k === subs - 1
+        });
+      }
     }
 
     sampleViaductSpanArchedPiers({
       stakes,
       i0,
       i1,
-      pitchM: 34,
+      pitchM: 30,
       evalFrameAtStakePairFn: (sA, sB, t) => {
         const ux = (sA.x + (sB.x - sA.x) * t) * worldScale;
         const uz = (sA.z + (sB.z - sA.z) * t) * worldScale;
@@ -1096,15 +1602,73 @@ export function build3DRoadOverpassesAndPiers({
         let tx = sA.tx + (sB.tx - sA.tx) * t;
         let tz = sA.tz + (sB.tz - sA.tz) * t;
         const tl = Math.hypot(tx, tz) || 1;
-        return { ux, uz, yTop: yRoad - girderThick + 0.002, tx: tx / tl, tz: tz / tl, baseW: deckFullW };
+        return { ux, uz, yTop: yRoad - girderThick + 0.0015, tx: tx / tl, tz: tz / tl, baseW: deckFullW };
       },
-      d: 0.034,
+      d: 0.030,
       lineId: '__highway__',
       roadIndex,
       isBoxClearOfTracksFn,
       sampleTerrainYFn,
-      outPiers: piers
+      isInsideStationShedFn,
+      worldScale,
+      outPierChains: pierChains
     });
+  }
+
+  // Spatial index of elevated bridge sub-quads to detect deck-to-deck intersections and suppress blocking parapets
+  const CELL = 0.25;
+  const subGrid = new Map();
+  for (let idx = 0; idx < pendingSubs.length; idx++) {
+    const q = pendingSubs[idx];
+    const pad = q.roadHalfW + 0.02;
+    const c0 = Math.floor((Math.min(q.ax, q.bx) - pad) / CELL);
+    const c1 = Math.floor((Math.max(q.ax, q.bx) + pad) / CELL);
+    const r0 = Math.floor((Math.min(q.az, q.bz) - pad) / CELL);
+    const r1 = Math.floor((Math.max(q.az, q.bz) + pad) / CELL);
+    for (let r = r0; r <= r1; r++) {
+      for (let c = c0; c <= c1; c++) {
+        const key = `${c},${r}`;
+        let bkt = subGrid.get(key);
+        if (!bkt) { bkt = []; subGrid.set(key, bkt); }
+        bkt.push(idx);
+      }
+    }
+  }
+
+  const isSideInsideOtherDeck = (q, sideSign) => {
+    const vx = q.bx - q.ax, vz = q.bz - q.az;
+    for (const t of [0.12, 0.5, 0.88]) {
+      const px = q.ax + vx * t + q.nx * (sideSign * q.roadHalfW);
+      const pz = q.az + vz * t + q.nz * (sideSign * q.roadHalfW);
+      const py = q.ay + (q.by - q.ay) * t;
+      const bkt = subGrid.get(`${Math.floor(px / CELL)},${Math.floor(pz / CELL)}`);
+      if (!bkt) continue;
+      for (let bi = 0; bi < bkt.length; bi++) {
+        const o = pendingSubs[bkt[bi]];
+        if (o.chainKey === q.chainKey) continue;
+        const odx = o.bx - o.ax, odz = o.bz - o.az;
+        const ol2 = odx * odx + odz * odz;
+        const ot = ol2 > 1e-9 ? Math.max(0, Math.min(1, ((px - o.ax) * odx + (pz - o.az) * odz) / ol2)) : 0;
+        const dist = Math.hypot(px - (o.ax + odx * ot), pz - (o.az + odz * ot));
+        if (dist <= o.roadHalfW + 0.0065) {
+          const oy = o.ay + (o.by - o.ay) * ot;
+          if (Math.abs(oy - py) < 0.026) return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  for (let idx = 0; idx < pendingSubs.length; idx++) {
+    const q = pendingSubs[idx];
+    const skipL = isSideInsideOtherDeck(q, -1);
+    const skipR = isSideInsideOtherDeck(q, 1);
+    emitBridgeSubQuad(
+      q.ax, q.az, q.ay, q.bx, q.bz, q.by, q.nx, q.nz,
+      q.roadHalfW, q.girderThick, q.parapetH, q.cRoad,
+      q.emitStartAbut, q.emitEndAbut,
+      skipL, skipR
+    );
   }
 
   let bridgeMesh = null;
@@ -1119,22 +1683,13 @@ export function build3DRoadOverpassesAndPiers({
     bridgeMesh.renderOrder = 10;
   }
 
-  return { bridgeMesh, piers };
+  return { bridgeMesh, pierChains, piers };
 }
 
 // ============================================================================
 // 5. 3D JAPANESE AT-GRADE LEVEL CROSSINGS (`踏切 / 平交道`)
 // ============================================================================
 
-/**
- * Builds 3D Japanese Railway Level Crossing (`踏切 / 平交道`) geometry into `TrackDetailChunkSystem`:
- * - Flush dark-grey rubber/concrete Anti-Skid Gauge & Shoulder Crossing Slabs (`踏切渡り板`) tucked cleanly
- *   between and outside the dual 3D steel rails so car wheels cross 100% level while steel rail heads glint through!
- * - Crisp White Stop Lines (`停止線`) & Yellow Crossing Edge Warnings across both road approaches!
- * - Iconic Japanese Black-and-Yellow Striped Warning Posts (`踏切警報機`), `✕` St. Andrew's Crossbucks (`踏切警標`),
- *   Twin Red Flashing Lamps (`警報灯`), and Barrier Gate Mechanisms (`遮断機`) placed strictly outside BOTH
- *   `_isBoxClearOfTracks` AND the road carriageway!
- */
 export function addLevelCrossings3DToTrackChunks({
   levelCrossings = [],
   trackDetailSystem,
@@ -1150,7 +1705,6 @@ export function addLevelCrossings3DToTrackChunks({
   const cBlack = new THREE.Color(0x202428);
   const cRedLamp = new THREE.Color(0xff2e24);
   const cCrossWhite = new THREE.Color(0xf2f4f7);
-  const cBoxGrey = new THREE.Color(0xd2d8de);
 
   for (let i = 0; i < levelCrossings.length; i++) {
     const cr = levelCrossings[i];
@@ -1158,8 +1712,6 @@ export function addLevelCrossings3DToTrackChunks({
     const pos = ch.infraPos, norm = ch.infraNorm, col = ch.infraCol;
     const gPos = ch.glowPos, gNorm = ch.glowNorm, gCol = ch.glowCol;
 
-    // 1. Per-track grade-sloped between-rail gauge plank (`[-0.0054 .. +0.0054]`, inside +-0.00735 steel rails!)
-    //    & outer flangeway shoulder concrete aprons tilting smoothly along `tk.slopeU` so hillside crossings stay 100% flush!
     const pushSlopedPlank = (cx, cz, tx, tz, nx, nz, d0, d1, w0, w1, y0Mid, y1Mid, slopeU, cObj) => {
       const r = cObj.r, g = cObj.g, b = cObj.b;
       const pt = (d, w, yMid) => [cx + tx * d + nx * w, yMid + d * slopeU, cz + tz * d + nz * w];
@@ -1171,7 +1723,8 @@ export function addLevelCrossings3DToTrackChunks({
       pushQuad(pos, norm, col, bBL, bFL, tFL, tBL, -nx, 0, -nz, r, g, b);
       pushQuad(pos, norm, col, tBL, tFL, tFR, tBR, 0, 1, 0, r, g, b);
     };
-    const crossLenAlongTrack = (cr.roadHalfW * 2 + 0.012);
+
+    const crossLenAlongTrack = cr.roadHalfW * 2 + 0.012;
     for (let ti = 0; ti < cr.tracks.length; ti++) {
       const tk = cr.tracks[ti];
       const tnx = -tk.ttz, tnz = tk.ttx;
@@ -1196,12 +1749,11 @@ export function addLevelCrossings3DToTrackChunks({
       }
     }
 
-    // 2. White Road Stop Lines (`停止線`) & Yellow Crossing Caution Strips on both road approaches
     const roadLift = cr.isArterial ? 0.024 : 0.018;
     for (const sApproach of [-1, 1]) {
-      const ftx = -cr.rux * sApproach; // facing toward the crossing
+      const ftx = -cr.rux * sApproach;
       const ftz = -cr.ruz * sApproach;
-      const fnx = -ftz; // +fn is right lane, -fn is left approaching lane!
+      const fnx = -ftz;
       const fnz = ftx;
 
       for (const extraStop of [0.016, 0.028, 0.042, 0.056]) {
@@ -1211,7 +1763,6 @@ export function addLevelCrossings3DToTrackChunks({
         const yRoad = evalGroundRoadY ? evalGroundRoadY(sx, sz, roadLift, 1.0) : cr.deckY;
         const yLine = yRoad + 0.0007;
         if (!isBoxClearOfTracksFn || isBoxClearOfTracksFn(sx, sz, cr.roadHalfW + 0.014, yLine - 0.008, yLine + 0.015)) {
-          // Crisp white stop line across left-hand approaching lane (`-roadHalfW*0.92 .. -0.002`) + full-width yellow caution bar
           pushOrientedBox(
             pos, norm, col,
             sx, sz, ftx, ftz, fnx, fnz,
@@ -1228,8 +1779,6 @@ export function addLevelCrossings3DToTrackChunks({
         }
       }
 
-      // 3. Japanese Black-and-Yellow Striped Crossing Signal & Barrier Unit (`踏切警報機・遮断機`)
-      //    Placed on the left roadside curb of each approach, stepping back cleanly on oblique crossings!
       const postW = -(cr.roadHalfW + 0.0105);
       let px = 0, pz = 0, yPostBase = cr.deckY, placedPost = false;
       for (const extraPost of [0.020, 0.032, 0.046, 0.060, 0.076]) {
@@ -1244,7 +1793,6 @@ export function addLevelCrossings3DToTrackChunks({
       }
       if (!placedPost) continue;
 
-      // Alternating Black & Yellow striped mast (6 bands, 4.2m tall)
       const bands = 6;
       for (let b = 0; b < bands; b++) {
         const yb0 = yPostBase - 0.003 + (0.042 * b) / bands;
@@ -1257,7 +1805,6 @@ export function addLevelCrossings3DToTrackChunks({
         );
       }
 
-      // Gate mechanism box (`遮断機本体`) + Upright Black-Yellow Striped Barrier Boom (`遮断かん`)
       pushOrientedBox(
         pos, norm, col,
         px, pz, ftx, ftz, fnx, fnz,
@@ -1275,7 +1822,6 @@ export function addLevelCrossings3DToTrackChunks({
         );
       }
 
-      // Twin Red Warning Lamp Bar (`警報灯`) facing approaching cars (-ftx, -ftz)!
       const yLamp = yPostBase + 0.0275;
       pushOrientedBox(
         pos, norm, col,
@@ -1291,7 +1837,6 @@ export function addLevelCrossings3DToTrackChunks({
           yLamp - 0.0015, yLamp + 0.0015, cRedLamp, false
         );
       }
-      // Japanese Yellow/Black `✕` Crossbuck Sign (`踏切警標`) above lamps
       const yCross = yPostBase + 0.0375;
       pushOrientedBox(
         pos, norm, col,
@@ -1318,19 +1863,14 @@ function buildUnitAutomobileGeometry() {
   const norm = [];
   const col = [];
 
-  // White = multiplied by per-instance car paint color; dark grey = tires & glass cabin
   const cBody = new THREE.Color(0xffffff);
   const cGlass = new THREE.Color(0x2a3642);
   const cTire = new THREE.Color(0x1e2226);
   const cHead = new THREE.Color(0xfff6d6);
   const cTail = new THREE.Color(0xe03228);
 
-  // Normalized car dimensions: X in [-0.5..+0.5] (width 1.0), Y in [0..1.0] (height 1.0), Z in [-0.5..+0.5] (length 1.0, +Z forward)
-  // Lower body hull
   pushBox(pos, norm, col, -0.48, +0.48, 0.16, 0.56, -0.50, +0.50, cBody, cBody, false);
-  // Upper greenhouse cabin (tinted windows on sides/front/rear, body-colored roof!)
   pushBox(pos, norm, col, -0.42, +0.42, 0.56, 0.96, -0.26, +0.24, cBody, cGlass, true);
-  // Four tires
   for (const sx of [-1, 1]) {
     for (const sz of [-0.31, +0.31]) {
       const x0 = sx < 0 ? -0.51 : +0.36;
@@ -1338,7 +1878,6 @@ function buildUnitAutomobileGeometry() {
       pushBox(pos, norm, col, x0, x1, 0.0, 0.24, sz - 0.11, sz + 0.11, cTire, cTire, false);
     }
   }
-  // Headlights (+Z) & Taillights (-Z)
   for (const sx of [-0.32, +0.32]) {
     pushBox(pos, norm, col, sx - 0.10, sx + 0.10, 0.30, 0.44, +0.48, +0.515, cHead, cHead, true);
     pushBox(pos, norm, col, sx - 0.11, sx + 0.11, 0.32, 0.45, -0.515, -0.48, cTail, cTail, true);
@@ -1374,16 +1913,13 @@ export class RoadTrafficSystem {
     this.vehicles = [];
   }
 
-  /**
-   * Builds smooth 3D road traffic routes along National Highways + Stitched Urban Arterial Avenue Corridors,
-   * strictly following 3D overpass bridges, ground underpasses beneath arched viaduct piers, and level crossings!
-   */
   build({
     highwayPolylines = [],
     avenueGroundSegs = [],
     avenueOverpassSegs = [],
     levelCrossings = [],
     evalGroundRoadY,
+    isBoxClearOfTracksFn = null,
     parentGroup
   }) {
     this.dispose();
@@ -1400,18 +1936,19 @@ export class RoadTrafficSystem {
       }
       if (totalM < 240) return;
 
-      // Locate any at-grade level crossings along this route so cars stop at white stop lines when trains pass!
       const routeCrossings = [];
-      if (!isHighway && levelCrossings.length > 0) {
+      if (levelCrossings.length > 0) {
         for (let i = 0; i < pts3D.length - 1; i++) {
           const A = pts3D[i], B = pts3D[i + 1];
           for (let ci = 0; ci < levelCrossings.length; ci++) {
             const cr = levelCrossings[ci];
-            if (Math.abs(cr.cx - (A.ux + B.ux) * 0.5) > 0.45 || Math.abs(cr.cz - (A.uz + B.uz) * 0.5) > 0.45) continue;
+            if (Math.abs(cr.cx - (A.ux + B.ux) * 0.5) > 0.55 || Math.abs(cr.cz - (A.uz + B.uz) * 0.5) > 0.55) continue;
             const hit = pointToSegDist2D(cr.cx, cr.cz, A.ux, A.uz, B.ux, B.uz);
-            if (hit.dist < 0.045) {
+            if (hit.dist < 0.095) {
+              const ay = A.uy + (B.uy - A.uy) * hit.t;
+              if (Math.abs(ay - cr.railY) > 0.045) continue;
               const sM = cumM[i] + (cumM[i + 1] - cumM[i]) * hit.t;
-              const stopHalfM = (cr.flatHalfU + 0.024) / ws;
+              const stopHalfM = (cr.flatHalfU + 0.048) / ws;
               if (!routeCrossings.some(rc => Math.abs(rc.sM - sM) < 28)) {
                 routeCrossings.push({ sM, stopHalfM, ux: cr.cx, uz: cr.cz, railY: cr.railY });
               }
@@ -1423,7 +1960,6 @@ export class RoadTrafficSystem {
       routes.push({ pts: pts3D, cumM, totalM, laneOffsetU, baseSpeedMps: speedMps, isHighway, routeCrossings });
     };
 
-    // 1. All 16 Intercity National Highways (including 3D highway-over-rail overpasses!)
     for (let hi = 0; hi < highwayPolylines.length; hi++) {
       const pts = highwayPolylines[hi];
       if (pts && pts.length >= 2) {
@@ -1431,11 +1967,9 @@ export class RoadTrafficSystem {
       }
     }
 
-    // 2. Stitch longest continuous Urban Arterial Avenue corridors (ground + 3D avenue overpasses seamlessly!)
     const allAveEdges = [];
     for (let i = 0; i < avenueGroundSegs.length; i++) {
-      const s = avenueGroundSegs[i];
-      allAveEdges.push({ s, ov: null });
+      allAveEdges.push({ s: avenueGroundSegs[i], ov: null });
     }
     for (let i = 0; i < avenueOverpassSegs.length; i++) {
       const ov = avenueOverpassSegs[i];
@@ -1462,7 +1996,6 @@ export class RoadTrafficSystem {
       const e0 = allAveEdges[i];
       const chain = [{ edge: e0, rev: false }];
 
-      // Extend forward cleanly preferring straightest continuation
       const extend = atTail => {
         for (let step = 0; step < 65; step++) {
           const tip = atTail ? chain[chain.length - 1] : chain[0];
@@ -1540,7 +2073,6 @@ export class RoadTrafficSystem {
 
     this.routes = routes;
 
-    // 3. Spawn ~1,600 balanced left-hand-traffic vehicles across routes, strictly outside level-crossing tracks at t=0!
     const PALETTE = [
       0xf4f6f8, 0xdbe2e9, 0x2b343d, 0x3b6ea5, 0xc83e37,
       0xe6b422, 0x4f796b, 0x76828e, 0xf0ead6, 0x556270
@@ -1557,19 +2089,47 @@ export class RoadTrafficSystem {
       const spacingM = rt.isHighway ? 420 : 210;
       const perDir = Math.max(1, Math.min(18, Math.floor(rt.totalM / spacingM)));
 
+      const evalCarAtS = (sTest, dirTest) => {
+        const cum = rt.cumM, pts = rt.pts;
+        let idx = 0;
+        while (idx < pts.length - 2 && cum[idx + 1] < sTest) idx++;
+        const spanM = Math.max(1e-3, cum[idx + 1] - cum[idx]);
+        const t = Math.max(0, Math.min(1, (sTest - cum[idx]) / spanM));
+        const A = pts[idx], B = pts[idx + 1];
+        const dx = (B.ux - A.ux) * dirTest, dz = (B.uz - A.uz) * dirTest;
+        const hLen = Math.hypot(dx, dz) || 1e-5;
+        const fx = dx / hLen, fz = dz / hLen;
+        return {
+          ux: A.ux + (B.ux - A.ux) * t + fz * rt.laneOffsetU,
+          uy: A.uy + (B.uy - A.uy) * t + 0.0004,
+          uz: A.uz + (B.uz - A.uz) * t - fx * rt.laneOffsetU
+        };
+      };
+
       for (const dir of [1, -1]) {
         for (let k = 0; k < perDir && this.vehicles.length < MAX_VEHICLES; k++) {
           let sM = ((k + 0.22 + rand() * 0.55) / perDir) * rt.totalM;
-          // Ensure initial t=0 spawn never sits inside any level-crossing track zone!
           for (let ci = 0; ci < rt.routeCrossings.length; ci++) {
             const rc = rt.routeCrossings[ci];
-            const guard = rc.stopHalfM + 10;
+            const guard = rc.stopHalfM + 12;
             if (Math.abs(sM - rc.sM) < guard) {
-              sM = Math.max(12, Math.min(rt.totalM - 12, rc.sM - dir * (guard + 6)));
+              sM = Math.max(12, Math.min(rt.totalM - 12, rc.sM - dir * (guard + 8)));
             }
           }
+          if (isBoxClearOfTracksFn) {
+            let safeSpawn = false;
+            for (let step = 0; step < 10; step++) {
+              const candS = Math.max(10, Math.min(rt.totalM - 10, sM + step * 22 * (step % 2 === 0 ? 1 : -1)));
+              const cp = evalCarAtS(candS, dir);
+              if (isBoxClearOfTracksFn(cp.ux, cp.uz, 0.048, cp.uy - 0.008, cp.uy + 0.036)) {
+                sM = candS;
+                safeSpawn = true;
+                break;
+              }
+            }
+            if (!safeSpawn) continue;
+          }
           const kindRoll = rand();
-          // 0: sedan (4.4x1.82x1.48m), 1: kei/van (3.8x1.70x1.82m), 2: bus/truck (8.2x2.35x2.75m)
           const vType = kindRoll < 0.72 ? 0 : kindRoll < 0.90 ? 1 : 2;
           const lenU = (vType === 2 ? 8.0 : vType === 1 ? 3.9 : 4.45) * ws;
           const widU = (vType === 2 ? 2.35 : vType === 1 ? 1.72 : 1.82) * ws;
@@ -1611,21 +2171,15 @@ export class RoadTrafficSystem {
     this.update(0, [], null, true);
   }
 
-  /**
-   * Advances all 3D road vehicles smoothly along 3D overpasses, underpasses & level crossings,
-   * automatically stopping behind white level-crossing stop lines whenever any train is within 260 m!
-   */
   update(dt, trains = [], camPos = null, inRide = false, camDistance = 10) {
     if (!this.instMesh || this.vehicles.length === 0) return;
 
-    // Hide tiny street cars in macro overview (> 16.5 km) to save GPU fill & keep overview crisp
     const showTraffic = inRide || camDistance <= 165;
     if (this.instMesh.visible !== showTraffic) {
       this.instMesh.visible = showTraffic;
     }
     if (!showTraffic && dt > 0) return;
 
-    // Mark active level crossings that currently have an approaching/passing surface train within ~260m (2.6 u)
     for (let ri = 0; ri < this.routes.length; ri++) {
       const rcs = this.routes[ri].routeCrossings;
       for (let ci = 0; ci < rcs.length; ci++) {
@@ -1646,7 +2200,6 @@ export class RoadTrafficSystem {
       }
     }
 
-    // Subtle visibility boost ONLY at medium bird's-eye zoom; strict 1:1 physical scale in ride & close-up!
     const visScale = inRide || camDistance <= 14 ? 1.0 : Math.min(2.1, 1.0 + (camDistance - 14) * 0.016);
     const matArr = this.instMesh.instanceMatrix.array;
     const dummy = this._dummy;
@@ -1656,7 +2209,6 @@ export class RoadTrafficSystem {
       const rt = this.routes[v.routeIdx];
       let targetSpd = v.speedMps;
 
-      // Smoothly brake before closed level-crossing stop lines (never stop if already on the tracks!)
       for (let ci = 0; ci < rt.routeCrossings.length; ci++) {
         const rc = rt.routeCrossings[ci];
         if (!rc.closed) continue;
@@ -1681,7 +2233,6 @@ export class RoadTrafficSystem {
         }
       }
 
-      // Fast cached-cursor polyline interpolation
       const cum = rt.cumM;
       const pts = rt.pts;
       let idx = v.segCursor;
@@ -1694,7 +2245,6 @@ export class RoadTrafficSystem {
       const t = Math.max(0, Math.min(1, (v.sM - cum[idx]) / spanM));
       const A = pts[idx], B = pts[idx + 1];
 
-      // Cull distant cars (> 5.5 km from camera) to zero scale when camera is known
       const cx = A.ux + (B.ux - A.ux) * t;
       const cz = A.uz + (B.uz - A.uz) * t;
       if (camPos && !inRide && camDistance < 75) {
@@ -1711,7 +2261,6 @@ export class RoadTrafficSystem {
       const dz = (B.uz - A.uz) * v.dir;
       const hLen = Math.hypot(dx, dz) || 1e-5;
       const fx = dx / hLen, fz = dz / hLen;
-      // Japanese Left-Hand Traffic (`左側通行`): offset toward left normal `(+fz, -fx)`!
       const lx = fz, lz = -fx;
       const offU = rt.laneOffsetU;
       const cy = A.uy + (B.uy - A.uy) * t + 0.0004;

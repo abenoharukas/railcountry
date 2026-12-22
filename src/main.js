@@ -277,7 +277,9 @@ class RailCountryApp {
       btnSound.addEventListener('click', () => {
         const on = this.scene.soundEngine?.toggleEnabled() ?? false;
         btnSound.classList.toggle('active', on);
+        const icon = document.getElementById('hud-sound-icon');
         const lbl = document.getElementById('hud-sound-label');
+        if (icon) icon.textContent = on ? '🔊' : '🔇';
         if (lbl) lbl.textContent = on ? '阿尔斯通牵引音' : '静音';
       });
     }
@@ -555,17 +557,31 @@ class RailCountryApp {
   _updateFollowHud(tr) {
     document.getElementById('hud-train-no').textContent = tr.trainNo;
     document.getElementById('hud-train-no').className = `hud-train-no cls-${tr.cls.code}`;
-    document.getElementById('hud-train-type').textContent = `${tr.cls.typeName} (${tr.cls.carCount}节编组)`;
-    document.getElementById('hud-train-line').textContent = `${tr.routeTitle || tr.line.fullTitle} · 当前 ${tr.line.name}`;
+    const trainTypeText = `${tr.cls.typeName} (${tr.cls.carCount}节编组)`;
+    const trainLineText = `${tr.routeTitle || tr.line.fullTitle} · 当前 ${tr.line.name}`;
+    const typeEl = document.getElementById('hud-train-type');
+    const lineEl = document.getElementById('hud-train-line');
+    if (typeEl) {
+      typeEl.textContent = trainTypeText;
+      typeEl.title = trainTypeText;
+    }
+    if (lineEl) {
+      lineEl.textContent = trainLineText;
+      lineEl.title = trainLineText;
+    }
     document.getElementById('hud-speed-val').textContent = String(Math.round(tr.speedKmh));
-    document.getElementById('hud-status').textContent = tr.statusText;
+    const statusEl = document.getElementById('hud-status');
+    if (statusEl) {
+      statusEl.textContent = tr.statusText;
+      statusEl.title = tr.statusText;
+    }
     const nextBoxEl = document.getElementById('hud-next-stop');
     const nextLabelEl = document.getElementById('hud-next-label');
     const nextNameEl = document.getElementById('hud-next-name');
     const nextDistEl = document.getElementById('hud-next-dist');
     if (nextBoxEl && nextNameEl && nextDistEl) {
       if (tr.nextStationName) {
-        nextBoxEl.classList.remove('hidden');
+        nextBoxEl.classList.remove('is-empty');
         const distM = Math.max(0, tr.nextStationDistM || 0);
         const distStr = distM >= 10000
           ? `${(distM / 1000).toFixed(1)} km`
@@ -573,23 +589,34 @@ class RailCountryApp {
             ? `${(distM / 1000).toFixed(2)} km`
             : `${Math.round(distM)} m`;
         if (nextLabelEl) {
-          nextLabelEl.textContent = tr.state === 'dwelling' ? '发车后下一站' : '下一站';
+          nextLabelEl.textContent = tr.state === 'dwelling' ? '发车后' : '下一站';
         }
         nextNameEl.textContent = tr.nextStationName;
+        nextNameEl.title = tr.nextStationName;
         nextDistEl.textContent = `距 ${distStr}`;
       } else {
-        nextBoxEl.classList.add('hidden');
+        nextBoxEl.classList.add('is-empty');
+        if (nextLabelEl) nextLabelEl.textContent = '下一站';
+        nextNameEl.textContent = '—';
+        nextNameEl.title = '';
+        nextDistEl.textContent = '—';
       }
     }
     const sel = document.getElementById('hud-train-select');
     if (sel && sel.value !== tr.id) sel.value = tr.id;
 
     const se = this.scene.soundEngine;
+    const soundIcon = document.getElementById('hud-sound-icon');
     const soundLbl = document.getElementById('hud-sound-label');
     const soundBtn = document.getElementById('btn-hud-sound');
     if (se && soundLbl && soundBtn) {
       soundBtn.classList.toggle('active', se.enabled);
-      soundLbl.textContent = se.enabled ? (se.currentStageLabel || '阿尔斯通牵引音') : '静音';
+      const labelText = se.enabled ? (se.currentStageLabel || '阿尔斯通牵引音') : '静音';
+      if (soundIcon) soundIcon.textContent = se.enabled ? '🔊' : '🔇';
+      soundLbl.textContent = labelText;
+      soundBtn.title = se.enabled
+        ? `当前音效：${labelText}（点击静音）`
+        : '当前已静音（点击开启车内轮轨滚动声与阿尔斯通 ONIX 牵引音）';
     }
   }
 

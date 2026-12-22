@@ -3659,23 +3659,23 @@ class ProceduralTransitVehicleFactory {
       this.windowBands.push(windowBand);
       for (const z of [-7.55, -3.45, -0.75, 5.45, 7.45]) {
         const window = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.8, z === -0.75 ? 1.7 : 1.9), glassMat);
-        window.position.set(0.02, 2.26, z);
+        window.position.set(side * 0.02, 2.26, z);
         sideGroup.add(window);
       }
       const cabSideWindow = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.82, 1.18), glassMat);
-      cabSideWindow.position.set(0.015, 2.3, cabDirection * 8.33);
+      cabSideWindow.position.set(side * 0.015, 2.3, cabDirection * 8.33);
       sideGroup.add(cabSideWindow);
       for (const z of [-5.55, 3.15]) {
         for (const edge of [-1, 1]) {
           const jamb = new THREE.Mesh(new THREE.BoxGeometry(0.11, 2.03, 0.09), blackMat);
-          jamb.position.set(0.035, 1.69, z + edge * 0.765);
+          jamb.position.set(side * 0.035, 1.69, z + edge * 0.765);
           sideGroup.add(jamb);
         }
         const doorHeader = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.12, 1.62), blackMat);
-        doorHeader.position.set(0.035, 2.67, z);
+        doorHeader.position.set(side * 0.035, 2.67, z);
         sideGroup.add(doorHeader);
         const threshold = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.1, 1.62), blackMat);
-        threshold.position.set(0.035, 0.73, z);
+        threshold.position.set(side * 0.035, 0.73, z);
         sideGroup.add(threshold);
 
         for (const direction of [-1, 1] as const) {
@@ -3685,20 +3685,20 @@ class ProceduralTransitVehicleFactory {
           leafGroup.position.z = closedZ;
           for (const edge of [-1, 1] as const) {
             const stile = new THREE.Mesh(new THREE.BoxGeometry(0.125, 1.9, 0.1), doorMat);
-            stile.position.set(0.055, 1.69, edge * 0.295);
+            stile.position.set(side * 0.055, 1.69, edge * 0.295);
             leafGroup.add(stile);
           }
           const doorGlass = new THREE.Mesh(new THREE.BoxGeometry(0.082, 1.5, 0.5), glassMat);
-          doorGlass.position.set(0.05, 1.9, 0);
+          doorGlass.position.set(side * 0.05, 1.9, 0);
           leafGroup.add(doorGlass);
-          const upperFrame = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.16, 0.69), blackMat);
-          upperFrame.position.set(0.06, 2.58, 0);
+          const upperFrame = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.16, 0.49), blackMat);
+          upperFrame.position.set(side * 0.06, 2.58, 0);
           leafGroup.add(upperFrame);
-          const lowerFrame = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.22, 0.69), blackMat);
-          lowerFrame.position.set(0.06, 0.9, 0);
+          const lowerFrame = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.22, 0.49), blackMat);
+          lowerFrame.position.set(side * 0.06, 0.9, 0);
           leafGroup.add(lowerFrame);
           const innerEdge = new THREE.Mesh(new THREE.BoxGeometry(0.13, 1.88, 0.035), blackMat);
-          innerEdge.position.set(0.085, 1.69, -direction * 0.345);
+          innerEdge.position.set(side * 0.085, 1.69, -direction * 0.345);
           leafGroup.add(innerEdge);
           sideGroup.add(leafGroup);
           this.doors.push({ group: leafGroup, closedZ, direction });
