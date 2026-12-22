@@ -1877,8 +1877,8 @@ export function buildMultiTrackStationComplexGeometry(
       maxRelElevM = sc.hasElevated ? 8.0 : 1.6;
     }
 
-    const baseMinClear = sc.hasElevated ? 0.138 : isMain ? 0.098 : 0.084;
-    const clearH = Math.max(baseMinClear, (maxRelElevM + 5.4) * elevScale);
+    const baseMinClear = sc.hasElevated ? 0.145 : isMain ? 0.105 : 0.090;
+    const clearH = Math.max(baseMinClear, (maxRelElevM + 5.8) * elevScale);
     let maxArmLenU = 0.45;
     for (let ai = 0; ai < arms.length; ai++) {
       maxArmLenU = Math.max(maxArmLenU, (arms[ai].lenM || 85) * worldScale + 0.18);
@@ -1886,7 +1886,7 @@ export function buildMultiTrackStationComplexGeometry(
     const maxNearbyRailY = trackQuery?.maxRailYInRadius
       ? trackQuery.maxRailYInRadius(cx, cz, maxArmLenU)
       : -Infinity;
-    const yEave = Math.max(maxGroundY + clearH, Number.isFinite(maxNearbyRailY) ? maxNearbyRailY + 0.066 : -Infinity);
+    const yEave = Math.max(maxGroundY + clearH, Number.isFinite(maxNearbyRailY) ? maxNearbyRailY + 0.074 : -Infinity);
     const vaultRise = (isMain ? 3.2 : 2.1) * bldgHScale;
 
     frameTint.copy(steelDark).lerp(steelMid, (si % 3) * 0.18);
@@ -1928,6 +1928,114 @@ export function buildMultiTrackStationComplexGeometry(
       return true;
     };
 
+    // Check if this station complex has crossing/non-parallel arms.
+    // For ANY overlapping/crossing multi-level hub, build ONE unified circular glass-and-steel
+    // dome strictly ABOVE the highest track (yEave) so NO lower roof ever slices into an upper track.
+    let isCrossingHub = false;
+    for (let a = 0; a < arms.length && !isCrossingHub; a++) {
+      for (let b = a + 1; b < arms.length; b++) {
+        if (Math.abs(Math.sin(arms[a].angle - arms[b].angle)) > 0.25) {
+          isCrossingHub = true;
+          break;
+        }
+      }
+    }
+
+    if (isCrossingHub) {
+      let maxExtentM = 28;
+      for (let ai = 0; ai < arms.length; ai++) {
+        const a = arms[ai];
+        maxExtentM = Math.max(maxExtentM, Math.min(72, (a.lenM || 45) * 0.72 + (a.widthM || 18) * 0.25));
+      }
+      const domeRadU = maxExtentM * worldScale;
+      const domeRiseU = Math.min(0.24, Math.max(0.088, domeRadU * 0.34));
+      const segs = 16;
+      const rings = 3;
+      const ribW = Math.max(0.48 * worldScale, 0.0052);
+      const ribH = Math.max(0.46 * bldgHScale, 0.0058);
+
+      // Build spherical/circular dome shell & radial steel ribs strictly at y >= yEave
+      const ringPt = (ringIdx, segIdx) => {
+        const phi = (ringIdx / rings) * (Math.PI * 0.44);
+        const r = domeRadU * Math.cos(phi);
+        const y = yEave + domeRiseU * Math.sin(phi);
+        const theta = (segIdx / segs) * Math.PI * 2;
+        return [cx + Math.cos(theta) * r, y, cz + Math.sin(theta) * r];
+      };
+
+      // Glass dome quads (never drops below yEave!)
+      for (let ri = 0; ri < rings; ri++) {
+        for (let si2 = 0; si2 < segs; si2++) {
+          const p00 = ringPt(ri, si2);
+          const p01 = ringPt(ri, (si2 + 1) % segs);
+          const p10 = ringPt(ri + 1, si2);
+          const p11 = ringPt(ri + 1, (si2 + 1) % segs);
+          pushGlassQuad(p00, p01, p11, p10, 0, 1, 0);
+        }
+      }
+      // Top oculus cap
+      const topCenter = [cx, yEave + domeRiseU, cz];
+      for (let si2 = 0; si2 < segs; si2++) {
+        const pA = ringPt(rings, si2);
+        const pB = ringPt(rings, (si2 + 1) % segs);
+        pushTriTo(gPos, gNorm, null, pA, pB, topCenter, 0, 1, 0, null);
+      }
+
+      // Perimeter ring beam + latitude rings + radial arch ribs (all strictly >= yEave)
+      for (let ri = 0; ri <= rings; ri++) {
+        const phi = (ri / rings) * (Math.PI * 0.44);
+        const r = domeRadU * Math.cos(phi);
+        const y = yEave + domeRiseU * Math.sin(phi);
+        const ringCol = ri === 0 ? frameTint : ri === rings ? steelLight : steelMid;
+        for (let si2 = 0; si2 < segs; si2++) {
+          const th0 = (si2 / segs) * Math.PI * 2;
+          const th1 = ((si2 + 1) / segs) * Math.PI * 2;
+          const ax = cx + Math.cos(th0) * r, az = cz + Math.sin(th0) * r;
+          const bx = cx + Math.cos(th1) * r, bz = cz + Math.sin(th1) * r;
+          const segLen = Math.hypot(bx - ax, bz - az) || 1;
+          const mx = (ax + bx) * 0.5, mz = (az + bz) * 0.5;
+          const ux = (bx - ax) / segLen, uz = (bz - az) / segLen;
+          pushOrientedSteelBox(mx, mz, ux, uz, -uz, ux, -segLen * 0.5, segLen * 0.5, -ribW * 0.5, ribW * 0.5, y, y + ribH, ringCol);
+        }
+      }
+
+      for (let si2 = 0; si2 < segs; si2 += 2) {
+        const theta = (si2 / segs) * Math.PI * 2;
+        const ux = Math.cos(theta), uz = Math.sin(theta);
+        const rx = -uz, rz = ux;
+        for (let ri = 0; ri < rings; ri++) {
+          const phi0 = (ri / rings) * (Math.PI * 0.44);
+          const phi1 = ((ri + 1) / rings) * (Math.PI * 0.44);
+          const d0 = domeRadU * Math.cos(phi0);
+          const y0 = yEave + domeRiseU * Math.sin(phi0);
+          const d1 = domeRadU * Math.cos(phi1);
+          const y1 = yEave + domeRiseU * Math.sin(phi1);
+          pushSlopedSteelBeam(cx, cz, rx, rz, ux, uz, -ribW * 0.5, ribW * 0.5, d0, y0, d1, y1, ribH * 0.9, steelMid);
+        }
+      }
+
+      // Perimeter support columns ONLY where 100% clear of ALL track running envelopes
+      const colW = Math.max(0.55 * worldScale, 0.0056);
+      const colCheckRad = colW * 0.8 + 0.008;
+      for (let si2 = 0; si2 < segs; si2++) {
+        const theta = (si2 / segs) * Math.PI * 2;
+        const px = cx + Math.cos(theta) * domeRadU;
+        const pz = cz + Math.sin(theta) * domeRadU;
+        const gY = Math.max(0.003, sampleTerrainY(px, pz)) - 0.012;
+        const clearActualCol = !trackQuery?.isBoxClearOfTracks || trackQuery.isBoxClearOfTracks(px, pz, colCheckRad, gY, yEave);
+        if (clearActualCol && isClearOfAllTrackThroats(px, pz, -1, gY, yEave)) {
+          pushOrientedSteelBox(
+            px, pz, Math.cos(theta), Math.sin(theta), -Math.sin(theta), Math.cos(theta),
+            -colW * 0.5, colW * 0.5, -colW * 0.5, colW * 0.5,
+            gY, yEave + ribH, frameTint
+          );
+        }
+      }
+      continue;
+    }
+
+    // Single-corridor / parallel station: sleek vaulted train shed running cleanly along the track
+    // using the UNIFIED high yEave strictly above ALL tracks passing through the station.
     for (let ai = 0; ai < arms.length; ai++) {
       const arm = arms[ai];
       const ux = Math.sin(arm.angle);
@@ -1941,11 +2049,7 @@ export function buildMultiTrackStationComplexGeometry(
 
       const armRelM = Number.isFinite(arm.railRelElevM) ? arm.railRelElevM : (sc.hasElevated ? 8.0 : 1.6);
       const isElevArm = armRelM >= 3.8;
-      // Compute per-arm roof eave height from THIS arm's own rail elevation so crossing
-      // station decks sit on distinct upper/lower planes instead of forming a coplanar `*` cross.
-      const armClearH = Math.max(isElevArm ? 0.098 : 0.084, (armRelM + 5.2) * elevScale);
-      const yArmBaseEave = maxGroundY + armClearH;
-      const yArmEave = (isElevArm ? yArmBaseEave : Math.min(yEave, yArmBaseEave)) + yEps;
+      const yArmEave = yEave + yEps;
       const yArmMid = yArmEave + vaultRise * 0.68;
       const yArmRidge = yArmEave + vaultRise;
       const armDeckBotY = maxGroundY + Math.max(0.024, (armRelM - 1.2) * elevScale);

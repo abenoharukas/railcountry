@@ -5,6 +5,7 @@ import { applyUrbanViaductsAndGradeSeparation } from '../src/core/gradeSeparatio
 import { TrainSimulator } from '../src/core/trains.js';
 import { UrbanWorldGenerator } from '../src/core/urban.js';
 import { buildUnifiedPlanarRoadGeometries } from '../src/scene/roadNetworkMesh.js';
+import { buildMultiTrackStationComplexGeometry } from '../src/scene/archGeometries.js';
 
 const CASES = [
   { seed: 202618, policy: 'auto', preset: 'bay_mountain' },
@@ -838,6 +839,108 @@ function runAuditCase(cfg) {
   }
   if (threeWayHubs > 0) {
     failures.push(`[STATION_3WAY_HUB_CONFLICT] ${threeWayHubs} stations have 3+ coplanar lines (${sampleThreeWay})`);
+  }
+
+  // 14. [TRAIN_HEADROOM_BLOCKED] Build ACTUAL 3D station complex geometry and verify ZERO steel/glass
+  //     triangles intrude into ANY non-tunnel train's 3D running envelope!
+  const WORLD_S = 0.01;
+  const ELEV_S = 0.0128;
+  const SHED_H_S = 0.0115;
+  const sampleTerrU = (ux, uz) => Math.max(0.003, terrain.sampleElevationWorld(ux / WORLD_S, uz / WORLD_S) * ELEV_S);
+  const railSegs3D = [];
+  for (const c of allCorridors) {
+    if (c.kind === 'urban_metro') continue;
+    const hwU = (c.halfW - 1.2) * WORLD_S;
+    const sts = c.stakes;
+    for (let i = 0; i < sts.length - 1; i++) {
+      const s0 = sts[i], s1 = sts[i + 1];
+      if (s0.struct === 'tunnel' && s1.struct === 'tunnel') continue;
+      railSegs3D.push({
+        name: c.name,
+        x0: s0.x * WORLD_S, z0: s0.z * WORLD_S, y0: s0.designY * ELEV_S + 0.022,
+        x1: s1.x * WORLD_S, z1: s1.z * WORLD_S, y1: s1.designY * ELEV_S + 0.022,
+        hwU
+      });
+    }
+  }
+  const trackQuery = {
+    maxRailYInRadius(ux, uz, radU) {
+      let maxY = -Infinity;
+      const r2 = radU * radU;
+      for (let i = 0; i < railSegs3D.length; i++) {
+        const s = railSegs3D[i];
+        const mx = (s.x0 + s.x1) * 0.5, mz = (s.z0 + s.z1) * 0.5;
+        if ((mx - ux) * (mx - ux) + (mz - uz) * (mz - uz) <= r2) {
+          const y = Math.max(s.y0, s.y1);
+          if (y > maxY) maxY = y;
+        }
+      }
+      return maxY;
+    },
+    isBoxClearOfTracks(ux, uz, radU, yBot, yTop) {
+      for (let i = 0; i < railSegs3D.length; i++) {
+        const s = railSegs3D[i];
+        const minY = Math.min(s.y0, s.y1);
+        const maxY = Math.max(s.y0, s.y1) + 0.062;
+        if (yTop <= minY || yBot >= maxY) continue;
+        const pad = radU + s.hwU;
+        if (ux + pad < Math.min(s.x0, s.x1) || ux - pad > Math.max(s.x0, s.x1) ||
+            uz + pad < Math.min(s.z0, s.z1) || uz - pad > Math.max(s.z0, s.z1)) continue;
+        const vx = s.x1 - s.x0, vz = s.z1 - s.z0;
+        const l2 = vx * vx + vz * vz;
+        const t = l2 > 1e-12 ? Math.max(0, Math.min(1, ((ux - s.x0) * vx + (uz - s.z0) * vz) / l2)) : 0;
+        const dx = ux - (s.x0 + vx * t), dz = uz - (s.z0 + vz * t);
+        if (dx * dx + dz * dz < pad * pad) return false;
+      }
+      return true;
+    }
+  };
+  const complexes = (urbanData.structures || []).filter(s => s.kind === 'station_complex' && !s.isSubwayEntrance);
+  let headroomBlocked = 0;
+  let sampleBlocked = '';
+  if (complexes.length > 0) {
+    const { frameGeo, glassGeo } = buildMultiTrackStationComplexGeometry(
+      complexes, sampleTerrU, WORLD_S, SHED_H_S, ELEV_S, trackQuery
+    );
+    const checkGeo = (geo, label) => {
+      const pos = geo.attributes.position.array;
+      for (let ti = 0; ti < pos.length; ti += 9) {
+        const cx = (pos[ti] + pos[ti + 3] + pos[ti + 6]) / 3;
+        const cy = (pos[ti + 1] + pos[ti + 4] + pos[ti + 7]) / 3;
+        const cz = (pos[ti + 2] + pos[ti + 5] + pos[ti + 8]) / 3;
+        const triMinY = Math.min(pos[ti + 1], pos[ti + 4], pos[ti + 7]);
+        const triMaxY = Math.max(pos[ti + 1], pos[ti + 4], pos[ti + 7]);
+        for (let si = 0; si < railSegs3D.length; si++) {
+          const s = railSegs3D[si];
+          const envMinX = Math.min(s.x0, s.x1) - s.hwU;
+          const envMaxX = Math.max(s.x0, s.x1) + s.hwU;
+          const envMinZ = Math.min(s.z0, s.z1) - s.hwU;
+          const envMaxZ = Math.max(s.z0, s.z1) + s.hwU;
+          if (cx < envMinX || cx > envMaxX || cz < envMinZ || cz > envMaxZ) continue;
+          const vx = s.x1 - s.x0, vz = s.z1 - s.z0;
+          const l2 = vx * vx + vz * vz;
+          const t = l2 > 1e-12 ? Math.max(0, Math.min(1, ((cx - s.x0) * vx + (cz - s.z0) * vz) / l2)) : 0;
+          const dx = cx - (s.x0 + vx * t), dz = cz - (s.z0 + vz * t);
+          if (dx * dx + dz * dz >= s.hwU * s.hwU) continue;
+          const railY = s.y0 + (s.y1 - s.y0) * t;
+          // Train running envelope: rail top +0.008 (~0.6m) to +0.056 (~4.4m)
+          if (triMaxY > railY + 0.008 && triMinY < railY + 0.056 && cy > railY + 0.006 && cy < railY + 0.058) {
+            headroomBlocked++;
+            if (!sampleBlocked) {
+              sampleBlocked = `${label} @ (${(cx / WORLD_S).toFixed(0)},${(cz / WORLD_S).toFixed(0)}) y=${((cy - railY) / ELEV_S).toFixed(2)}m above ${s.name}`;
+            }
+            break;
+          }
+        }
+      }
+    };
+    checkGeo(frameGeo, 'steel');
+    checkGeo(glassGeo, 'glass');
+    frameGeo.dispose();
+    glassGeo.dispose();
+  }
+  if (headroomBlocked > 0) {
+    failures.push(`[TRAIN_HEADROOM_BLOCKED] ${headroomBlocked} station steel/glass triangles inside train envelope (${sampleBlocked})`);
   }
 
   console.log(`\n=== Case seed=${cfg.seed} policy=${cfg.policy} preset=${cfg.preset}: ${failures.length} issues ===`);
