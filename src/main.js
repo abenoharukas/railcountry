@@ -49,7 +49,8 @@ class RailCountryApp {
       onAddStationClick: (wx, wz) => this.handleAddCustomStation(wx, wz),
       onConstructionProgress: prog => this.updateConstructionTicker(prog),
       onCameraChange: cam => this.updateCameraHud(cam),
-      onAtmosphereChange: (hours, mode) => this._syncAtmosphereUI(hours, mode, true)
+      onAtmosphereChange: (hours, mode) => this._syncAtmosphereUI(hours, mode, true),
+      onChunkDetailProgress: stats => this._updateRegionSubtitle(stats)
     });
 
     // Default 1x real-time simulation & construction playback speed
@@ -459,11 +460,7 @@ class RailCountryApp {
     // Generate cities, 1km TOD station neighborhoods, intercity highways & forests respecting all rail corridors!
     this.urbanData = this.urbanGen.generate(this.stations, this.lines, this.urbanRailData);
 
-    const areaKm2 = (this.state.widthKm * this.state.heightKm).toLocaleString();
-    const bldgCount = (this.urbanData.buildings.length + this.urbanData.stationStructures.length).toLocaleString();
-    const uSum = this.urbanRailData.summary;
-    document.getElementById('region-subtitle').textContent =
-      `幅面 ${this.state.widthKm} × ${this.state.heightKm} km (${areaKm2} km²) · ${uSum.totalStationNodes} 座车站 · 主线 ${this.lines.length + uSum.trunkLineCount} 条 + 支线 ${uSum.branchLineCount} 条 (含海岸线 ${uSum.coastalLineCount} 条) · 建筑 ${bldgCount} 栋`;
+    this._updateRegionSubtitle(this.urbanData.loadedStats);
 
     this.scene.setWorld(this.terrain, this.stations, this.lines, this.urbanData, this.urbanRailData, { animateConstruction });
     if (resetCamera) {
@@ -476,6 +473,23 @@ class RailCountryApp {
     if (this.state.selectedLineId) {
       const stillExists = this.lines.find(l => l.id === this.state.selectedLineId);
       this.handleSelectLine(stillExists ? stillExists.id : null);
+    }
+  }
+
+  _updateRegionSubtitle(loadedStats = null) {
+    if (!this.urbanRailData || !this.urbanData) return;
+    const areaKm2 = (this.state.widthKm * this.state.heightKm).toLocaleString();
+    const uSum = this.urbanRailData.summary;
+    const stats = loadedStats || this.urbanData.loadedStats;
+    const bldgNum = (stats ? stats.buildings : this.urbanData.buildings.length) + this.urbanData.stationStructures.length;
+    const detailSuffix =
+      stats && stats.bldgChunks > 0
+        ? `已按需细化建筑 ${bldgNum.toLocaleString()} 栋`
+        : '主干路网就绪 · 放大视角按区块生成支路与建筑';
+    const el = document.getElementById('region-subtitle');
+    if (el) {
+      el.textContent =
+        `幅面 ${this.state.widthKm} × ${this.state.heightKm} km (${areaKm2} km²) · ${uSum.totalStationNodes} 座车站 · 主线 ${this.lines.length + uSum.trunkLineCount} 条 + 支线 ${uSum.branchLineCount} 条 (含海岸线 ${uSum.coastalLineCount} 条) · ${detailSuffix}`;
     }
   }
 

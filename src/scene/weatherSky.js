@@ -492,8 +492,8 @@ export class WeatherSky {
       cloudShad.lerp(_cB.setHex(0x131c2b), nightFactor);
     }
 
-    // Sun / directional light color
-    const sunCol = new THREE.Color(0xfff5e4);
+    // Sun / directional light color (warm golden-ivory daylight key)
+    const sunCol = new THREE.Color(0xfff2da);
     if (twilight > 0.001) {
       sunCol.lerp(_cB.setHex(0xff9254), twilight * 0.88);
     }
@@ -543,22 +543,22 @@ export class WeatherSky {
     const mainLightDir = nightFactor > 0.78 ? moonDir : sunDir;
     const mainLightColor = new THREE.Color().copy(sunCol).lerp(_cB.setHex(0x8fb0dc), smoothstep(0.45, 0.92, nightFactor));
     const mainLightIntensity =
-      (dayFactor * 1.42 + twilight * 0.86) * wp.sunMul +
+      (dayFactor * 2.08 + twilight * 0.96) * wp.sunMul +
       nightFactor * 0.34 * Math.max(0.45, wp.sunMul);
 
-    const hemiSky = new THREE.Color(0xf4f7fa)
+    const hemiSky = new THREE.Color(0xd5e4f5)
       .lerp(_cA.setHex(0xd99b7e), twilight * 0.55)
       .lerp(_cB.setHex(0x243858), nightFactor);
-    const hemiGround = new THREE.Color(0xa9b49a)
+    const hemiGround = new THREE.Color(0x8a9183)
       .lerp(_cA.setHex(0x6e5c54), twilight * 0.45)
       .lerp(_cB.setHex(0x141c28), nightFactor);
-    const hemiIntensity = (1.10 * (1.0 - nightFactor * 0.72)) * wp.ambMul;
+    const hemiIntensity = (0.58 * (1.0 - nightFactor * 0.58)) * wp.ambMul;
 
-    const fillIntensity = (0.45 * (1.0 - nightFactor * 0.68)) * wp.ambMul;
+    const fillIntensity = (0.14 * (1.0 - nightFactor * 0.50)) * wp.ambMul;
     const fogColor = new THREE.Color().copy(horizonColor).lerp(zenithColor, 0.14);
     const fogDensity = 0.00032 * wp.fogMul;
 
-    const skyReflectColor = new THREE.Color(0x567e9e)
+    const skyReflectColor = new THREE.Color(0x74aeb6)
       .lerp(_cA.setHex(0xd97d54), twilight * 0.72)
       .lerp(_cB.setHex(0x16243b), nightFactor);
 

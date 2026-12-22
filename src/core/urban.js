@@ -1941,8 +1941,7 @@ export class UrbanWorldGenerator {
           }
         }
 
-        // Periodic 90° perpendicular cross-connectors between Left & Right flanking roads along corridors (~210m spacing)
-        // PLUS automatic turnaround cross-ties right where ground corridors transition onto bridges or into tunnels!
+        // Periodic 90° arterial cross-connectors (~480m spacing) + portal turnarounds where ground corridors enter bridges/tunnels
         let crossAcc = 0;
         for (let i = 1; i < stakes.length - 1; i++) {
           const s = stakes[i];
@@ -1954,7 +1953,7 @@ export class UrbanWorldGenerator {
             (prevStruct === 'bridge' || prevStruct === 'tunnel' || nextStruct === 'bridge' || nextStruct === 'tunnel');
 
           crossAcc += Math.hypot(s.x - stakes[i - 1].x, s.z - stakes[i - 1].z);
-          if (!isPortalGround && crossAcc < 210) continue;
+          if (!isPortalGround && crossAcc < 480) continue;
           if (!isGround || isInsideAnyPlaza(s.x, s.z, -24)) continue;
           crossAcc = 0;
           const nx = -s.tz;
@@ -1964,7 +1963,7 @@ export class UrbanWorldGenerator {
           const rx = s.x - nx * flankOffM;
           const rz = s.z - nz * flankOffM;
           roadGraph.addSegment(lx, lz, rx, rz, {
-            isArterial: false,
+            isArterial: true,
             kind: 'corridor_cross',
             snapEndRadiusM: 12.0,
             minLenM: 16,
@@ -1973,7 +1972,7 @@ export class UrbanWorldGenerator {
               const mz = (az + bz) * 0.5;
               if (isInsideAnyPlaza(mx, mz, 1.8)) return false;
               if (!isBuildable(ax, az) || !isBuildable(bx, bz)) return false;
-              return isSegClearOfInfra(ax, az, bx, bz, 3.4, { allowRailCrossAngle: 1.05 });
+              return isSegClearOfInfra(ax, az, bx, bz, 5.2, { allowRailCrossAngle: 1.05 });
             }
           });
         }
@@ -1989,7 +1988,8 @@ export class UrbanWorldGenerator {
       return isPointClearOfHighways(mx, mz, 10.5) && isPointClearOfStationBoxes(mx, mz, 6.2);
     });
 
-    // 8. THIRD: Build 360°-Closed Non-Circular Irregular Polygonal Street Loops ("形式上围成一个圈儿，但是不要是圆，不要搞成扇形!") + Radial Spokes
+    // 8. THIRD (MACRO FRAMEWORK ONLY): Build Primary Arterial Boulevards & Radial Avenues
+    // Local neighborhood block streets, houses, and trees are deferred to on-demand per-chunk zoom hydration (`generateChunkDetail`)!
     const isValidDistrictSeg = (ax, az, bx, bz, isArt, refElev = 140) => {
       const mx = (ax + bx) * 0.5;
       const mz = (az + bz) * 0.5;
@@ -2000,7 +2000,6 @@ export class UrbanWorldGenerator {
       return isSegClearOfInfra(ax, az, bx, bz, isArt ? 5.6 : 3.4, { allowRailCrossAngle: 0.62 });
     };
 
-    // Push any ring/spoke vertex off railway medians (onto/outside ±15m rail_flank) and off golden highways!
     const nudgePointClearOfInfra = (px, pz, ox, oz) => {
       let x = px;
       let z = pz;
@@ -2080,8 +2079,6 @@ export class UrbanWorldGenerator {
       return { x, z };
     };
 
-    // Exact symmetric Voronoi ray cap across ALL active stations so Station #1 never invades Station #2's inner rings,
-    // while outer rings of adjacent stations (e.g. 霞苑口–琴音台–千鹤桥) overlap ~18m and weld into one continuous belt!
     const activePlazaNodes = orderedNodes.filter((n) => !n.sharedPlazaId && n.plazaPoly);
     const maxVoronoiRayReach = (nd, ux, uz, maxEucR) => {
       let capR = maxEucR;
@@ -2124,26 +2121,23 @@ export class UrbanWorldGenerator {
       return Math.max(68, capR);
     };
 
-    // Connect a straight polygonal ring sub-edge pA -> pB; if a curving railway crosses it at a shallow angle (<42°),
-    // route cleanly via a 90° perpendicular cross-track street between Left & Right rail_flank so 360° closure never breaks!
-    const connectRingEdgeAcrossInfra = (pA, pB, isArtBlock, ndId, refElev) => {
+    const connectRingEdgeAcrossInfra = (pA, pB, ndId, refElev) => {
       const span = Math.hypot(pB.x - pA.x, pB.z - pA.z);
       if (span < 9.5) return { added: false };
 
       const direct = roadGraph.addSegment(pA.x, pA.z, pB.x, pB.z, {
-        isArterial: isArtBlock,
+        isArterial: true,
         kind: 'block_chord',
         stationId: ndId,
         stopAtFirstHit: false,
         snapEndRadiusM: 18.0,
         minLenM: 9.5,
-        isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, isArtBlock, refElev)
+        isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, true, refElev)
       });
       if (direct.added && Math.hypot(direct.endX - pB.x, direct.endZ - pB.z) <= 20.0) {
         return direct;
       }
 
-      // Check if a nearby railway segment blocked or truncated pA -> pB at a shallow crossing angle
       const rc0 = Math.floor((Math.min(pA.x, pB.x) - 24) / railHashCellM);
       const rc1 = Math.floor((Math.max(pA.x, pB.x) + 24) / railHashCellM);
       const rr0 = Math.floor((Math.min(pA.z, pB.z) - 24) / railHashCellM);
@@ -2186,84 +2180,61 @@ export class UrbanWorldGenerator {
       const gA = { x: cxPt + nx * bridgeOff, z: czPt + nz * bridgeOff };
       const gB = { x: cxPt - nx * bridgeOff, z: czPt - nz * bridgeOff };
 
-      // 1. Approach side-A rail_flank (directly to gA or perpendicular drop onto rail_flank)
       if (Math.hypot(gA.x - pA.x, gA.z - pA.z) >= 9.5) {
-        const rA = roadGraph.addSegment(pA.x, pA.z, gA.x, gA.z, {
-          isArterial: isArtBlock,
+        roadGraph.addSegment(pA.x, pA.z, gA.x, gA.z, {
+          isArterial: true,
           kind: 'block_chord',
           stationId: ndId,
           snapEndRadiusM: 18.0,
           minLenM: 9.0,
-          isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, isArtBlock, refElev)
+          isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, true, refElev)
         });
-        if (!rA.added) {
-          const tA = Math.max(0, Math.min(1, ((pA.x - hitRail.x0) * tx + (pA.z - hitRail.z0) * tz) / rLen));
-          const dropA = { x: hitRail.x0 + rdx * tA + nx * bridgeOff, z: hitRail.z0 + rdz * tA + nz * bridgeOff };
-          roadGraph.addSegment(pA.x, pA.z, dropA.x, dropA.z, {
-            isArterial: false,
-            kind: 'block_chord',
-            stationId: ndId,
-            snapEndRadiusM: 18.0,
-            minLenM: 9.0,
-            isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, refElev)
-          });
-        }
       }
-      // 2. Exact 90° perpendicular cross-track bridge between Left & Right rail_flank
       const rCross = roadGraph.addSegment(gA.x, gA.z, gB.x, gB.z, {
-        isArterial: false,
+        isArterial: true,
         kind: 'corridor_cross',
         stationId: ndId,
         snapEndRadiusM: 14.0,
         minLenM: 14.0,
-        isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, refElev)
+        isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, true, refElev)
       });
-      // 3. Depart side-B rail_flank to pB
       if (Math.hypot(pB.x - gB.x, pB.z - gB.z) >= 9.5) {
-        const rB = roadGraph.addSegment(gB.x, gB.z, pB.x, pB.z, {
-          isArterial: isArtBlock,
+        roadGraph.addSegment(gB.x, gB.z, pB.x, pB.z, {
+          isArterial: true,
           kind: 'block_chord',
           stationId: ndId,
           snapEndRadiusM: 18.0,
           minLenM: 9.0,
-          isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, isArtBlock, refElev)
+          isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, true, refElev)
         });
-        if (!rB.added) {
-          const tB = Math.max(0, Math.min(1, ((pB.x - hitRail.x0) * tx + (pB.z - hitRail.z0) * tz) / rLen));
-          const dropB = { x: hitRail.x0 + rdx * tB - nx * bridgeOff, z: hitRail.z0 + rdz * tB - nz * bridgeOff };
-          roadGraph.addSegment(dropB.x, dropB.z, pB.x, pB.z, {
-            isArterial: false,
-            kind: 'block_chord',
-            stationId: ndId,
-            snapEndRadiusM: 18.0,
-            minLenM: 9.0,
-            isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, refElev)
-          });
-        }
       }
       return rCross;
     };
 
+    // Only build primary arterial ring boulevards & radial avenues around cities, subcenters & major commuter towns!
     for (let ni = 0; ni < activePlazaNodes.length; ni++) {
       const nd = activePlazaNodes[ni];
       const isMain = nd.nodeType === 'main_city';
       const isSub = nd.nodeType === 'subcenter';
+      const isTown = nd.nodeType === 'commuter_town';
+      if (!isMain && !isSub && !isTown && nd.coreR < 110) continue;
+
       const plaza = nd.plazaPoly;
       const poly = nd.districtPoly;
       const uVerts = poly.vertices;
       const M = uVerts.length;
       const refElev = nd.elevation + 65;
 
-      // Adaptive polygonal ring levels: ~66m inside core, ~56m across 2-row 一户建 residential rings
+      // 1-2 wide arterial boulevard rings defining urban superblocks (no 56m micro-alley rings at startup!)
       const ringLevels = [];
-      let curR = Math.max(plaza.rBound * 0.96, 36) + (nd.coreR > 0 ? 50 : 42);
-      while (curR <= nd.catchR * 0.97) {
-        ringLevels.push(curR);
-        curR += curR < nd.coreR ? 66 : 56;
+      const r0 = Math.min(nd.catchR * 0.86, Math.max(plaza.rBound + 75, nd.coreR > 0 ? nd.coreR : 185));
+      if (r0 <= nd.catchR * 0.92) ringLevels.push(r0);
+      if (isMain && nd.catchR >= 560) {
+        const r1 = Math.min(nd.catchR * 0.88, r0 + 280);
+        if (r1 - r0 >= 165) ringLevels.push(r1);
       }
       if (ringLevels.length === 0) continue;
 
-      // Precompute M organic corner vertices V[di][k] with circular radius smoothing so ring chords never slant at acute angles!
       const V = Array.from({ length: ringLevels.length }, () => new Array(M));
       for (let di = 0; di < ringLevels.length; di++) {
         const R = ringLevels[di];
@@ -2300,141 +2271,59 @@ export class UrbanWorldGenerator {
         }
       }
 
-      // 8a. FIRST: Build 360°-Closed Non-Circular Straight-Edged Irregular Polygonal Street Loops!
-      // Uses dyadic (1, 2, or 4) strictly collinear points along each polygon side so blocks stay well-proportioned
-      // (~65-115m wide × 56m deep) while every ring facet stays 100% straight (NEVER bowed outward into a circle!).
-      const facetSubPts = Array.from({ length: ringLevels.length }, () => new Array(M).fill(null));
+      // 8a. Primary Arterial Boulevard Rings
       for (let di = 0; di < ringLevels.length; di++) {
-        const R = ringLevels[di];
-        const isArtBlock = nd.coreR >= 115 && (isMain || isSub) && di === 0;
-
         for (let k = 0; k < M; k++) {
           const kn = (k + 1) % M;
           if (di > 0 && V[di - 1][k].clamped && V[di - 1][kn].clamped) continue;
-
           const pA = V[di][k];
           const pB = V[di][kn];
           const facetLen = Math.hypot(pB.x - pA.x, pB.z - pA.z);
-          const targetW = R <= nd.coreR ? 128 : 98;
-          const subCount = facetLen > targetW * 2.75 ? 4 : facetLen > targetW * 1.25 ? 2 : 1;
-
-          const colPts = new Array(subCount + 1);
-          colPts[0] = pA;
-          colPts[subCount] = pB;
-          for (let s = 1; s < subCount; s++) {
+          const subCount = facetLen > 280 ? 2 : 1;
+          let prev = pA;
+          for (let s = 1; s <= subCount; s++) {
             const u = s / subCount;
-            colPts[s] = nudgePointClearOfInfra(
-              pA.x + (pB.x - pA.x) * u,
-              pA.z + (pB.z - pA.z) * u,
-              nd.x,
-              nd.z
-            );
-          }
-          facetSubPts[di][k] = { subCount, colPts };
-
-          for (let s = 0; s < subCount; s++) {
-            connectRingEdgeAcrossInfra(colPts[s], colPts[s + 1], isArtBlock, nd.id, refElev);
+            const cur = s === subCount
+              ? pB
+              : nudgePointClearOfInfra(pA.x + (pB.x - pA.x) * u, pA.z + (pB.z - pA.z) * u, nd.x, nd.z);
+            connectRingEdgeAcrossInfra(prev, cur, nd.id, refElev);
+            prev = cur;
           }
         }
       }
 
-      // 8b. SECOND: Connect Radial Corner Spokes & Dyadic Residential Sub-Spokes through the Closed Polygonal Rings!
+      // 8b. Primary Arterial Radial Avenues (4-8 clean avenues per city/subcenter)
       const railRays = poly.rays;
       for (let k = 0; k < M; k++) {
+        if (!isMain && k % 2 !== 0) continue;
         const uv = uVerts[k];
         let minRailDiff = Math.PI;
         for (let ri = 0; ri < railRays.length; ri++) {
           const diff = Math.abs(Math.atan2(Math.sin(uv.ang - railRays[ri]), Math.cos(uv.ang - railRays[ri])));
           if (diff < minRailDiff) minRailDiff = diff;
         }
+        if (minRailDiff < 0.24) continue;
 
-        const isArtSpoke = nd.coreR >= 90 && (isMain || (k % 2 === 0));
         const plazaExitPt = rayExitOnConvexPlaza(nd.x, nd.z, uv.ux, uv.uz, plaza);
-        let prevPt = minRailDiff >= 0.24 ? plazaExitPt : null;
-
+        let prevPt = plazaExitPt;
         for (let di = 0; di < ringLevels.length; di++) {
           if (di > 0 && V[di - 1][k].clamped) break;
           const cur = V[di][k];
-          const isArt = isArtSpoke && ringLevels[di] <= Math.max(95, nd.coreR * 1.08);
-          if (!prevPt) {
-            // Try direct under-viaduct or flank-side connection from station_loop to Ring 0 first!
-            const tryExit = roadGraph.addSegment(plazaExitPt.x, plazaExitPt.z, cur.x, cur.z, {
-              isArterial: isArt,
-              kind: 'spoke',
-              stationId: nd.id,
-              stopAtFirstHit: false,
-              snapEndRadiusM: 14.0,
-              minLenM: 8.5,
-              isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, isArt, refElev)
-            });
-            if (tryExit.added) {
-              prevPt = { x: tryExit.endX, z: tryExit.endZ };
-            } else if (cur.eucR * Math.sin(Math.max(0.16, minRailDiff)) >= 20.0) {
-              prevPt = { x: cur.x, z: cur.z };
-            }
-            continue;
-          }
           const res = roadGraph.addSegment(prevPt.x, prevPt.z, cur.x, cur.z, {
-            isArterial: isArt,
+            isArterial: true,
             kind: 'spoke',
             stationId: nd.id,
             stopAtFirstHit: false,
-            snapEndRadiusM: 14.0,
-            minLenM: 8.5,
-            isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, isArt, refElev)
+            snapEndRadiusM: 15.0,
+            minLenM: 10.0,
+            isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, true, refElev)
           });
           prevPt = res.added ? { x: res.endX, z: res.endZ } : { x: cur.x, z: cur.z };
         }
       }
-
-      // Connect continuous radial residential alleys (sub_spoke) at dyadic fractions u = 1/2, 1/4, 3/4
-      for (let k = 0; k < M; k++) {
-        const kn = (k + 1) % M;
-        for (const uFrac of [0.5, 0.25, 0.75]) {
-          let prevSub = null;
-          for (let di = 0; di < ringLevels.length; di++) {
-            const info = facetSubPts[di][k];
-            if (!info) {
-              prevSub = null;
-              continue;
-            }
-            const idx = uFrac * info.subCount;
-            if (Math.abs(idx - Math.round(idx)) > 1e-4) {
-              prevSub = null;
-              continue;
-            }
-            const curSub = info.colPts[Math.round(idx)];
-            if (!prevSub && di > 0) {
-              // Anchor cleanly onto the straight midpoint of ring di - 1!
-              const pPrevA = V[di - 1][k];
-              const pPrevB = V[di - 1][kn];
-              prevSub = nudgePointClearOfInfra(
-                pPrevA.x + (pPrevB.x - pPrevA.x) * uFrac,
-                pPrevA.z + (pPrevB.z - pPrevA.z) * uFrac,
-                nd.x,
-                nd.z
-              );
-            }
-            if (prevSub) {
-              const res = roadGraph.addSegment(prevSub.x, prevSub.z, curSub.x, curSub.z, {
-                isArterial: false,
-                kind: 'sub_spoke',
-                stationId: nd.id,
-                stopAtFirstHit: false,
-                snapEndRadiusM: 13.5,
-                minLenM: 10.0,
-                isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, refElev)
-              });
-              prevSub = res.added ? { x: res.endX, z: res.endZ } : curSub;
-            } else {
-              prevSub = curSub;
-            }
-          }
-        }
-      }
     }
 
-    // 8c. FOURTH: Inter-District Gabriel Collector Roads connecting neighboring districts & towns across plains!
+    // 8c. FOURTH: Inter-District Gabriel Collector Avenues connecting neighboring cities & towns across plains!
     const gabrielEdges = [];
     for (let i = 0; i < activePlazaNodes.length; i++) {
       const a = activePlazaNodes[i];
@@ -2468,115 +2357,31 @@ export class UrbanWorldGenerator {
       const endPt = rayExitOnConvexPlaza(b.x, b.z, -dirX, -dirZ, b.plazaPoly);
       const span = Math.hypot(endPt.x - startPt.x, endPt.z - startPt.z);
       if (span < 45) continue;
-      const steps = Math.max(4, Math.round(span / 68));
+      const steps = Math.max(3, Math.round(span / 120));
       const perpX = -dirZ;
       const perpZ = dirX;
-      const bowAmp = Math.min(62, span * 0.052) * (gi % 2 === 0 ? 1 : -1);
+      const bowAmp = Math.min(58, span * 0.048) * (gi % 2 === 0 ? 1 : -1);
 
       let prevX = startPt.x;
       let prevZ = startPt.z;
       for (let s = 1; s <= steps; s++) {
         const t = s / steps;
-        const bow = (Math.sin(t * Math.PI) + 0.28 * Math.sin(t * Math.PI * 2)) * bowAmp;
+        const bow = (Math.sin(t * Math.PI) + 0.25 * Math.sin(t * Math.PI * 2)) * bowAmp;
         const nxPt = startPt.x + (endPt.x - startPt.x) * t + perpX * bow;
         const nzPt = startPt.z + (endPt.z - startPt.z) * t + perpZ * bow;
         roadGraph.addSegment(prevX, prevZ, nxPt, nzPt, {
-          isArterial: dist <= 1850,
+          isArterial: true,
           kind: 'district_connector',
           snapEndRadiusM: 18.0,
           minLenM: 12.0,
-          isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, dist <= 1850, 210)
+          isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, true, 210)
         });
         prevX = nxPt;
         prevZ = nzPt;
       }
     }
 
-    // 8d. FIFTH: Countryside & Farmland Road Network across buildable lowland plains (no empty roadless voids!)
-    const ruralCellM = 340;
-    const rCols = Math.floor((this.terrain.widthM - 400) / ruralCellM);
-    const rRows = Math.floor((this.terrain.heightM - 400) / ruralCellM);
-    const rOriginX = -rCols * ruralCellM * 0.5;
-    const rOriginZ = -rRows * ruralCellM * 0.5;
-
-    const isNearSettledRegion = (wx, wz) => {
-      const rad = 3600;
-      const c0 = Math.floor((wx - rad) / nodeCellM);
-      const c1 = Math.floor((wx + rad) / nodeCellM);
-      const r0 = Math.floor((wz - rad) / nodeCellM);
-      const r1 = Math.floor((wz + rad) / nodeCellM);
-      for (let cx = c0; cx <= c1; cx++) {
-        for (let cz = r0; cz <= r1; cz++) {
-          const bkt = nodeHash.get(packGridKey(cx, cz));
-          if (!bkt) continue;
-          for (let i = 0; i < bkt.length; i++) {
-            const nd = bkt[i];
-            if (Math.hypot(wx - nd.x, wz - nd.z) <= rad) return true;
-          }
-        }
-      }
-      return false;
-    };
-
-    const ruralVertex = (ic, ir) => {
-      const bx = rOriginX + ic * ruralCellM;
-      const bz = rOriginZ + ir * ruralCellM;
-      const wx = bx + Math.sin(bz * 0.0014 + ic * 0.7) * 44 + Math.cos(bx * 0.0011) * 24;
-      const wz = bz + Math.cos(bx * 0.0013 - ir * 0.6) * 44 + Math.sin(bz * 0.0012) * 24;
-      return { x: wx, z: wz };
-    };
-
-    const isRuralPlainPoint = (wx, wz) => {
-      if (Math.abs(wx) > halfWM - 160 || Math.abs(wz) > halfHM - 160) return false;
-      const h = this.terrain.sampleElevationWorld(wx, wz);
-      if (h < 1.6 || h > 92) return false;
-      if (this.terrain.sampleRiverWorld(wx, wz) > 0.30) return false;
-      const { c, r } = this.terrain.worldToGrid(wx, wz);
-      if (this.terrain.slope[this.terrain.idx(c, r)] > 44) return false;
-      return isNearSettledRegion(wx, wz);
-    };
-
-    const tryAddRuralEdge = (pA, pB) => {
-      const mx = (pA.x + pB.x) * 0.5;
-      const mz = (pA.z + pB.z) * 0.5;
-      if (!isRuralPlainPoint(pA.x, pA.z) || !isRuralPlainPoint(pB.x, pB.z) || !isRuralPlainPoint(mx, mz)) return;
-      const todA = evaluateTodAtPoint(pA.x, pA.z);
-      const todB = evaluateTodAtPoint(pB.x, pB.z);
-      const inDenseA = todA && (todA.zone === 2 || todA.houseProgress < 0.78);
-      const inDenseB = todB && (todB.zone === 2 || todB.houseProgress < 0.78);
-      if (inDenseA && inDenseB) return;
-
-      const subSteps = 3;
-      let prevX = pA.x;
-      let prevZ = pA.z;
-      for (let s = 1; s <= subSteps; s++) {
-        const t = s / subSteps;
-        const nxPt = pA.x + (pB.x - pA.x) * t;
-        const nzPt = pA.z + (pB.z - pA.z) * t;
-        const todSub = evaluateTodAtPoint((prevX + nxPt) * 0.5, (prevZ + nzPt) * 0.5);
-        if (!(todSub && (todSub.zone === 2 || todSub.houseProgress < 0.74))) {
-          roadGraph.addSegment(prevX, prevZ, nxPt, nzPt, {
-            isArterial: false,
-            kind: 'rural_road',
-            snapEndRadiusM: 22.0,
-            minLenM: 14.0,
-            isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, 140)
-          });
-        }
-        prevX = nxPt;
-        prevZ = nzPt;
-      }
-    };
-
-    for (let ir = 0; ir <= rRows; ir++) {
-      for (let ic = 0; ic <= rCols; ic++) {
-        const p = ruralVertex(ic, ir);
-        if (ic < rCols) tryAddRuralEdge(p, ruralVertex(ic + 1, ir));
-        if (ir < rRows) tryAddRuralEdge(p, ruralVertex(ic, ir + 1));
-      }
-    }
-
-    // 8e. Connect Intercity Highway Forecourt Anchors into Station Plaza Loops & Heal Whole-Map Road Topology
+    // 8e. Connect Intercity Highway Forecourt Anchors into Station Plaza Loops & Heal Arterial Skeleton
     const nodeById = new Map(allTodNodes.map((n) => [n.id, n]));
     for (let hi = 0; hi < highways.length; hi++) {
       const hwy = highways[hi];
@@ -2610,292 +2415,123 @@ export class UrbanWorldGenerator {
       }
     }
 
-    const canBridge = (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, 320);
-    roadGraph.connectPlazaLoopsToSurroundingStreets(155, canBridge);
-    roadGraph.stitchDeadEnds(88, canBridge);
-    roadGraph.pruneDanglingStubs(110, 5);
+    const canArterialBridge = (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, true, 320);
+    roadGraph.connectPlazaLoopsToSurroundingStreets(165, canArterialBridge);
+    roadGraph.stitchDeadEnds(85, canArterialBridge);
+    roadGraph.pruneDanglingStubs(95, 3);
     roadGraph.bridgeAndCleanComponents({
-      maxBridgeDistM: 340,
-      minComponentEdges: 6,
-      canConnectBridge: canBridge
+      maxBridgeDistM: 320,
+      minComponentEdges: 4,
+      canConnectBridge: canArterialBridge
     });
-    roadGraph.connectPlazaLoopsToSurroundingStreets(185, canBridge);
-    roadGraph.pruneDanglingStubs(95, 4);
     roadGraph.ensureArterialContinuity(420);
 
-    // Connect nearby urban streets & dead-ends/bends cleanly into ground intercity highway centerlines
-    // (eliminating parallel/corner streets that stop ~10m short of a highway behind an unbroken curb!)
-    for (let hi = 0; hi < highways.length; hi++) {
-      const hwy = highways[hi];
-      const pts = hwy.points;
-      if (!pts || pts.length < 2) continue;
-
-      // Sample actual Catmull-Rom curve points so connector spurs land squarely on the rendered highway centerline!
-      let approxLen = 0;
-      for (let i = 0; i < pts.length - 1; i++) {
-        approxLen += Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].z - pts[i].z);
-      }
-      const steps = Math.max(8, Math.ceil(approxLen / 24));
-      const dense = [];
-      let cumM = 0;
-      for (let s = 0; s <= steps; s++) {
-        const u = s / steps;
-        const scaled = u * (pts.length - 1);
-        const idx = Math.min(pts.length - 2, Math.floor(scaled));
-        const f = scaled - idx;
-        const p0 = pts[Math.max(0, idx - 1)];
-        const p1 = pts[idx];
-        const p2 = pts[idx + 1];
-        const p3 = pts[Math.min(pts.length - 1, idx + 2)];
-        const f2 = f * f, f3 = f2 * f;
-        const x = 0.5 * ((2 * p1.x) + (-p0.x + p2.x) * f + (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * f2 + (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * f3);
-        const z = 0.5 * ((2 * p1.z) + (-p0.z + p2.z) * f + (2 * p0.z - 5 * p1.z + 4 * p2.z - p3.z) * f2 + (-p0.z + 3 * p1.z - 3 * p2.z + p3.z) * f3);
-        if (s > 0) cumM += Math.hypot(x - dense[s - 1].x, z - dense[s - 1].z);
-        dense.push({ x, z, distM: cumM });
-      }
-
-      const bucketBest = new Map(); // bucketId (every 44m along highway) -> { nd, px, pz, score, isArt }
-      const origNodesLen = roadGraph.nodes.length;
-      for (let si = 0; si < dense.length - 1; si++) {
-        const a = dense[si], b = dense[si + 1];
-        const mx = (a.x + b.x) * 0.5, mz = (a.z + b.z) * 0.5;
-        if (this.terrain.sampleElevationWorld(mx, mz) < 1.2) continue;
-        if (this.terrain.sampleRiverWorld(mx, mz) > 0.28) continue;
-
-        const minX = Math.min(a.x, b.x), maxX = Math.max(a.x, b.x);
-        const minZ = Math.min(a.z, b.z), maxZ = Math.max(a.z, b.z);
-        const nearEdges = roadGraph.queryActiveEdgesInBox(minX, minZ, maxX, maxZ, 26.0);
-        if (nearEdges.length === 0) continue;
-
-        const vx = b.x - a.x, vz = b.z - a.z;
-        const l2 = vx * vx + vz * vz;
-        if (l2 < 1e-4) continue;
-
-        const seenNodes = new Set();
-        for (let ei = 0; ei < nearEdges.length; ei++) {
-          const e = nearEdges[ei];
-          for (const nid of [e.u, e.v]) {
-            if (nid >= origNodesLen || seenNodes.has(nid)) continue;
-            seenNodes.add(nid);
-            const nd = roadGraph.nodes[nid];
-            if (!nd || nd.adj.size === 0 || isInsideAnyPlaza(nd.x, nd.z, 1.5)) continue;
-            const t = Math.max(0, Math.min(1, ((nd.x - a.x) * vx + (nd.z - a.z) * vz) / l2));
-            const px = a.x + vx * t;
-            const pz = a.z + vz * t;
-            const d = Math.hypot(nd.x - px, nd.z - pz);
-            if (d < 4.5 || d > 25.0) continue;
-
-            // Favor dead-ends (deg 1) & corner vertices (deg 2) closest to the highway
-            const degBonus = nd.adj.size === 1 ? -6.0 : (nd.adj.size === 2 ? -3.0 : 0.0);
-            const score = d + degBonus;
-            const alongM = a.distM + Math.sqrt(l2) * t;
-            const bktId = Math.floor(alongM / 44);
-            const prev = bucketBest.get(bktId);
-            if (!prev || score < prev.score) {
-              let hasArt = false;
-              for (const adjEid of nd.adj) {
-                if (roadGraph.edges[adjEid]?.isArterial) { hasArt = true; break; }
-              }
-              bucketBest.set(bktId, { nd, px, pz, score, isArt: hasArt });
-            }
-          }
-        }
-      }
-
-      for (const cand of bucketBest.values()) {
-        const { nd, px, pz, isArt } = cand;
-        if (!isBuildable(px, pz, 320)) continue;
-        if (!isSegClearOfInfra(nd.x, nd.z, px, pz, isArt ? 5.2 : 3.4, { allowRailCrossAngle: 0.62, allowHighwaySnap: true })) {
-          continue;
-        }
-        roadGraph.addSegment(nd.x, nd.z, px, pz, {
-          isArterial: isArt,
-          kind: 'highway_spur',
-          stopAtFirstHit: false,
-          snapEndRadiusM: 3.5,
-          minLenM: 4.0,
-          isSubSegAllowed: (x0, z0, x1, z1) => {
-            const mx = (x0 + x1) * 0.5, mz = (z0 + z1) * 0.5;
-            if (isInsideAnyPlaza(mx, mz, 1.2)) return false;
-            if (!isBuildable(mx, mz, 320)) return false;
-            return isSegClearOfInfra(x0, z0, x1, z1, 3.4, { allowRailCrossAngle: 0.62, allowHighwaySnap: true });
-          }
-        });
-      }
-
-      // Split any urban street crossing this ground highway & tag highway-junction nodes with the highway tangent
-      // so `orthogonalizeIntersections` pre-curves every crossing/connecting road to meet the highway at 90°!
-      for (let si = 0; si < dense.length - 1; si++) {
-        const a = dense[si], b = dense[si + 1];
-        const mx = (a.x + b.x) * 0.5, mz = (a.z + b.z) * 0.5;
-        if (this.terrain.sampleElevationWorld(mx, mz) < 1.0) continue;
-        if (this.terrain.sampleRiverWorld(mx, mz) > 0.30) continue;
-        const hx = b.x - a.x, hz = b.z - a.z;
-        const hl = Math.hypot(hx, hz);
-        if (hl < 1e-3) continue;
-        const htx = hx / hl, htz = hz / hl;
-
-        const minX = Math.min(a.x, b.x), maxX = Math.max(a.x, b.x);
-        const minZ = Math.min(a.z, b.z), maxZ = Math.max(a.z, b.z);
-        const nearEdges = roadGraph.queryActiveEdgesInBox(minX, minZ, maxX, maxZ, 4.5);
-        for (let ei = 0; ei < nearEdges.length; ei++) {
-          const e = nearEdges[ei];
-          if (!e.active) continue;
-          const u = roadGraph.nodes[e.u], v = roadGraph.nodes[e.v];
-          // 1. Endpoint already resting on highway centerline
-          for (const endNd of [u, v]) {
-            const tProj = Math.max(0, Math.min(1, ((endNd.x - a.x) * hx + (endNd.z - a.z) * hz) / (hl * hl)));
-            if (Math.hypot(endNd.x - (a.x + hx * tProj), endNd.z - (a.z + hz * tProj)) <= 4.0) {
-              endNd.fixedAxisDir = { tx: htx, tz: htz };
-            }
-          }
-          // 2. Street segment crosses across the highway centerline -> split at crossing point & assign highway axis
-          const ix = segIntersect(a.x, a.z, b.x, b.z, u.x, u.z, v.x, v.z);
-          if (ix) {
-            const nid = roadGraph.splitEdgeAt(e.id, ix.x, ix.z);
-            if (roadGraph.nodes[nid]) {
-              roadGraph.nodes[nid].fixedAxisDir = { tx: htx, tz: htz };
-            }
-          }
-        }
+    // Promote all surviving macro skeleton bridges/connectors to arterial so 100% of the macro skeleton renders globally
+    for (let i = 0; i < roadGraph.edges.length; i++) {
+      const e = roadGraph.edges[i];
+      if (e.active && !e.isArterial) {
+        e.isArterial = true;
+        e.halfW = 5.6;
       }
     }
 
-    // Pre-curve skewed roads ahead of intersections so junctions meet at crisp 90° perpendicular angles
-    roadGraph.orthogonalizeIntersections({
-      minSkewDeg: 8,
-      maxSkewDeg: 78,
-      curveSegments: 4,
-      isPointAllowed: (px, pz, touchesHwy) =>
-        isBuildable(px, pz, 320) &&
-        isPointClearOfStationBoxes(px, pz, 4.8) &&
-        (touchesHwy || isPointClearOfHighways(px, pz, 6.6)),
-      isSubSegAllowed: (x0, z0, x1, z1, halfW, touchesHwy) =>
-        isSegClearOfInfra(x0, z0, x1, z1, halfW, {
-          allowRailCrossAngle: 0.62,
-          allowHighwaySnap: Boolean(touchesHwy)
-        })
-    });
-
     roadGraph.filletSharpBends({
-      minTurnDeg: 12,
-      arcSegments: 3,
+      minTurnDeg: 18,
+      arcSegments: 2,
       isPointAllowed: (px, pz) =>
         isBuildable(px, pz, 320) &&
         isPointClearOfStationBoxes(px, pz, 4.8) &&
         isPointClearOfHighways(px, pz, 6.5)
     });
 
-    const { avenues, localStreets, allSegments, topologyReport } = roadGraph.exportNetwork(allTodNodes);
+    const { avenues, topologyReport } = roadGraph.exportNetwork(allTodNodes);
+    const localStreets = [];
 
-    // Build fast segment spatial hash over finalized planar graph edges for building placement
-    const segCellM = 95;
-    const segHash = new Map();
-    for (let si = 0; si < allSegments.length; si++) {
-      const seg = allSegments[si];
+    // Spatial hash over macro arterial avenues (used both for primary hub landmarks & fast per-chunk local seeding)
+    const macroSegCellM = 180;
+    const macroSegHash = new Map();
+    for (let si = 0; si < avenues.length; si++) {
+      const seg = avenues[si];
       seg.minX = Math.min(seg.x0, seg.x1);
       seg.maxX = Math.max(seg.x0, seg.x1);
       seg.minZ = Math.min(seg.z0, seg.z1);
       seg.maxZ = Math.max(seg.z0, seg.z1);
-      seg.streetHalfPlus1 = (seg.isArterial ? 5.6 : 3.4) + 1.0;
-      const minCx = Math.floor((seg.minX - 20) / segCellM);
-      const maxCx = Math.floor((seg.maxX + 20) / segCellM);
-      const minCz = Math.floor((seg.minZ - 20) / segCellM);
-      const maxCz = Math.floor((seg.maxZ + 20) / segCellM);
+      seg.streetHalfPlus1 = 6.6;
+      const minCx = Math.floor((seg.minX - 24) / macroSegCellM);
+      const maxCx = Math.floor((seg.maxX + 24) / macroSegCellM);
+      const minCz = Math.floor((seg.minZ - 24) / macroSegCellM);
+      const maxCz = Math.floor((seg.maxZ + 24) / macroSegCellM);
       for (let cx = minCx; cx <= maxCx; cx++) {
         for (let cz = minCz; cz <= maxCz; cz++) {
           const k = packGridKey(cx, cz);
-          let bucket = segHash.get(k);
-          if (!bucket) {
-            bucket = [];
-            segHash.set(k, bucket);
+          let bkt = macroSegHash.get(k);
+          if (!bkt) {
+            bkt = [];
+            macroSegHash.set(k, bkt);
           }
-          bucket.push(si);
+          bkt.push(si);
         }
       }
     }
 
-    const segSeenStamp = new Int32Array(allSegments.length + 8);
-    let segStampCounter = 1;
-
-    const queryNearbySegIndices = (x0, z0, x1, z1, extraPad = 22) => {
+    const queryMacroAvenuesInBox = (minX, minZ, maxX, maxZ, pad = 20) => {
       const seen = new Set();
-      const minCx = Math.floor((Math.min(x0, x1) - extraPad) / segCellM);
-      const maxCx = Math.floor((Math.max(x0, x1) + extraPad) / segCellM);
-      const minCz = Math.floor((Math.min(z0, z1) - extraPad) / segCellM);
-      const maxCz = Math.floor((Math.max(z0, z1) + extraPad) / segCellM);
-      for (let cx = minCx; cx <= maxCx; cx++) {
-        for (let cz = minCz; cz <= maxCz; cz++) {
-          const bucket = segHash.get(packGridKey(cx, cz));
-          if (bucket) {
-            for (let i = 0; i < bucket.length; i++) seen.add(bucket[i]);
+      const out = [];
+      const c0 = Math.floor((minX - pad) / macroSegCellM);
+      const c1 = Math.floor((maxX + pad) / macroSegCellM);
+      const r0 = Math.floor((minZ - pad) / macroSegCellM);
+      const r1 = Math.floor((maxZ + pad) / macroSegCellM);
+      for (let cx = c0; cx <= c1; cx++) {
+        for (let cz = r0; cz <= r1; cz++) {
+          const bkt = macroSegHash.get(packGridKey(cx, cz));
+          if (!bkt) continue;
+          for (let i = 0; i < bkt.length; i++) {
+            const idx = bkt[i];
+            if (seen.has(idx)) continue;
+            seen.add(idx);
+            const s = avenues[idx];
+            if (s.maxX + pad < minX || s.minX - pad > maxX || s.maxZ + pad < minZ || s.minZ - pad > maxZ) continue;
+            out.push(s);
           }
         }
       }
-      return seen;
+      return out;
     };
 
-    const mainCitySegMap = new Map();
-    for (const st of stations) {
-      const nearIds = queryNearbySegIndices(st.x - 380, st.z - 380, st.x + 380, st.z + 380, 10);
-      const list = [];
-      for (const idx of nearIds) list.push(allSegments[idx]);
-      mainCitySegMap.set(st.id, list);
-    }
-
-    // 9. Exact Fine Spatial Hash for Building-vs-Building Packing (Zero Overlaps, Realistic Proportions!)
+    // 9-10. Place ONLY Macro Hub Civic & Commercial Landmarks (~55 anchors) + Harbor Piers at startup (< 3 ms!)
     const bldgCellM = 45;
-    const bldgHash = new Map();
+    const macroBldgHash = new Map();
     const buildings = [];
 
-    const isPointClearOfStreets = (px, pz, bldgRadM) => {
+    const isClearOfMacroAvenues = (px, pz, bldgRadM) => {
       const pad = bldgRadM + 8.0;
-      const minCx = Math.floor((px - pad) / segCellM);
-      const maxCx = Math.floor((px + pad) / segCellM);
-      const minCz = Math.floor((pz - pad) / segCellM);
-      const maxCz = Math.floor((pz + pad) / segCellM);
-      let stamp = ++segStampCounter;
-      if (stamp >= 0x7ffffffe) {
-        segSeenStamp.fill(0);
-        segStampCounter = 1;
-        stamp = 1;
-      }
-      for (let cx = minCx; cx <= maxCx; cx++) {
-        for (let cz = minCz; cz <= maxCz; cz++) {
-          const bucket = segHash.get(packGridKey(cx, cz));
-          if (!bucket) continue;
-          for (let i = 0; i < bucket.length; i++) {
-            const idx = bucket[i];
-            if (segSeenStamp[idx] === stamp) continue;
-            segSeenStamp[idx] = stamp;
-            const s = allSegments[idx];
+      const c0 = Math.floor((px - pad) / macroSegCellM);
+      const c1 = Math.floor((px + pad) / macroSegCellM);
+      const r0 = Math.floor((pz - pad) / macroSegCellM);
+      const r1 = Math.floor((pz + pad) / macroSegCellM);
+      for (let cx = c0; cx <= c1; cx++) {
+        for (let cz = r0; cz <= r1; cz++) {
+          const bkt = macroSegHash.get(packGridKey(cx, cz));
+          if (!bkt) continue;
+          for (let i = 0; i < bkt.length; i++) {
+            const s = avenues[bkt[i]];
             const thresh = s.streetHalfPlus1 + bldgRadM;
             if (px < s.minX - thresh || px > s.maxX + thresh || pz < s.minZ - thresh || pz > s.maxZ + thresh) continue;
-            if (pointToSegDistSq(px, pz, s.x0, s.z0, s.x1, s.z1) < thresh * thresh) {
-              return false;
-            }
+            if (pointToSegDistSq(px, pz, s.x0, s.z0, s.x1, s.z1) < thresh * thresh) return false;
           }
         }
       }
       return true;
     };
 
-    const canPlaceBuilding = (bx, bz, w, d, padGapM = 2.0) => {
+    const canPlaceMacroBuilding = (bx, bz, w, d, padGapM = 2.0) => {
       const footRad = Math.hypot(w * 0.5, d * 0.5);
       const roadRad = Math.min(w, d) * 0.5 + 0.6;
-
-      // 0. Keep every Station Plaza Loop interior completely open & unobstructed!
       if (isInsideAnyPlaza(bx, bz, -(5.8 + roadRad))) return false;
-      // 1. Strict ZERO overlap with ANY railway (intercity, metro, loop, coastal, tram) with >= 3.5m extra setback
       if (!isPointClearOfRails(bx, bz, footRad + 3.5)) return false;
-      // 2. Strict ZERO overlap with ANY station canopy or terminal
       if (!isPointClearOfStationBoxes(bx, bz, footRad + 2.0)) return false;
-      // 3. Strict ZERO overlap with ANY intercity highway
       if (!isPointClearOfHighways(bx, bz, 11.5 + footRad)) return false;
-      // 4. Strict ZERO overlap with ANY urban street (fronting sidewalk cleanly!)
-      if (!isPointClearOfStreets(bx, bz, roadRad)) return false;
-
-      // 5. Exact building-to-building clearance via spatial hash (each registered building already spans [o.x-o._footRad, o.x+o._footRad])
+      if (!isClearOfMacroAvenues(bx, bz, roadRad)) return false;
       const checkR = footRad + padGapM + 0.5;
       const c0 = Math.floor((bx - checkR) / bldgCellM);
       const c1 = Math.floor((bx + checkR) / bldgCellM);
@@ -2903,7 +2539,7 @@ export class UrbanWorldGenerator {
       const r1 = Math.floor((bz + checkR) / bldgCellM);
       for (let cx = c0; cx <= c1; cx++) {
         for (let cz = r0; cz <= r1; cz++) {
-          const bkt = bldgHash.get(packGridKey(cx, cz));
+          const bkt = macroBldgHash.get(packGridKey(cx, cz));
           if (!bkt) continue;
           for (let i = 0; i < bkt.length; i++) {
             const o = buildings[bkt[i]];
@@ -2917,22 +2553,18 @@ export class UrbanWorldGenerator {
       return true;
     };
 
-    const registerBuilding = (b) => {
-      // Strict anti-pencil proportion invariant across ALL urban & residential buildings:
-      // - Routine buildings keep 3D visual H : min(W,D) <= 2.84:1 (< 3:1; nominal <= 2.50:1)
-      // - Peak hub landmarks keep 3D visual H : min(W,D) <= 3.52:1 (strictly < 4:1; nominal <= 3.10:1)
+    const registerMacroBuilding = (b) => {
       if (b.category !== 'pier') {
         const minSide = Math.max(4.5, Math.min(b.w, b.d));
         const maxRatio = b.isLandmarkPeak ? 3.10 : 2.50;
-        if (b.h > minSide * maxRatio) {
-          b.h = +(minSide * maxRatio).toFixed(2);
-        }
+        if (b.h > minSide * maxRatio) b.h = +(minSide * maxRatio).toFixed(2);
         b.isHighRise = b.h >= 26;
       }
       const footRad = Math.hypot(b.w * 0.5, b.d * 0.5);
       b._footRad = footRad;
       const idx = buildings.length;
       buildings.push(b);
+      if (b.category === 'pier') return;
       const c0 = Math.floor((b.x - footRad) / bldgCellM);
       const c1 = Math.floor((b.x + footRad) / bldgCellM);
       const r0 = Math.floor((b.z - footRad) / bldgCellM);
@@ -2940,155 +2572,762 @@ export class UrbanWorldGenerator {
       for (let cx = c0; cx <= c1; cx++) {
         for (let cz = r0; cz <= r1; cz++) {
           const k = packGridKey(cx, cz);
-          let bkt = bldgHash.get(k);
+          let bkt = macroBldgHash.get(k);
           if (!bkt) {
             bkt = [];
-            bldgHash.set(k, bkt);
+            macroBldgHash.set(k, bkt);
           }
           bkt.push(idx);
         }
       }
     };
 
-    // 10. Place Primary Civic & Commercial Landmarks inside Hub Cores
     for (const st of stations) {
-      const citySegs = mainCitySegMap.get(st.id) || [];
-      this._placeTodCoreFunctionalAnchors(st, citySegs, todPois, canPlaceBuilding, registerBuilding, rng);
+      const citySegs = queryMacroAvenuesInBox(st.x - 380, st.z - 380, st.x + 380, st.z + 380, 10);
+      this._placeTodCoreFunctionalAnchors(st, citySegs, todPois, canPlaceMacroBuilding, registerMacroBuilding, rng);
     }
-
-    // 11. Populate 100% Street-Fronting Buildings: High-Rises strictly inside coreR, Low-Rise Houses everywhere else!
-    this._populateStrictTwoTierBuildings(allSegments, evaluateTodAtPoint, canPlaceBuilding, registerBuilding, rng);
-
-    // 12. Harbor piers for coastal port cities
     for (const st of stations) {
       if (st.archetype === 'port' || st.archetype === 'estuary_metro') {
-        this._addHarborPiers(st, isPointClearOfRails, registerBuilding);
+        this._addHarborPiers(st, isPointClearOfRails, registerMacroBuilding);
       }
     }
 
-    // 13. Woodland: clustered forests on foothills + lowland copses + scattered field trees,
-    //     all outside built-up station catchments. Shares its density field with the map texture.
-    const trees = [];
     const forestSeed = (this.terrain.seed | 0) + 777;
     const forestDensity = createForestField(forestSeed);
-    const targetTrees = Math.min(52000, Math.round(this.terrain.widthKm * this.terrain.heightKm * 13));
-    let attempts = 0;
-    while (trees.length < targetTrees && attempts < targetTrees * 7) {
-      attempts++;
-      const wx = (rng() - 0.5) * (this.terrain.widthM - 600);
-      const wz = (rng() - 0.5) * (this.terrain.heightM - 600);
-      const h = this.terrain.sampleElevationWorld(wx, wz);
-      if (h < 2.5 || h > 940) continue;
-      const dens = forestDensity(wx, wz, h);
-      // isolated hedgerow / field trees keep open farmland from looking bare
-      if (rng() > dens * 0.96 + 0.018) continue;
-      if (this.terrain.sampleRiverWorld(wx, wz) > 0.2) continue;
-      if (evaluateTodAtPoint(wx, wz)) continue;
-      if (!isPointClearOfRails(wx, wz, 16) || !isPointClearOfHighways(wx, wz, 16)) continue;
+    const trees = [];
 
-      // conifers dominate at altitude, broadleaf in the lowlands
-      const coniferP = Math.min(0.92, Math.max(0.08, (h - 120) / 420));
-      trees.push({
-        x: wx,
-        z: wz,
-        y: h,
-        scale: 0.75 + rng() * 0.6,
-        kind: rng() < coniferP ? 'conifer' : 'broadleaf',
-        tone: rng()
-      });
-    }
+    // Precomputed rural grid parameters for seamless cross-chunk rural lane generation
+    const ruralCellM = 340;
+    const rCols = Math.floor((this.terrain.widthM - 400) / ruralCellM);
+    const rRows = Math.floor((this.terrain.heightM - 400) / ruralCellM);
+    const rOriginX = -rCols * ruralCellM * 0.5;
+    const rOriginZ = -rRows * ruralCellM * 0.5;
 
-    // 13b. Urban Park & Boulevard 3D Trees (conflict-free with buildings, rails, stations & roads)
-    const isClearOfBuildings = (px, pz, padM) => {
-      const checkR = padM + 0.5;
-      const c0 = Math.floor((px - checkR) / bldgCellM);
-      const c1 = Math.floor((px + checkR) / bldgCellM);
-      const r0 = Math.floor((pz - checkR) / bldgCellM);
-      const r1 = Math.floor((pz + checkR) / bldgCellM);
+    const ruralVertex = (ic, ir) => {
+      const bx = rOriginX + ic * ruralCellM;
+      const bz = rOriginZ + ir * ruralCellM;
+      const wx = bx + Math.sin(bz * 0.0014 + ic * 0.7) * 44 + Math.cos(bx * 0.0011) * 24;
+      const wz = bz + Math.cos(bx * 0.0013 - ir * 0.6) * 44 + Math.sin(bz * 0.0012) * 24;
+      return { x: wx, z: wz };
+    };
+
+    const isNearSettledRegion = (wx, wz) => {
+      const rad = 3600;
+      const c0 = Math.floor((wx - rad) / nodeCellM);
+      const c1 = Math.floor((wx + rad) / nodeCellM);
+      const r0 = Math.floor((wz - rad) / nodeCellM);
+      const r1 = Math.floor((wz + rad) / nodeCellM);
       for (let cx = c0; cx <= c1; cx++) {
         for (let cz = r0; cz <= r1; cz++) {
-          const bkt = bldgHash.get(packGridKey(cx, cz));
+          const bkt = nodeHash.get(packGridKey(cx, cz));
           if (!bkt) continue;
           for (let i = 0; i < bkt.length; i++) {
-            const o = buildings[bkt[i]];
-            const sep = o._footRad + padM;
-            const dx = px - o.x;
-            const dz = pz - o.z;
-            if (dx * dx + dz * dz < sep * sep) return false;
+            const nd = bkt[i];
+            if (Math.hypot(wx - nd.x, wz - nd.z) <= rad) return true;
           }
         }
       }
-      return true;
+      return false;
     };
 
-    let urbanTreesAdded = 0;
-    const maxUrbanTrees = 6500;
-    // Boulevard trees lining major avenues (8.6m from centerline, outside 5.6m carriageway)
-    for (let ai = 0; ai < avenues.length && urbanTreesAdded < maxUrbanTrees * 0.65; ai++) {
-      const seg = avenues[ai];
-      const dx = seg.x1 - seg.x0;
-      const dz = seg.z1 - seg.z0;
-      const len = Math.hypot(dx, dz);
-      if (len < 28) continue;
-      const nx = -dz / len;
-      const nz = dx / len;
-      const count = Math.floor(len / 28);
-      for (let k = 0; k < count && urbanTreesAdded < maxUrbanTrees * 0.65; k++) {
-        const t = (k + 0.5) / count;
-        const bx = seg.x0 + dx * t;
-        const bz = seg.z0 + dz * t;
-        for (const side of [1, -1]) {
-          const tx = bx + nx * side * 8.6;
-          const tz = bz + nz * side * 8.6;
+    const isRuralPlainPoint = (wx, wz) => {
+      if (Math.abs(wx) > halfWM - 160 || Math.abs(wz) > halfHM - 160) return false;
+      const h = this.terrain.sampleElevationWorld(wx, wz);
+      if (h < 1.6 || h > 92) return false;
+      if (this.terrain.sampleRiverWorld(wx, wz) > 0.30) return false;
+      const { c, r } = this.terrain.worldToGrid(wx, wz);
+      if (this.terrain.slope[this.terrain.idx(c, r)] > 44) return false;
+      return isNearSettledRegion(wx, wz);
+    };
+
+    // On-Demand 2-Stage Per-Chunk Generator:
+    // Stage 1 (`ensureChunkRoads`): generates local block streets & rural lanes when zooming to medium range.
+    // Stage 2 (`ensureChunkBuildingsAndTrees`): populates street-fronting buildings & woodland/boulevard trees when zooming closer!
+    const chunkRoadCache = new Map();
+    const chunkBldgCache = new Map();
+    const loadedStats = {
+      roadChunks: 0,
+      bldgChunks: 0,
+      localStreets: 0,
+      buildings: buildings.filter((b) => b.category !== 'pier').length,
+      trees: 0
+    };
+
+    const ensureChunkRoads = (chunkCx, chunkCz, chunkSizeM = 5000) => {
+      const chunkKey = packGridKey(chunkCx, chunkCz);
+      if (chunkRoadCache.has(chunkKey)) return chunkRoadCache.get(chunkKey);
+
+      const minX = chunkCx * chunkSizeM;
+      const maxX = minX + chunkSizeM;
+      const minZ = chunkCz * chunkSizeM;
+      const maxZ = minZ + chunkSizeM;
+
+      if (maxX <= -halfWM || minX >= halfWM || maxZ <= -halfHM || minZ >= halfHM) {
+        const emptyRoad = {
+          empty: true,
+          minX,
+          maxX,
+          minZ,
+          maxZ,
+          localStreets: [],
+          allChunkRoads: [],
+          nearAvenues: [],
+          chunkNodes: [],
+          cRng: null
+        };
+        chunkRoadCache.set(chunkKey, emptyRoad);
+        return emptyRoad;
+      }
+
+      const chunkSeed = (
+        (this.terrain.seed + 6180) ^
+        Math.imul(chunkCx + 512, 73856093) ^
+        Math.imul(chunkCz + 512, 19349663)
+      ) >>> 0;
+      const cRng = createRNG(chunkSeed);
+
+      // 1. Seed chunk-local PlanarRoadGraph with overlapping macro arterial avenues so local streets snap cleanly at T/X junctions!
+      const localGraph = new PlanarRoadGraph({
+        snapTolM: 5.5,
+        nodeCellM: 24,
+        edgeCellM: 80,
+        minIncidentAngleRad: 0.52,
+        minCurbGapM: 3.6
+      });
+
+      const haloM = 160;
+      const nearAvenues = queryMacroAvenuesInBox(minX - haloM, minZ - haloM, maxX + haloM, maxZ + haloM, 20);
+      for (let i = 0; i < nearAvenues.length; i++) {
+        const av = nearAvenues[i];
+        const uId = localGraph.getOrCreateNode(av.x0, av.z0, 3.5, {
+          isPlazaLoop: av.kind === 'station_loop',
+          stationId: av.stationId
+        });
+        const vId = localGraph.getOrCreateNode(av.x1, av.z1, 3.5, {
+          isPlazaLoop: av.kind === 'station_loop',
+          stationId: av.stationId
+        });
+        localGraph._insertRawEdgeUnchecked(uId, vId, true, av.kind || 'arterial', av.stationId || null);
+      }
+
+      // 2. Clean Corridor-Aligned Orthogonal Urban Block Streets inside each Voronoi-owned Station District overlapping this chunk!
+      const nc0 = Math.floor((minX - haloM - 1200) / nodeCellM);
+      const nc1 = Math.floor((maxX + haloM + 1200) / nodeCellM);
+      const nr0 = Math.floor((minZ - haloM - 1200) / nodeCellM);
+      const nr1 = Math.floor((maxZ + haloM + 1200) / nodeCellM);
+      const chunkNodes = [];
+      const seenNodeIds = new Set();
+      for (let cx = nc0; cx <= nc1; cx++) {
+        for (let cz = nr0; cz <= nr1; cz++) {
+          const bkt = nodeHash.get(packGridKey(cx, cz));
+          if (!bkt) continue;
+          for (let i = 0; i < bkt.length; i++) {
+            const nd = bkt[i];
+            if (nd.sharedPlazaId || seenNodeIds.has(nd.id)) continue;
+            seenNodeIds.add(nd.id);
+            const rB = nd.boundCatchR || nd.catchR;
+            if (nd.x + rB < minX - haloM || nd.x - rB > maxX + haloM || nd.z + rB < minZ - haloM || nd.z - rB > maxZ + haloM) {
+              continue;
+            }
+            chunkNodes.push(nd);
+          }
+        }
+      }
+
+      const belongsToDistrict = (nd, wx, wz) => {
+        const tod = evaluateTodAtPoint(wx, wz);
+        if (!tod) return false;
+        return tod.node.id === nd.id || tod.node.sharedPlazaId === nd.id;
+      };
+
+      for (let ni = 0; ni < chunkNodes.length; ni++) {
+        const nd = chunkNodes[ni];
+        const refElev = nd.elevation + 75;
+        const rB = nd.boundCatchR || nd.catchR;
+        const axX = Math.sin(nd.angle);
+        const axZ = Math.cos(nd.angle);
+        const pxX = -axZ;
+        const pxZ = axX;
+
+        const clipMinX = Math.max(minX - haloM, nd.x - rB);
+        const clipMaxX = Math.min(maxX + haloM, nd.x + rB);
+        const clipMinZ = Math.max(minZ - haloM, nd.z - rB);
+        const clipMaxZ = Math.min(maxZ + haloM, nd.z + rB);
+        if (clipMinX >= clipMaxX || clipMinZ >= clipMaxZ) continue;
+
+        let uMin = Infinity, uMax = -Infinity, vMin = Infinity, vMax = -Infinity;
+        for (const cxPt of [clipMinX, clipMaxX]) {
+          for (const czPt of [clipMinZ, clipMaxZ]) {
+            const dx = cxPt - nd.x;
+            const dz = czPt - nd.z;
+            const u = dx * axX + dz * axZ;
+            const v = dx * pxX + dz * pxZ;
+            if (u < uMin) uMin = u;
+            if (u > uMax) uMax = u;
+            if (v < vMin) vMin = v;
+            if (v > vMax) vMax = v;
+          }
+        }
+        uMin = Math.max(-rB, uMin);
+        uMax = Math.min(rB, uMax);
+        vMin = Math.max(-rB, vMin);
+        vMax = Math.min(rB, vMax);
+
+        const stepV = 62; // 2-row residential / compact urban block depth
+        const stepU = 96; // clean rectangular block length
+        const flankBase = nd.nodeType === 'main_city' ? 24 : 16;
+
+        const maxM = Math.ceil(Math.max(Math.abs(vMin), Math.abs(vMax)) / stepV);
+        const iU0 = Math.floor(uMin / stepU);
+        const iU1 = Math.ceil(uMax / stepU);
+
+        // 2a. Parallel block streets
+        for (let m = 1; m <= maxM; m++) {
+          for (const side of [1, -1]) {
+            const vOff = side * (flankBase + m * stepV);
+            if (vOff < vMin - 8 || vOff > vMax + 8) continue;
+            for (let iu = iU0; iu < iU1; iu++) {
+              const u0 = iu * stepU;
+              const u1 = (iu + 1) * stepU;
+              const x0 = nd.x + axX * u0 + pxX * vOff;
+              const z0 = nd.z + axZ * u0 + pxZ * vOff;
+              const x1 = nd.x + axX * u1 + pxX * vOff;
+              const z1 = nd.z + axZ * u1 + pxZ * vOff;
+              const mx = (x0 + x1) * 0.5;
+              const mz = (z0 + z1) * 0.5;
+              if (mx < minX - haloM || mx > maxX + haloM || mz < minZ - haloM || mz > maxZ + haloM) continue;
+              if (!belongsToDistrict(nd, mx, mz)) continue;
+              localGraph.addSegment(x0, z0, x1, z1, {
+                isArterial: false,
+                kind: 'local_block',
+                stationId: nd.id,
+                stopAtFirstHit: false,
+                snapEndRadiusM: 15.0,
+                minLenM: 10.0,
+                isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, refElev)
+              });
+            }
+          }
+        }
+
+        // 2b. Perpendicular cross-streets (every stepU = 96m along corridor, forming natural 90° intersections!)
+        for (let iu = iU0; iu <= iU1; iu++) {
+          const uOff = iu * stepU;
+          for (const side of [1, -1]) {
+            let prevV = side * flankBase;
+            for (let m = 1; m <= maxM; m++) {
+              const nextV = side * (flankBase + m * stepV);
+              const vLo = Math.min(prevV, nextV);
+              const vHi = Math.max(prevV, nextV);
+              prevV = nextV;
+              if (vHi < vMin - 8 || vLo > vMax + 8) continue;
+              const x0 = nd.x + axX * uOff + pxX * (side > 0 ? vLo : vHi);
+              const z0 = nd.z + axZ * uOff + pxZ * (side > 0 ? vLo : vHi);
+              const x1 = nd.x + axX * uOff + pxX * (side > 0 ? vHi : vLo);
+              const z1 = nd.z + axZ * uOff + pxZ * (side > 0 ? vHi : vLo);
+              const mx = (x0 + x1) * 0.5;
+              const mz = (z0 + z1) * 0.5;
+              if (mx < minX - haloM || mx > maxX + haloM || mz < minZ - haloM || mz > maxZ + haloM) continue;
+              if (!belongsToDistrict(nd, mx, mz)) continue;
+              localGraph.addSegment(x0, z0, x1, z1, {
+                isArterial: false,
+                kind: 'local_cross',
+                stationId: nd.id,
+                stopAtFirstHit: false,
+                snapEndRadiusM: 15.0,
+                minLenM: 10.0,
+                isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, refElev)
+              });
+            }
+          }
+        }
+      }
+
+      // 3. Countryside & Farmland Local Roads across buildable lowland plains in this chunk
+      const ic0 = Math.max(0, Math.floor((minX - haloM - rOriginX) / ruralCellM));
+      const ic1 = Math.min(rCols, Math.ceil((maxX + haloM - rOriginX) / ruralCellM));
+      const ir0 = Math.max(0, Math.floor((minZ - haloM - rOriginZ) / ruralCellM));
+      const ir1 = Math.min(rRows, Math.ceil((maxZ + haloM - rOriginZ) / ruralCellM));
+
+      const tryAddChunkRuralEdge = (pA, pB) => {
+        const mx = (pA.x + pB.x) * 0.5;
+        const mz = (pA.z + pB.z) * 0.5;
+        if (mx < minX - haloM || mx > maxX + haloM || mz < minZ - haloM || mz > maxZ + haloM) return;
+        if (!isRuralPlainPoint(pA.x, pA.z) || !isRuralPlainPoint(pB.x, pB.z) || !isRuralPlainPoint(mx, mz)) return;
+        const todA = evaluateTodAtPoint(pA.x, pA.z);
+        const todB = evaluateTodAtPoint(pB.x, pB.z);
+        const inDenseA = todA && (todA.zone === 2 || todA.houseProgress < 0.78);
+        const inDenseB = todB && (todB.zone === 2 || todB.houseProgress < 0.78);
+        if (inDenseA && inDenseB) return;
+
+        const subSteps = 3;
+        let prevX = pA.x;
+        let prevZ = pA.z;
+        for (let s = 1; s <= subSteps; s++) {
+          const t = s / subSteps;
+          const nxPt = pA.x + (pB.x - pA.x) * t;
+          const nzPt = pA.z + (pB.z - pA.z) * t;
+          const todSub = evaluateTodAtPoint((prevX + nxPt) * 0.5, (prevZ + nzPt) * 0.5);
+          if (!(todSub && (todSub.zone === 2 || todSub.houseProgress < 0.74))) {
+            localGraph.addSegment(prevX, prevZ, nxPt, nzPt, {
+              isArterial: false,
+              kind: 'rural_road',
+              snapEndRadiusM: 20.0,
+              minLenM: 14.0,
+              isSubSegAllowed: (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, 140)
+            });
+          }
+          prevX = nxPt;
+          prevZ = nzPt;
+        }
+      };
+
+      for (let ir = ir0; ir <= ir1; ir++) {
+        for (let ic = ic0; ic <= ic1; ic++) {
+          const p = ruralVertex(ic, ir);
+          if (ic < rCols) tryAddChunkRuralEdge(p, ruralVertex(ic + 1, ir));
+          if (ir < rRows) tryAddChunkRuralEdge(p, ruralVertex(ic, ir + 1));
+        }
+      }
+
+      const canLocalBridge = (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, 240);
+      localGraph.stitchDeadEnds(46, canLocalBridge);
+      localGraph.pruneDanglingStubs(62, 2);
+
+      // Extract finalized local streets inside [minX, maxX) x [minZ, maxZ) + all chunk roads for building clearance
+      const chunkLocalStreets = [];
+      const allChunkRoads = [];
+      for (let i = 0; i < localGraph.edges.length; i++) {
+        const e = localGraph.edges[i];
+        if (!e.active) continue;
+        const a = localGraph.nodes[e.u];
+        const b = localGraph.nodes[e.v];
+        const seg = {
+          x0: a.x,
+          z0: a.z,
+          x1: b.x,
+          z1: b.z,
+          isArterial: e.isArterial,
+          halfW: e.halfW,
+          kind: e.kind,
+          stationId: e.stationId,
+          minX: Math.min(a.x, b.x),
+          maxX: Math.max(a.x, b.x),
+          minZ: Math.min(a.z, b.z),
+          maxZ: Math.max(a.z, b.z),
+          streetHalfPlus1: (e.isArterial ? 5.6 : 3.4) + 1.0
+        };
+        allChunkRoads.push(seg);
+        if (!e.isArterial) {
+          const mx = (a.x + b.x) * 0.5;
+          const mz = (a.z + b.z) * 0.5;
+          if (mx >= minX && mx < maxX && mz >= minZ && mz < maxZ) {
+            chunkLocalStreets.push(seg);
+          }
+        }
+      }
+
+      loadedStats.roadChunks++;
+      loadedStats.localStreets += chunkLocalStreets.length;
+
+      const roadRes = {
+        empty: false,
+        minX,
+        maxX,
+        minZ,
+        maxZ,
+        localStreets: chunkLocalStreets,
+        allChunkRoads,
+        nearAvenues,
+        chunkNodes,
+        cRng
+      };
+      chunkRoadCache.set(chunkKey, roadRes);
+      return roadRes;
+    };
+
+    const ensureChunkBuildingsAndTrees = (chunkCx, chunkCz, chunkSizeM = 5000) => {
+      const chunkKey = packGridKey(chunkCx, chunkCz);
+      if (chunkBldgCache.has(chunkKey)) return chunkBldgCache.get(chunkKey);
+
+      const roadState = ensureChunkRoads(chunkCx, chunkCz, chunkSizeM);
+      if (roadState.empty) {
+        const emptyBldg = { buildings: [], trees: [] };
+        chunkBldgCache.set(chunkKey, emptyBldg);
+        return emptyBldg;
+      }
+
+      const {
+        minX,
+        maxX,
+        minZ,
+        maxZ,
+        localStreets: chunkLocalStreets,
+        allChunkRoads,
+        nearAvenues,
+        chunkNodes,
+        cRng
+      } = roadState;
+
+      // 4. Populate Street-Fronting Buildings along both Macro Avenues & Local Streets inside this chunk!
+      const cSegCellM = 90;
+      const cSegHash = new Map();
+      for (let si = 0; si < allChunkRoads.length; si++) {
+        const s = allChunkRoads[si];
+        const sc0 = Math.floor((s.minX - 18) / cSegCellM);
+        const sc1 = Math.floor((s.maxX + 18) / cSegCellM);
+        const sr0 = Math.floor((s.minZ - 18) / cSegCellM);
+        const sr1 = Math.floor((s.maxZ + 18) / cSegCellM);
+        for (let cx = sc0; cx <= sc1; cx++) {
+          for (let cz = sr0; cz <= sr1; cz++) {
+            const k = packGridKey(cx, cz);
+            let bkt = cSegHash.get(k);
+            if (!bkt) {
+              bkt = [];
+              cSegHash.set(k, bkt);
+            }
+            bkt.push(si);
+          }
+        }
+      }
+
+      const isClearOfChunkStreets = (px, pz, bldgRadM) => {
+        const pad = bldgRadM + 8.0;
+        const sc0 = Math.floor((px - pad) / cSegCellM);
+        const sc1 = Math.floor((px + pad) / cSegCellM);
+        const sr0 = Math.floor((pz - pad) / cSegCellM);
+        const sr1 = Math.floor((pz + pad) / cSegCellM);
+        for (let cx = sc0; cx <= sc1; cx++) {
+          for (let cz = sr0; cz <= sr1; cz++) {
+            const bkt = cSegHash.get(packGridKey(cx, cz));
+            if (!bkt) continue;
+            for (let i = 0; i < bkt.length; i++) {
+              const s = allChunkRoads[bkt[i]];
+              const thresh = s.streetHalfPlus1 + bldgRadM;
+              if (px < s.minX - thresh || px > s.maxX + thresh || pz < s.minZ - thresh || pz > s.maxZ + thresh) continue;
+              if (pointToSegDistSq(px, pz, s.x0, s.z0, s.x1, s.z1) < thresh * thresh) return false;
+            }
+          }
+        }
+        return true;
+      };
+
+      const cBldgHash = new Map();
+      const cPlacedBldgs = [];
+      const chunkBuildings = [];
+
+      const insertChunkBldgHash = (b) => {
+        const idx = cPlacedBldgs.length;
+        cPlacedBldgs.push(b);
+        const footRad = b._footRad;
+        const bc0 = Math.floor((b.x - footRad) / bldgCellM);
+        const bc1 = Math.floor((b.x + footRad) / bldgCellM);
+        const br0 = Math.floor((b.z - footRad) / bldgCellM);
+        const br1 = Math.floor((b.z + footRad) / bldgCellM);
+        for (let cx = bc0; cx <= bc1; cx++) {
+          for (let cz = br0; cz <= br1; cz++) {
+            const k = packGridKey(cx, cz);
+            let bkt = cBldgHash.get(k);
+            if (!bkt) {
+              bkt = [];
+              cBldgHash.set(k, bkt);
+            }
+            bkt.push(idx);
+          }
+        }
+      };
+
+      for (let i = 0; i < buildings.length; i++) {
+        const mb = buildings[i];
+        if (mb.category === 'pier') continue;
+        if (mb.x >= minX - 90 && mb.x <= maxX + 90 && mb.z >= minZ - 90 && mb.z <= maxZ + 90) {
+          insertChunkBldgHash({ ...mb, _footRad: Math.hypot(mb.w * 0.5, mb.d * 0.5) });
+        }
+      }
+
+      const canPlaceChunkBuilding = (bx, bz, w, d, padGapM = 2.0) => {
+        if (bx < minX || bx >= maxX || bz < minZ || bz >= maxZ) return false;
+        const footRad = Math.hypot(w * 0.5, d * 0.5);
+        const roadRad = Math.min(w, d) * 0.5 + 0.6;
+        if (isInsideAnyPlaza(bx, bz, -(5.8 + roadRad))) return false;
+        if (!isPointClearOfRails(bx, bz, footRad + 3.5)) return false;
+        if (!isPointClearOfStationBoxes(bx, bz, footRad + 2.0)) return false;
+        if (!isPointClearOfHighways(bx, bz, 11.5 + footRad)) return false;
+        if (!isClearOfChunkStreets(bx, bz, roadRad)) return false;
+
+        const checkR = footRad + padGapM + 0.5;
+        const bc0 = Math.floor((bx - checkR) / bldgCellM);
+        const bc1 = Math.floor((bx + checkR) / bldgCellM);
+        const br0 = Math.floor((bz - checkR) / bldgCellM);
+        const br1 = Math.floor((bz + checkR) / bldgCellM);
+        for (let cx = bc0; cx <= bc1; cx++) {
+          for (let cz = br0; cz <= br1; cz++) {
+            const bkt = cBldgHash.get(packGridKey(cx, cz));
+            if (!bkt) continue;
+            for (let i = 0; i < bkt.length; i++) {
+              const o = cPlacedBldgs[bkt[i]];
+              const minSep = footRad * 0.85 + o._footRad * 0.85 + padGapM;
+              const dx = bx - o.x;
+              const dz = bz - o.z;
+              if (dx * dx + dz * dz < minSep * minSep) return false;
+            }
+          }
+        }
+        return true;
+      };
+
+      const registerChunkBuilding = (b) => {
+        const minSide = Math.max(4.5, Math.min(b.w, b.d));
+        const maxRatio = b.isLandmarkPeak ? 3.10 : 2.50;
+        if (b.h > minSide * maxRatio) b.h = +(minSide * maxRatio).toFixed(2);
+        b.isHighRise = b.h >= 26;
+        b._footRad = Math.hypot(b.w * 0.5, b.d * 0.5);
+        insertChunkBldgHash(b);
+        chunkBuildings.push(b);
+      };
+
+      const frontingSegments = [];
+      for (let i = 0; i < nearAvenues.length; i++) {
+        const av = nearAvenues[i];
+        const mx = (av.x0 + av.x1) * 0.5;
+        const mz = (av.z0 + av.z1) * 0.5;
+        if (mx >= minX - 28 && mx <= maxX + 28 && mz >= minZ - 28 && mz <= maxZ + 28) {
+          frontingSegments.push(av);
+        }
+      }
+      for (let i = 0; i < chunkLocalStreets.length; i++) {
+        frontingSegments.push(chunkLocalStreets[i]);
+      }
+
+      this._populateStrictTwoTierBuildings(
+        frontingSegments,
+        evaluateTodAtPoint,
+        canPlaceChunkBuilding,
+        registerChunkBuilding,
+        cRng
+      );
+
+      // 5. Woodland & Lush CityRT Urban Boulevard / Street / Pocket-Park Trees for this chunk
+      const chunkTrees = [];
+      const isClearOfChunkBldgs = (px, pz, padM) => {
+        const checkR = padM + 0.5;
+        const bc0 = Math.floor((px - checkR) / bldgCellM);
+        const bc1 = Math.floor((px + checkR) / bldgCellM);
+        const br0 = Math.floor((pz - checkR) / bldgCellM);
+        const br1 = Math.floor((pz + checkR) / bldgCellM);
+        for (let cx = bc0; cx <= bc1; cx++) {
+          for (let cz = br0; cz <= br1; cz++) {
+            const bkt = cBldgHash.get(packGridKey(cx, cz));
+            if (!bkt) continue;
+            for (let i = 0; i < bkt.length; i++) {
+              const o = cPlacedBldgs[bkt[i]];
+              const dx = px - o.x;
+              const dz = pz - o.z;
+              const sep = o._footRad + padM;
+              if (dx * dx + dz * dz >= sep * sep) continue;
+              // Exact oriented bounding box check so sidewalk trees fit cleanly along building frontages!
+              const ca = Math.cos(o.angle || 0);
+              const sa = Math.sin(o.angle || 0);
+              const along = Math.abs(dx * sa + dz * ca);
+              const across = Math.abs(-dx * ca + dz * sa);
+              if (along < (o.w * 0.5 + padM) && across < (o.d * 0.5 + padM)) return false;
+            }
+          }
+        }
+        return true;
+      };
+
+      const isClearOfCarriageways = (px, pz, marginM = 0.2) => {
+        const pad = marginM + 7.0;
+        const sc0 = Math.floor((px - pad) / cSegCellM);
+        const sc1 = Math.floor((px + pad) / cSegCellM);
+        const sr0 = Math.floor((pz - pad) / cSegCellM);
+        const sr1 = Math.floor((pz + pad) / cSegCellM);
+        for (let cx = sc0; cx <= sc1; cx++) {
+          for (let cz = sr0; cz <= sr1; cz++) {
+            const bkt = cSegHash.get(packGridKey(cx, cz));
+            if (!bkt) continue;
+            for (let i = 0; i < bkt.length; i++) {
+              const s = allChunkRoads[bkt[i]];
+              const asphHalf = (s.isArterial ? 4.4 : 2.6) + marginM;
+              if (px < s.minX - asphHalf || px > s.maxX + asphHalf || pz < s.minZ - asphHalf || pz > s.maxZ + asphHalf) continue;
+              if (pointToSegDistSq(px, pz, s.x0, s.z0, s.x1, s.z1) < asphHalf * asphHalf) return false;
+            }
+          }
+        }
+        return true;
+      };
+
+      const wMinX = Math.max(minX, -halfWM + 300);
+      const wMaxX = Math.min(maxX, halfWM - 300);
+      const wMinZ = Math.max(minZ, -halfHM + 300);
+      const wMaxZ = Math.min(maxZ, halfHM - 300);
+      if (wMaxX > wMinX && wMaxZ > wMinZ) {
+        const areaKm2 = ((wMaxX - wMinX) * (wMaxZ - wMinZ)) / 1e6;
+        const targetChunkWoodland = Math.min(1350, Math.round(areaKm2 * 13));
+        let attempts = 0;
+        const maxAttempts = targetChunkWoodland * 6;
+        while (chunkTrees.length < targetChunkWoodland && attempts < maxAttempts) {
+          attempts++;
+          const wx = wMinX + cRng() * (wMaxX - wMinX);
+          const wz = wMinZ + cRng() * (wMaxZ - wMinZ);
+          const h = this.terrain.sampleElevationWorld(wx, wz);
+          if (h < 2.5 || h > 940) continue;
+          const dens = forestDensity(wx, wz, h);
+          if (cRng() > dens * 0.96 + 0.018) continue;
+          if (this.terrain.sampleRiverWorld(wx, wz) > 0.2) continue;
+          if (evaluateTodAtPoint(wx, wz)) continue;
+          if (!isPointClearOfRails(wx, wz, 16) || !isPointClearOfHighways(wx, wz, 16)) continue;
+          if (!isClearOfChunkStreets(wx, wz, 4.5)) continue;
+
+          const coniferP = Math.min(0.92, Math.max(0.08, (h - 120) / 420));
+          chunkTrees.push({
+            x: wx,
+            z: wz,
+            y: h,
+            scale: 0.78 + cRng() * 0.62,
+            kind: cRng() < coniferP ? 'conifer' : 'broadleaf',
+            tone: cRng() * 0.78
+          });
+        }
+      }
+
+      let urbanTreesAdded = 0;
+      const maxChunkUrbanTrees = 2800;
+      // 5a. Arterial Avenue Boulevard Trees inside TOD urban districts (olive/emerald + ~18% sakura cherry-blossom boulevards)
+      for (let ai = 0; ai < nearAvenues.length && urbanTreesAdded < 1850; ai++) {
+        const seg = nearAvenues[ai];
+        const mx = (seg.x0 + seg.x1) * 0.5;
+        const mz = (seg.z0 + seg.z1) * 0.5;
+        if (mx < minX || mx >= maxX || mz < minZ || mz >= maxZ) continue;
+        if (!evaluateTodAtPoint(mx, mz)) continue;
+        const dx = seg.x1 - seg.x0;
+        const dz = seg.z1 - seg.z0;
+        const len = Math.hypot(dx, dz);
+        if (len < 16) continue;
+        const nx = -dz / len;
+        const nz = dx / len;
+        const isSakuraAvenue = ((ai * 5 + Math.abs(chunkCx * 3 + chunkCz * 7)) % 6) === 0;
+        const count = Math.max(1, Math.floor(len / 17));
+        for (let k = 0; k < count && urbanTreesAdded < 1850; k++) {
+          const t = (k + 0.5) / count;
+          const bx = seg.x0 + dx * t;
+          const bz = seg.z0 + dz * t;
+          const distEndM = Math.min(t * len, (1 - t) * len);
+          if (len >= 24 && distEndM < 6.8) continue;
+          for (const side of [1, -1]) {
+            const tx = bx + nx * side * 6.3;
+            const tz = bz + nz * side * 6.3;
+            if (tx < minX || tx >= maxX || tz < minZ || tz >= maxZ) continue;
+            const h = this.terrain.sampleElevationWorld(tx, tz);
+            if (h < 1.8 || h > 520 || this.terrain.sampleRiverWorld(tx, tz) > 0.22) continue;
+            if (!isPointClearOfRails(tx, tz, 6.8) || !isPointClearOfStationBoxes(tx, tz, 4.2)) continue;
+            if (!isPointClearOfHighways(tx, tz, 11.5)) continue;
+            if (!isClearOfCarriageways(tx, tz, 0.7)) continue;
+            if (!isClearOfChunkBldgs(tx, tz, 0.55)) continue;
+            chunkTrees.push({
+              x: tx,
+              z: tz,
+              y: h,
+              scale: 0.74 + cRng() * 0.32,
+              kind: 'broadleaf',
+              tone: isSakuraAvenue ? (0.88 + cRng() * 0.11) : (0.10 + cRng() * 0.66)
+            });
+            urbanTreesAdded++;
+          }
+        }
+      }
+
+      // 5b. Local Urban Street & Block Courtyard Trees
+      for (let li = 0; li < chunkLocalStreets.length && urbanTreesAdded < 2450; li += 2) {
+        const seg = chunkLocalStreets[li];
+        const dx = seg.x1 - seg.x0;
+        const dz = seg.z1 - seg.z0;
+        const len = Math.hypot(dx, dz);
+        if (len < 24) continue;
+        const nx = -dz / len;
+        const nz = dx / len;
+        const isSakuraStreet = ((li * 3 + Math.abs(chunkCx + chunkCz * 5)) % 7) === 0;
+        const count = Math.min(4, Math.floor(len / 24));
+        for (let k = 0; k < count && urbanTreesAdded < 1950; k++) {
+          const t = (k + 0.5) / count;
+          if (Math.min(t * len, (1 - t) * len) < 7.0) continue;
+          const side = ((k + li) & 1) === 0 ? 1 : -1;
+          const tx = seg.x0 + dx * t + nx * side * 4.2;
+          const tz = seg.z0 + dz * t + nz * side * 4.2;
+          if (tx < minX || tx >= maxX || tz < minZ || tz >= maxZ) continue;
           const h = this.terrain.sampleElevationWorld(tx, tz);
           if (h < 1.8 || h > 520 || this.terrain.sampleRiverWorld(tx, tz) > 0.22) continue;
-          if (isInsideAnyPlaza(tx, tz, -3)) continue;
-          if (!isPointClearOfRails(tx, tz, 9.5) || !isPointClearOfStationBoxes(tx, tz, 6.5)) continue;
-          if (!isPointClearOfHighways(tx, tz, 13.5)) continue;
-          if (!isPointClearOfStreets(tx, tz, 1.2)) continue;
-          if (!isClearOfBuildings(tx, tz, 2.4)) continue;
-          trees.push({
+          if (!isPointClearOfRails(tx, tz, 8.0) || !isPointClearOfStationBoxes(tx, tz, 5.0)) continue;
+          if (!isPointClearOfHighways(tx, tz, 12.0)) continue;
+          if (!isClearOfCarriageways(tx, tz, 0.7)) continue;
+          if (!isClearOfChunkBldgs(tx, tz, 0.65)) continue;
+          chunkTrees.push({
             x: tx,
             z: tz,
             y: h,
-            scale: 0.58 + rng() * 0.28,
+            scale: 0.66 + cRng() * 0.28,
             kind: 'broadleaf',
-            tone: 0.25 + rng() * 0.5
+            tone: isSakuraStreet ? (0.88 + cRng() * 0.11) : (0.12 + cRng() * 0.64)
           });
           urbanTreesAdded++;
         }
       }
-    }
 
-    // Urban park groves matching mapTexture.js parkField (> 0.76) inside station districts
-    for (let ni = 0; ni < allTodNodes.length && urbanTreesAdded < maxUrbanTrees; ni++) {
-      const nd = allTodNodes[ni];
-      const tries = nd.nodeType === 'main_city' ? 140 : 65;
-      for (let t = 0; t < tries && urbanTreesAdded < maxUrbanTrees; t++) {
-        const ang = rng() * Math.PI * 2;
-        const rad = Math.sqrt(rng()) * nd.catchR;
-        const tx = nd.x + Math.cos(ang) * rad;
-        const tz = nd.z + Math.sin(ang) * rad;
-        const parkField = 0.5 + 0.5 * Math.sin(tx * 0.0048 + 0.9) * Math.cos(tz * 0.0052 - 0.6);
-        if (parkField < 0.76) continue;
-        const h = this.terrain.sampleElevationWorld(tx, tz);
-        if (h < 1.8 || h > 520 || this.terrain.sampleRiverWorld(tx, tz) > 0.22) continue;
-        if (isInsideAnyPlaza(tx, tz, -3)) continue;
-        if (!isPointClearOfRails(tx, tz, 10.5) || !isPointClearOfStationBoxes(tx, tz, 7.5)) continue;
-        if (!isPointClearOfHighways(tx, tz, 14.0)) continue;
-        if (!isPointClearOfStreets(tx, tz, 3.2)) continue;
-        if (!isClearOfBuildings(tx, tz, 3.8)) continue;
-        trees.push({
-          x: tx,
-          z: tz,
-          y: h,
-          scale: 0.65 + rng() * 0.42,
-          kind: rng() < 0.18 ? 'conifer' : 'broadleaf',
-          tone: rng()
-        });
-        urbanTreesAdded++;
+      // 5c. Urban Pocket-Park & Courtyard Trees inside Station Districts
+      for (let ni = 0; ni < chunkNodes.length && urbanTreesAdded < maxChunkUrbanTrees; ni++) {
+        const nd = chunkNodes[ni];
+        const tries = nd.nodeType === 'main_city' ? 220 : 95;
+        for (let t = 0; t < tries && urbanTreesAdded < maxChunkUrbanTrees; t++) {
+          const ang = cRng() * Math.PI * 2;
+          const rad = Math.sqrt(cRng()) * nd.catchR;
+          const tx = nd.x + Math.cos(ang) * rad;
+          const tz = nd.z + Math.sin(ang) * rad;
+          if (tx < minX || tx >= maxX || tz < minZ || tz >= maxZ) continue;
+          const h = this.terrain.sampleElevationWorld(tx, tz);
+          if (h < 1.8 || h > 520 || this.terrain.sampleRiverWorld(tx, tz) > 0.22) continue;
+          if (!isPointClearOfRails(tx, tz, 9.0) || !isPointClearOfStationBoxes(tx, tz, 6.0)) continue;
+          if (!isPointClearOfHighways(tx, tz, 13.0)) continue;
+          if (!isClearOfCarriageways(tx, tz, 1.5)) continue;
+          if (!isClearOfChunkBldgs(tx, tz, 1.4)) continue;
+          const isConif = cRng() < 0.14;
+          chunkTrees.push({
+            x: tx,
+            z: tz,
+            y: h,
+            scale: 0.72 + cRng() * 0.42,
+            kind: isConif ? 'conifer' : 'broadleaf',
+            tone: (!isConif && cRng() < 0.16) ? (0.88 + cRng() * 0.11) : (cRng() * 0.76)
+          });
+          urbanTreesAdded++;
+        }
       }
-    }
+
+      for (let i = 0; i < chunkBuildings.length; i++) {
+        delete chunkBuildings[i]._footRad;
+      }
+
+      loadedStats.bldgChunks++;
+      loadedStats.buildings += chunkBuildings.length;
+      loadedStats.trees += chunkTrees.length;
+
+      const bldgRes = {
+        buildings: chunkBuildings,
+        trees: chunkTrees
+      };
+      chunkBldgCache.set(chunkKey, bldgRes);
+      return bldgRes;
+    };
+
+    const generateChunkDetail = (chunkCx, chunkCz, chunkSizeM = 5000) => {
+      const r = ensureChunkRoads(chunkCx, chunkCz, chunkSizeM);
+      const b = ensureChunkBuildingsAndTrees(chunkCx, chunkCz, chunkSizeM);
+      return {
+        localStreets: r.localStreets,
+        buildings: b.buildings,
+        trees: b.trees
+      };
+    };
 
     for (let i = 0; i < buildings.length; i++) {
       delete buildings[i]._footRad;
@@ -3105,42 +3344,49 @@ export class UrbanWorldGenerator {
       buildings,
       trees,
       forestSeed,
-      topologyReport
+      topologyReport,
+      loadedStats,
+      ensureChunkRoads,
+      ensureChunkBuildingsAndTrees,
+      generateChunkDetail
     };
   }
 
   _populateStrictTwoTierBuildings(allSegments, evaluateTodAtPoint, canPlaceBuilding, registerBuilding, rng) {
-    // Cohesive Gongbi / Jiehua (工笔界画) Mineral & Xuan-Paper Palette:
-    // Unified warm Xuan-paper ivory / clam-shell chalk walls + deep ink-slate roofs & restrained mineral accents
+    // CityRT Master Architectural Miniature Pigments:
+    // Warm sun-washed paper, cream, oat, manilla, blush plaster, celadon mist & terracotta brick walls
     const PAL_WALL_HISTORIC = [
-      0xf2ece0, 0xeee7d9, 0xf4efe4, 0xebe4d5, 0xf0eadc, 0xe8e0d1
+      0xefe6d5, 0xe9d8bc, 0xe3cca8, 0xdfc09a, 0xe0b9a6, 0xd09b77, 0xc48466
     ];
     const PAL_WALL_JP_GLASS = [
-      0xefeae0, 0xeae5db, 0xf2ede3, 0xe6e2d8, 0xede8de, 0xe8e4da
+      0xf0e9dc, 0xe8dfd0, 0xe2d5c1, 0xdccbb4, 0xd3dfe2, 0xd6dfd2, 0xdad1c3, 0xe7d8c5
     ];
     const PAL_WALL_JP_MANSION = [
-      0xf3efe5, 0xeee9dd, 0xf5f1e8, 0xebe6da, 0xf0ece2, 0xede8dc
+      0xede3d2, 0xe6d6be, 0xdfd0ba, 0xd8c3a8, 0xe2c2af, 0xd1c5b5, 0xcabaa5, 0xe5d9c7
     ];
     const PAL_WALL_HOUSE = [
-      0xf4f0e6, 0xf0ebe0, 0xede7db, 0xf2ede2,
-      0xeae4d8, 0xf5f1e8, 0xeee8dc, 0xebe5d9
+      0xefe7d8, 0xe9dcc6, 0xe2d2b8, 0xdcc7ab,
+      0xe3c8b5, 0xd4decb, 0xd2dce2, 0xd8cbb9
     ];
 
-    // Gongbi ink-slate tiles (`青黛墨瓦`, primary ~84%), muted mineral ochre (`淡赭石`, ~11%), & patina slate (`灰石绿`, ~5%)
-    const PAL_ROOF_TERRACOTTA = [0x8b6754, 0x936f5b, 0x83604e, 0x8f6b58];
-    const PAL_ROOF_COPPER = [0x4a645f, 0x516b66, 0x445c58];
-    const PAL_ROOF_SLATE = [0x454f57, 0x4d5760, 0x3f4850, 0x545e67, 0x49535b];
-    const PAL_CROWN_MODERN = [0x48525a, 0x515b64, 0x434c54, 0x58626a];
+    // CityRT Varied Miniature Roof Palette: warm slate (#5F6670), terracotta (#CC785C / #C0573F),
+    // slate-blue (#5E7894), sage-olive (#6F8661), and walnut-brown (#7D5A45)
+    const PAL_ROOF_TERRACOTTA = [0xcc785c, 0xc0573f, 0xb9674e, 0xd18266];
+    const PAL_ROOF_COPPER = [0x6f8661, 0x5e7894, 0x5b746e, 0x7d5a45];
+    const PAL_ROOF_SLATE = [0x5f6670, 0x545c66, 0x676f79, 0x4e555e, 0x59626c];
+    const PAL_CROWN_MODERN = [0xd6cfc3, 0xcec6b9, 0xd9d2c6, 0xc7bfb2];
 
     const pickEuroRoof = (preferPatina = false) => {
       const r = rng();
       if (preferPatina) {
-        return r < 0.34
+        return r < 0.48
           ? PAL_ROOF_COPPER[Math.floor(rng() * PAL_ROOF_COPPER.length)]
-          : PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)];
+          : r < 0.78
+            ? PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)]
+            : PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)];
       }
-      if (r < 0.80) return PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)];
-      if (r < 0.94) return PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)];
+      if (r < 0.52) return PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)];
+      if (r < 0.80) return PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)];
       return PAL_ROOF_COPPER[Math.floor(rng() * PAL_ROOF_COPPER.length)];
     };
 
@@ -3173,7 +3419,7 @@ export class UrbanWorldGenerator {
           const tod = evaluateTodAtPoint(probeX, probeZ);
 
           if (!tod) {
-            // === COUNTRYSIDE & FARMLAND ROADSIDE FARMSTEADS / SMALL HAMLETS (稀疏农舍与沿路小村落) ===
+            // === COUNTRYSIDE & FARMLAND ROADSIDE FARMSTEADS / SMALL HAMLETS ===
             const hamletField =
               0.5 + 0.5 * Math.sin(probeX * 0.0055 + 1.1) * Math.cos(probeZ * 0.0058 - 0.8);
             const farmProb = hamletField > 0.70 ? 0.34 : hamletField > 0.52 ? 0.08 : 0.024;
@@ -3205,9 +3451,11 @@ export class UrbanWorldGenerator {
                 angle: fShape === 'euro_row_gables' ? segAngle : segAngle + (rng() < 0.5 ? 0 : Math.PI * 0.5),
                 colorHex: PAL_WALL_HOUSE[Math.floor(rng() * PAL_WALL_HOUSE.length)],
                 roofColorHex:
-                  fShape === 'ikkodate_shed' || rr >= 0.16
+                  rr < 0.48
                     ? PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)]
-                    : PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)],
+                    : rr < 0.80
+                      ? PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)]
+                      : PAL_ROOF_COPPER[Math.floor(rng() * PAL_ROOF_COPPER.length)],
                 category: 'house',
                 isHighRise: false
               });
@@ -3216,7 +3464,7 @@ export class UrbanWorldGenerator {
           }
 
           if (tod.zone === 2) {
-            // === RAIL-RIDERSHIP DRIVEN JAPANESE MODERN TOD HIGH-RISES + HERITAGE QUARTERS (ZERO PODIUM SETBACKS!) ===
+            // === CITYRT FUTURISTIC + JAPANESE TOD CORE & HERITAGE QUARTERS (24 ARCHETYPES, <= 3:1 PROPORTIONS) ===
             const nd = tod.node;
             const maxStationH = nd.maxTowerH || 45;
             const ridership = nd.ridershipWan || 10;
@@ -3224,8 +3472,8 @@ export class UrbanWorldGenerator {
             const redevWave =
               0.5 +
               0.5 * Math.sin(probeX * 0.026 + probeZ * 0.017) * Math.cos(probeX * 0.018 - probeZ * 0.025);
-            const newEraProb = Math.min(0.64, (0.14 + 0.34 * tod.prox + 0.24 * redevWave) * Math.min(1.18, ridership / 20));
-            const historicProb = Math.max(0.20, 0.44 - 0.16 * tod.prox - 0.14 * redevWave);
+            const newEraProb = Math.min(0.68, (0.18 + 0.36 * tod.prox + 0.24 * redevWave) * Math.min(1.20, ridership / 19));
+            const historicProb = Math.max(0.14, 0.34 - 0.14 * tod.prox - 0.12 * redevWave);
             const eraRoll = rng();
             const era = eraRoll < historicProb ? 0 : eraRoll < 1.0 - newEraProb ? 1 : 2;
 
@@ -3239,11 +3487,11 @@ export class UrbanWorldGenerator {
                 shape = 'euro_row_gables';
                 w = 16.5 + rng() * 6.5;
                 d = 12.0 + rng() * 3.8;
-              } else if (shapeRoll < 0.64) {
+              } else if (shapeRoll < 0.62) {
                 shape = 'euro_mansard';
                 w = 16.0 + rng() * 7.5;
                 d = 13.5 + rng() * 5.0;
-              } else if (shapeRoll < 0.84) {
+              } else if (shapeRoll < 0.82) {
                 shape = 'euro_turret_corner';
                 w = 16.5 + rng() * 6.5;
                 d = 15.0 + rng() * 5.5;
@@ -3256,113 +3504,130 @@ export class UrbanWorldGenerator {
               colorHex = PAL_WALL_HISTORIC[Math.floor(rng() * PAL_WALL_HISTORIC.length)];
               roofColorHex = pickEuroRoof(shape === 'euro_turret_corner');
             } else if (era === 1) {
-              // Diverse Mid-Rise Modernist Mix: Horizontal Ribbon Slabs, Staggered Slots, Stepped Cantilevers, Vertical Fins & L-Corner Blocks
+              // Mid-Rise CityRT Urban & Japanese Mansion Belt: Balcony Mansions, Rounded Terraces, Oval Ribbons & Stepped Blocks
               const distMod = 0.55 + 0.45 * Math.pow(tod.prox, 0.85);
-              if (shapeRoll < 0.19) {
+              if (shapeRoll < 0.22) {
+                shape = 'jp_balcony_mansion';
+                w = 22.0 + rng() * 8.5;
+                d = 16.5 + rng() * 4.5;
+                colorHex = PAL_WALL_JP_MANSION[Math.floor(rng() * PAL_WALL_JP_MANSION.length)];
+                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
+              } else if (shapeRoll < 0.36) {
+                shape = 'fut_oval_ribbon';
+                w = 20.5 + rng() * 7.5;
+                d = 17.5 + rng() * 5.0;
+                colorHex = PAL_WALL_JP_GLASS[Math.floor(rng() * PAL_WALL_JP_GLASS.length)];
+                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
+              } else if (shapeRoll < 0.48) {
+                shape = 'fut_rounded_terrace';
+                w = 22.0 + rng() * 8.0;
+                d = 19.5 + rng() * 6.0;
+                colorHex = PAL_WALL_JP_GLASS[Math.floor(rng() * PAL_WALL_JP_GLASS.length)];
+                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
+              } else if (shapeRoll < 0.60) {
                 shape = 'jp_mansion_slab';
                 w = 21.5 + rng() * 8.5;
                 d = 16.5 + rng() * 4.5;
                 colorHex = PAL_WALL_JP_MANSION[Math.floor(rng() * PAL_WALL_JP_MANSION.length)];
                 roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
-              } else if (shapeRoll < 0.36) {
-                shape = 'jp_slot_complex';
-                w = 22.0 + rng() * 8.0;
-                d = 18.0 + rng() * 5.5;
-                colorHex = PAL_WALL_JP_MANSION[Math.floor(rng() * PAL_WALL_JP_MANSION.length)];
-                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
-              } else if (shapeRoll < 0.52) {
+              } else if (shapeRoll < 0.72) {
                 shape = 'jp_stepped_ribbon';
                 w = 21.5 + rng() * 8.0;
                 d = 18.0 + rng() * 5.5;
                 colorHex = PAL_WALL_JP_GLASS[Math.floor(rng() * PAL_WALL_JP_GLASS.length)];
                 roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
-              } else if (shapeRoll < 0.67) {
-                shape = 'jp_vert_fin_tower';
-                w = 19.5 + rng() * 7.0;
+              } else if (shapeRoll < 0.82) {
+                shape = 'metro_diagrid_glass';
+                w = 20.0 + rng() * 7.5;
                 d = 18.0 + rng() * 5.5;
                 colorHex = PAL_WALL_JP_GLASS[Math.floor(rng() * PAL_WALL_JP_GLASS.length)];
                 roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
-              } else if (shapeRoll < 0.80) {
+              } else if (shapeRoll < 0.91) {
+                shape = 'jp_slot_complex';
+                w = 21.5 + rng() * 7.5;
+                d = 18.0 + rng() * 5.5;
+                colorHex = PAL_WALL_JP_MANSION[Math.floor(rng() * PAL_WALL_JP_MANSION.length)];
+                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
+              } else {
                 shape = 'jp_l_tower';
                 w = 19.5 + rng() * 7.0;
                 d = 18.0 + rng() * 6.0;
                 colorHex = PAL_WALL_JP_GLASS[Math.floor(rng() * PAL_WALL_JP_GLASS.length)];
                 roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
-              } else if (shapeRoll < 0.90) {
-                shape = 'jp_curtain_tower';
-                w = 19.5 + rng() * 7.0;
-                d = 17.5 + rng() * 5.5;
-                colorHex = PAL_WALL_JP_GLASS[Math.floor(rng() * PAL_WALL_JP_GLASS.length)];
-                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
-              } else {
-                shape = 'euro_mansard';
-                w = 18.5 + rng() * 7.5;
-                d = 15.5 + rng() * 5.0;
-                colorHex = PAL_WALL_HISTORIC[Math.floor(rng() * PAL_WALL_HISTORIC.length)];
-                roofColorHex = pickEuroRoof(false);
               }
-              h = 18.0 + maxStationH * (0.24 + 0.28 * rng()) * distMod;
+              h = 17.5 + maxStationH * (0.24 + 0.28 * rng()) * distMod;
             } else {
-              // High-Variety Broad-Shouldered Futuristic Core (Horizontal Ribbons, Vertical Fins, Blade Pairs, Stepped & Staggered Complexes)
-              const distMod = 0.66 + 0.34 * Math.pow(tod.prox, 0.78);
+              // High-Variety CityRT Futuristic & Modern TOD Core (All 16 Modern/Futuristic Typologies!)
+              const distMod = 0.64 + 0.36 * Math.pow(tod.prox, 0.78);
               let isMansion = false;
-              if (shapeRoll < 0.13) {
-                shape = 'jp_curtain_tower';
-                w = 22.0 + rng() * 8.5;
-                d = 20.0 + rng() * 7.5;
+              let ratioScale = 1.0;
+              if (shapeRoll < 0.14) {
+                shape = 'fut_rounded_terrace';
+                w = 24.5 + rng() * 8.5;
+                d = 21.5 + rng() * 7.0;
+                ratioScale = 0.86; // Grounded wedding-cake terrace proportions!
               } else if (shapeRoll < 0.26) {
+                shape = 'fut_oval_ribbon';
+                w = 22.5 + rng() * 8.0;
+                d = 19.5 + rng() * 6.5;
+                ratioScale = 0.92;
+              } else if (shapeRoll < 0.35) {
+                shape = 'fut_aframe_atrium';
+                w = 23.0 + rng() * 8.0;
+                d = 20.0 + rng() * 6.5;
+              } else if (shapeRoll < 0.43) {
+                shape = 'jp_skybridge_portal';
+                w = 25.0 + rng() * 8.5;
+                d = 20.0 + rng() * 6.5;
+              } else if (shapeRoll < 0.52) {
+                shape = 'metro_diagrid_glass';
+                w = 22.5 + rng() * 8.0;
+                d = 20.0 + rng() * 6.5;
+                ratioScale = 0.90;
+              } else if (shapeRoll < 0.61) {
+                shape = 'jp_balcony_mansion';
+                w = 24.0 + rng() * 8.5;
+                d = 18.0 + rng() * 5.0;
+                isMansion = true;
+                ratioScale = 0.90;
+              } else if (shapeRoll < 0.69) {
+                shape = 'jp_curtain_tower';
+                w = 22.5 + rng() * 8.0;
+                d = 20.0 + rng() * 7.0;
+              } else if (shapeRoll < 0.77) {
                 shape = 'jp_vert_fin_tower';
                 w = 22.0 + rng() * 8.0;
                 d = 20.0 + rng() * 7.0;
-              } else if (shapeRoll < 0.39) {
-                shape = 'jp_vert_blade_pair';
-                w = 23.5 + rng() * 8.5;
-                d = 20.0 + rng() * 7.0;
-              } else if (shapeRoll < 0.51) {
+              } else if (shapeRoll < 0.84) {
                 shape = 'jp_stepped_ribbon';
                 w = 23.5 + rng() * 8.5;
                 d = 20.5 + rng() * 7.0;
                 isMansion = true;
-              } else if (shapeRoll < 0.63) {
-                shape = 'jp_slot_complex';
-                w = 24.0 + rng() * 8.5;
+                ratioScale = 0.90;
+              } else if (shapeRoll < 0.90) {
+                shape = 'jp_vert_blade_pair';
+                w = 23.5 + rng() * 8.5;
                 d = 20.0 + rng() * 7.0;
-                isMansion = true;
-              } else if (shapeRoll < 0.74) {
-                shape = 'jp_twin_fins';
-                w = 23.0 + rng() * 8.5;
-                d = 20.0 + rng() * 7.0;
-              } else if (shapeRoll < 0.84) {
-                shape = 'jp_chamfer_oct';
-                w = 22.0 + rng() * 8.0;
-                d = w * (0.88 + rng() * 0.18);
-              } else if (shapeRoll < 0.92) {
-                shape = 'jp_l_tower';
-                w = 22.5 + rng() * 8.0;
-                d = 20.5 + rng() * 7.0;
-              } else if (shapeRoll < 0.96) {
-                shape = 'jp_tower_mansion';
-                w = 22.0 + rng() * 8.0;
-                d = 21.0 + rng() * 7.5;
-                isMansion = true;
+              } else if (shapeRoll < 0.95) {
+                shape = rng() < 0.5 ? 'jp_twin_fins' : 'jp_slot_complex';
+                w = 23.5 + rng() * 8.0;
+                d = 20.0 + rng() * 6.5;
               } else {
-                shape = 'jp_mansion_slab';
-                w = 24.0 + rng() * 9.0;
-                d = 18.0 + rng() * 5.0;
-                isMansion = true;
+                shape = rng() < 0.4 ? 'jp_chamfer_oct' : (rng() < 0.7 ? 'jp_l_tower' : 'jp_tower_mansion');
+                w = 22.5 + rng() * 8.0;
+                d = 20.5 + rng() * 6.5;
               }
-              isLandmarkPeak = tod.prox > 0.62 && ridership >= 35 && rng() < 0.32;
+              isLandmarkPeak = tod.prox > 0.65 && ridership >= 35 && rng() < 0.28;
               const minFoot = Math.min(w, d);
-              const targetRatio = isLandmarkPeak ? (2.35 + rng() * 0.65) : (1.75 + rng() * 0.72);
-              h = Math.min(maxStationH * (0.64 + 0.36 * rng()) * distMod, minFoot * targetRatio);
-              h = Math.max(22, h);
+              const targetRatio = (isLandmarkPeak ? (2.15 + rng() * 0.62) : (1.55 + rng() * 0.68)) * ratioScale;
+              h = Math.min(maxStationH * (0.60 + 0.38 * rng()) * distMod, minFoot * targetRatio);
+              h = Math.max(20, h);
               colorHex = isMansion
                 ? PAL_WALL_JP_MANSION[Math.floor(rng() * PAL_WALL_JP_MANSION.length)]
                 : PAL_WALL_JP_GLASS[Math.floor(rng() * PAL_WALL_JP_GLASS.length)];
               roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
             }
 
-            // Try generous broad footprint first; on tight curved inner blocks, fall back to a proportionally scaled block
             let placedW = w;
             let placedD = d;
             let placedH = h;
@@ -3407,7 +3672,7 @@ export class UrbanWorldGenerator {
               isHighRise: placedH >= 26
             });
           } else {
-            // === DENSE SHEET-LIKE RESIDENTIAL NEIGHBORHOODS & STATION VILLAGES (一户建 + 小窗户) ===
+            // === DENSE LOW-RISE RESIDENTIAL NEIGHBORHOODS & STATION VILLAGES (Warm CityRT Roofs & Plaster) ===
             const nd = tod.node;
             const distToSt = Math.hypot(probeX - nd.x, probeZ - nd.z);
 
@@ -3434,10 +3699,10 @@ export class UrbanWorldGenerator {
                 d = 8.8 + rng() * 2.4;
                 roofHex = pickEuroRoof(false);
               } else if (sr < 0.75) {
-                shape = 'euro_mansard';
-                w = 10.5 + rng() * 3.8;
-                d = 8.8 + rng() * 2.5;
-                roofHex = pickEuroRoof(false);
+                shape = 'jp_balcony_mansion';
+                w = 14.0 + rng() * 4.5;
+                d = 10.2 + rng() * 2.8;
+                roofHex = PAL_CROWN_MODERN[0];
               } else {
                 shape = 'euro_turret_corner';
                 w = 11.2 + rng() * 3.2;
@@ -3467,9 +3732,9 @@ export class UrbanWorldGenerator {
               h = 5.6 + (1.0 - tod.houseProgress) * 1.8 + rng() * 2.0;
               const rr = rng();
               roofHex =
-                shape === 'ikkodate_shed' || rr < 0.82
+                rr < 0.52
                   ? PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)]
-                  : rr < 0.95
+                  : rr < 0.82
                     ? PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)]
                     : PAL_ROOF_COPPER[Math.floor(rng() * PAL_ROOF_COPPER.length)];
             }
@@ -3490,7 +3755,9 @@ export class UrbanWorldGenerator {
                 d,
                 h,
                 shape,
-                angle: shape === 'euro_row_gables' ? segAngle : segAngle + (rng() < 0.5 ? 0 : Math.PI * 0.5) + (rng() - 0.5) * 0.05,
+                angle: (shape === 'euro_row_gables' || shape === 'jp_balcony_mansion')
+                  ? segAngle
+                  : segAngle + (rng() < 0.5 ? 0 : Math.PI * 0.5) + (rng() - 0.5) * 0.05,
                 colorHex: cHex,
                 roofColorHex: roofHex,
                 category: 'house',
@@ -3523,9 +3790,11 @@ export class UrbanWorldGenerator {
                     angle: segAngle + (rng() < 0.5 ? 0 : Math.PI * 0.5) + (rng() - 0.5) * 0.06,
                     colorHex: PAL_WALL_HOUSE[Math.floor(rng() * PAL_WALL_HOUSE.length)],
                     roofColorHex:
-                      shape2 === 'ikkodate_shed' || rr2 >= 0.14
+                      rr2 < 0.52
                         ? PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)]
-                        : PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)],
+                        : rr2 < 0.82
+                          ? PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)]
+                          : PAL_ROOF_COPPER[Math.floor(rng() * PAL_ROOF_COPPER.length)],
                     category: 'house',
                     isHighRise: false
                   });
@@ -3612,43 +3881,43 @@ export class UrbanWorldGenerator {
     };
 
     const pop = st.populationWan || 30;
-    const scaleH = Math.min(1.22, Math.max(0.55, pop / 68));
+    const scaleH = Math.min(1.18, Math.max(0.55, pop / 68));
 
     placeFacility(innerSlots, {
       funcType: 'commercial',
       label: '站前商业百货大厦',
       shortTag: '商业',
-      shape: 'jp_chamfer_oct',
-      w: pop >= 55 ? 34 : 28,
-      d: pop >= 55 ? 30 : 24,
-      h: Math.round(54 * scaleH),
-      colorHex: 0xf1ece1,
-      roofColorHex: 0x48525a
+      shape: rng() < 0.55 ? 'fut_rounded_terrace' : 'metro_diagrid_glass',
+      w: pop >= 55 ? 35 : 29,
+      d: pop >= 55 ? 31 : 25,
+      h: Math.round(48 * scaleH),
+      colorHex: 0xf3ede0,
+      roofColorHex: 0xd6cfc3
     });
 
     placeFacility(innerSlots, {
       funcType: 'office',
       label: '核心办公双子大厦',
       shortTag: '办公',
-      shape: rng() < 0.5 ? 'jp_twin_fins' : 'jp_curtain_tower',
-      w: pop >= 55 ? 36 : 29,
+      shape: rng() < 0.45 ? 'jp_skybridge_portal' : (rng() < 0.75 ? 'fut_aframe_atrium' : 'jp_twin_fins'),
+      w: pop >= 55 ? 36 : 30,
       d: pop >= 55 ? 30 : 25,
-      h: Math.round(68 * scaleH),
+      h: Math.round(64 * scaleH),
       isLandmarkPeak: true,
-      colorHex: 0xeee9de,
-      roofColorHex: 0x444e56
+      colorHex: 0xf0eee6,
+      roofColorHex: 0xd6cfc3
     });
 
     placeFacility(midTodSlots.length ? midTodSlots : innerSlots, {
       funcType: 'hospital',
       label: '✚ 综合医院',
       shortTag: '✚医院',
-      shape: 'euro_courtyard',
+      shape: rng() < 0.55 ? 'fut_oval_ribbon' : 'euro_courtyard',
       w: pop >= 55 ? 34 : 28,
       d: pop >= 55 ? 28 : 23,
-      h: Math.round(30 * scaleH),
-      colorHex: 0xf4f0e6,
-      roofColorHex: 0x4c565e
+      h: Math.round(28 * scaleH),
+      colorHex: 0xf3ede0,
+      roofColorHex: 0x5e7894
     });
 
     placeFacility(midTodSlots.length ? midTodSlots : innerSlots, {
@@ -3659,8 +3928,8 @@ export class UrbanWorldGenerator {
       w: 23,
       d: 20,
       h: 21,
-      colorHex: 0xf2ece0,
-      roofColorHex: 0x8b6754
+      colorHex: 0xe8c4b4,
+      roofColorHex: 0xc0573f
     });
 
     if (pop >= 32) {
@@ -3671,9 +3940,9 @@ export class UrbanWorldGenerator {
         shape: 'euro_chateau',
         w: 34,
         d: 28,
-        h: Math.round(36 * scaleH),
-        colorHex: 0xf2ece0,
-        roofColorHex: 0x4a645f
+        h: Math.round(35 * scaleH),
+        colorHex: 0xefe3c8,
+        roofColorHex: 0x6f8661
       });
     }
   }

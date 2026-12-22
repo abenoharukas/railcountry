@@ -24,7 +24,8 @@ const DESIGN_MAP = {
     modeId: 's-bahn',
     line: 'G',
     destination: 'EXPRESS',
-    lineAccentColor: '#c8102e'
+    lineAccentColor: '#c8102e',
+    templateLengthsM: [17.36, 16.23, 17.36]
   },
   // D 城际快速列: DB BR 430 (buildSBahnVehicle 德国国铁红白城际快车)
   intercity: {
@@ -34,7 +35,8 @@ const DESIGN_MAP = {
     modeId: 's-bahn',
     line: 'D',
     destination: 'INTERCITY',
-    lineAccentColor: '#d42027'
+    lineAccentColor: '#d42027',
+    templateLengthsM: [17.575, 16.23, 17.575]
   },
   // S 地方通勤列: Karlsruhe AVG Citylink (procedural.ts 经典黄红双流制市域车)
   regional_dmu: {
@@ -44,7 +46,8 @@ const DESIGN_MAP = {
     modeId: 'stadtbahn',
     line: 'S',
     destination: 'REGIONAL',
-    lineAccentColor: '#0069b4'
+    lineAccentColor: '#0069b4',
+    templateLengthsM: [12.647693, 12.02, 12.647694]
   },
   // Y 环状电车: Stuttgart SSB DT8 Tango 黄色经典城铁
   metro_loop: {
@@ -54,7 +57,8 @@ const DESIGN_MAP = {
     modeId: 'stadtbahn',
     line: 'U1',
     destination: 'LOOP',
-    lineAccentColor: '#ffd800'
+    lineAccentColor: '#ffd800',
+    templateLengthsM: [20.22, 20.9055, 20.22]
   },
   // M 市内地铁: Vancouver SkyTrain Mark III
   metro_subway: {
@@ -64,7 +68,8 @@ const DESIGN_MAP = {
     modeId: 'skytrain',
     line: 'M',
     destination: 'METRO',
-    lineAccentColor: '#0033a0'
+    lineAccentColor: '#0033a0',
+    templateLengthsM: [17.22963, 17.085, 16.79463]
   },
   // T 路面电车: Karlsruhe VBK Tram
   urban_tram: {
@@ -74,7 +79,8 @@ const DESIGN_MAP = {
     modeId: 'tram',
     line: 'T',
     destination: 'TRAM',
-    lineAccentColor: '#e2001a'
+    lineAccentColor: '#e2001a',
+    templateLengthsM: [12.284101, 11.8, 12.284101]
   },
   // C 海岸观光列: Stuttgart Zacke 黄白全景观光列车
   coastal_scenic: {
@@ -84,7 +90,8 @@ const DESIGN_MAP = {
     modeId: 'zacke',
     line: '10',
     destination: 'COASTAL',
-    lineAccentColor: '#ffd800'
+    lineAccentColor: '#ffd800',
+    templateLengthsM: [17.351476]
   }
 };
 
@@ -599,18 +606,25 @@ export function hasTransportSimulatorModel(cls) {
 }
 
 export function getTransportConsistLayoutUnits(cls, carCount) {
-  const tpl = buildFullTemplateForClass(cls);
-  if (!tpl) return null;
-  const src = tpl.carTemplates;
-  const nSrc = src.length;
+  const spec = DESIGN_MAP[cls.code];
+  if (!spec) return null;
+
+  // Use cached template if already built, otherwise read pre-measured car lengths in O(1)
+  // without eagerly building/baking all 7 heavy PBR vehicle models at startup!
+  const cachedTpl = _fullTemplateCache.get(cls.code);
+  const srcLengths = cachedTpl
+    ? cachedTpl.carTemplates.map((c) => c.lengthM)
+    : spec.templateLengthsM;
+  if (!srcLengths || srcLengths.length === 0) return null;
+  const nSrc = srcLengths.length;
 
   const lengthsM = [];
   for (let ci = 0; ci < carCount; ci++) {
-    let pick;
-    if (ci === 0) pick = src[0];
-    else if (ci === carCount - 1 && nSrc >= 2) pick = src[nSrc - 1];
-    else pick = nSrc >= 3 ? src[1 + ((ci - 1) % (nSrc - 2))] : src[ci % nSrc];
-    lengthsM.push(pick.lengthM);
+    let lenM;
+    if (ci === 0) lenM = srcLengths[0];
+    else if (ci === carCount - 1 && nSrc >= 2) lenM = srcLengths[nSrc - 1];
+    else lenM = nSrc >= 3 ? srcLengths[1 + ((ci - 1) % (nSrc - 2))] : srcLengths[ci % nSrc];
+    lengthsM.push(lenM);
   }
 
   const gapM = 0.25;

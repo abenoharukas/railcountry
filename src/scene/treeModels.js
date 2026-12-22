@@ -1,45 +1,99 @@
-// Low-poly tree prototypes for the instanced woodland (style after the streamed
-// OSM trees of ownerofglory/transport-simulator: trunk + faceted crown).
-// Units: Three.js world units (1 unit = 100 m). Vertex colours: brown trunk,
-// white crown (tinted per instance via InstancedMesh.instanceColor).
+// Sculpted multi-puff illustrative tree prototypes (CityRT warm architectural miniature style).
+// Units: Three.js world units (1 unit = 100 m). Vertex colours encode warm bark trunk +
+// multi-tier ambient-occluded crown puffs (tinted per instance via InstancedMesh.instanceColor).
 
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 const M = 0.01; // metres -> world units
 
-function paint(geo, r, g, b) {
-  const n = geo.attributes.position.count;
+function paintPuff(geo, rTop, gTop, bTop, rBot, gBot, bBot) {
+  const g = geo.index ? geo.toNonIndexed() : geo;
+  g.deleteAttribute('uv');
+  g.computeBoundingBox();
+  const minY = g.boundingBox.min.y;
+  const spanY = Math.max(0.001, g.boundingBox.max.y - minY);
+  const pos = g.attributes.position;
+  const n = pos.count;
   const arr = new Float32Array(n * 3);
   for (let i = 0; i < n; i++) {
-    arr[i * 3] = r;
-    arr[i * 3 + 1] = g;
-    arr[i * 3 + 2] = b;
+    const t = Math.max(0, Math.min(1, (pos.getY(i) - minY) / spanY));
+    const s = t * t * (3 - 2 * t);
+    arr[i * 3]     = rBot + (rTop - rBot) * s;
+    arr[i * 3 + 1] = gBot + (gTop - gBot) * s;
+    arr[i * 3 + 2] = bBot + (bTop - bBot) * s;
   }
-  geo.setAttribute('color', new THREE.BufferAttribute(arr, 3));
-  geo.deleteAttribute('uv');
-  return geo.index ? geo.toNonIndexed() : geo;
+  g.setAttribute('color', new THREE.BufferAttribute(arr, 3));
+  g.computeVertexNormals();
+  return g;
 }
 
-// Trunk colour is pre-divided by a typical crown tint so it reads brown after tinting.
-const TRUNK = [0.95, 0.52, 0.42];
+// Pre-compensated warm walnut bark (#8A6A50 after multiplying by olive-sage instanceColor ~[0.52, 0.64, 0.40])
+const TRUNK_TOP = [0.98, 0.62, 0.56];
+const TRUNK_BOT = [0.76, 0.46, 0.42];
 
 export function buildBroadleafGeometry() {
-  const trunk = paint(new THREE.CylinderGeometry(0.35, 0.5, 4.2, 5, 1, true).translate(0, 2.1, 0), ...TRUNK);
-  const crownA = paint(new THREE.DodecahedronGeometry(4.4, 0).scale(1, 0.9, 1).translate(0, 7.4, 0), 1, 1, 1);
-  const crownB = paint(new THREE.DodecahedronGeometry(3.0, 0).translate(1.9, 9.6, -0.8), 1.08, 1.1, 1.0);
-  const g = mergeGeometries([trunk, crownA, crownB], false);
+  const trunk = paintPuff(
+    new THREE.CylinderGeometry(0.32, 0.54, 4.4, 6, 1, true).translate(0, 2.2, 0),
+    ...TRUNK_TOP,
+    ...TRUNK_BOT
+  );
+  // Multi-puff organic cloud-like canopy (smooth subdivision=1 icosahedra, ~340 verts total)
+  const mainPuff = paintPuff(
+    new THREE.IcosahedronGeometry(3.85, 1).scale(1.06, 0.84, 1.04).translate(0.0, 7.1, 0.0),
+    1.04, 1.05, 1.00,
+    0.72, 0.76, 0.74
+  );
+  const leftPuff = paintPuff(
+    new THREE.IcosahedronGeometry(2.65, 1).scale(1.02, 0.86, 0.98).translate(-1.95, 6.5, 0.85),
+    1.00, 1.02, 0.98,
+    0.70, 0.74, 0.72
+  );
+  const rightPuff = paintPuff(
+    new THREE.IcosahedronGeometry(2.55, 1).scale(0.98, 0.88, 1.04).translate(1.85, 6.8, -0.75),
+    1.05, 1.06, 1.00,
+    0.73, 0.76, 0.74
+  );
+  const crownTop = paintPuff(
+    new THREE.IcosahedronGeometry(2.45, 1).scale(1.02, 0.86, 1.00).translate(0.35, 9.45, 0.25),
+    1.12, 1.13, 1.04,
+    0.84, 0.87, 0.83
+  );
+
+  const g = mergeGeometries([trunk, mainPuff, leftPuff, rightPuff, crownTop], false);
   g.scale(M, M, M);
   g.computeVertexNormals();
   return g;
 }
 
 export function buildConiferGeometry() {
-  const trunk = paint(new THREE.CylinderGeometry(0.28, 0.42, 2.6, 5, 1, true).translate(0, 1.3, 0), ...TRUNK);
-  const tierA = paint(new THREE.ConeGeometry(3.6, 7.0, 7, 1, true).translate(0, 5.4, 0), 0.92, 0.95, 0.95);
-  const tierB = paint(new THREE.ConeGeometry(2.7, 5.6, 7, 1, true).translate(0, 9.0, 0), 1, 1, 1);
-  const tierC = paint(new THREE.ConeGeometry(1.7, 4.2, 7, 1, true).translate(0, 12.2, 0), 1.06, 1.08, 1.06);
-  const g = mergeGeometries([trunk, tierA, tierB, tierC], false);
+  const trunk = paintPuff(
+    new THREE.CylinderGeometry(0.28, 0.46, 3.0, 6, 1, true).translate(0, 1.5, 0),
+    ...TRUNK_TOP,
+    ...TRUNK_BOT
+  );
+  const tierA = paintPuff(
+    new THREE.ConeGeometry(3.55, 5.4, 8, 1, false).translate(0, 5.0, 0),
+    0.96, 0.98, 0.96,
+    0.68, 0.73, 0.72
+  );
+  const tierB = paintPuff(
+    new THREE.ConeGeometry(2.85, 4.8, 8, 1, false).translate(0, 7.9, 0),
+    1.02, 1.04, 1.00,
+    0.74, 0.78, 0.76
+  );
+  const tierC = paintPuff(
+    new THREE.ConeGeometry(2.10, 4.1, 8, 1, false).translate(0, 10.6, 0),
+    1.08, 1.10, 1.04,
+    0.80, 0.84, 0.81
+  );
+  const tierD = paintPuff(
+    new THREE.ConeGeometry(1.30, 3.1, 7, 1, false).translate(0, 12.9, 0),
+    1.13, 1.15, 1.08,
+    0.86, 0.90, 0.86
+  );
+
+  const g = mergeGeometries([trunk, tierA, tierB, tierC, tierD], false);
   g.scale(M, M, M);
   g.computeVertexNormals();
   return g;

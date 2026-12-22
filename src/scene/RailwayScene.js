@@ -83,13 +83,22 @@ export const ELEV_SCALE = 0.0128;
 const BLDG_H_SCALE = 0.0100;
 const STATION_SHED_H_SCALE = 0.0115;
 
-// Spatial Chunking & Distance LOD Thresholds (1 unit = 100m -> 80 units = 8km)
-const CHUNK_SIZE_U = 80;
+// Spatial Chunking & Distance LOD Thresholds (1 unit = 100m -> 50 units = 5km)
+const CHUNK_SIZE_U = 50;
 const CHUNK_LOD0_DIST_3D = 95;   // < 9.5 km: full 11 architectural typologies + full trees + street casings + sheds
 const CHUNK_LOD1_DIST_3D = 235;  // 9.5 - 23.5 km: 10-tri two-tone box LOD1 + street fill + thinned trees
 const CHUNK_LOD0_DIST_2D = 78;
 const CHUNK_LOD1_DIST_2D = 195;
 const CHUNK_HYST_U = 6;          // ±600m hysteresis prevents boundary popping
+
+// Progressive On-Demand Detail Hydration Thresholds (units; 1 unit = 100m)
+// Stage 1 (Zoom < 26.5km): generate local block streets & ward station sheds first
+// Stage 2 (Zoom < 17.5km): generate surrounding street-fronting buildings, trees & close-up 3D rail details
+const CHUNK_ROAD_HYDRATE_3D = 265;
+const CHUNK_ROAD_HYDRATE_2D = 225;
+const CHUNK_BLDG_HYDRATE_3D = 175;
+const CHUNK_BLDG_HYDRATE_2D = 152;
+const RAIL_3D_HYDRATE_DIST = 235;
 
 // Rolling-stock 3-Tier LOD distances (units; 1 unit = 100m)
 const TRAIN_LOD0_DIST = 5.8;     // < 580m: full merged-by-material PBR hierarchy (followed + up to 2 nearest)
@@ -339,6 +348,9 @@ export class RailwayScene {
     this._projScreenMatrix = new THREE.Matrix4();
     this._worldChunks = [];
     this._netChunks = [];
+    this._netChunkMap = new Map();
+    this._pendingUrbanRail3DJobs = [];
+    this._pendingIntercityDetailJob = null;
     this._trackDetailChunks = [];
     this._shedArmGrid = new Map();
     this._stationZoneGrid = new Map();
@@ -414,6 +426,10 @@ export class RailwayScene {
     this._roadClearIndex = new RoadClearanceIndex();
     this._roadTraffic = new RoadTrafficSystem({ worldScale: WORLD_SCALE });
     this._roadCrossingAnalysis = null;
+    this._worldChunkMap = new Map();
+    this._pendingUrbanRail3DJobs = [];
+    this._pendingIntercityDetailJob = null;
+    this._netChunkMap = new Map();
 
     // Pointer & Keyboard Navigation State
     this._dragMode = null;
@@ -540,27 +556,27 @@ export class RailwayScene {
     this.scene.add(hemiLight);
     this._hemiLight = hemiLight;
 
-    const sunLight = new THREE.DirectionalLight(0xfff5e4, 1.48);
+    const sunLight = new THREE.DirectionalLight(0xfff2da, 1.56);
     sunLight.position.set(-290, 370, 230);
     sunLight.castShadow = true;
     sunLight.shadow.mapSize.set(2048, 2048);
     // World scale is 1 unit = 100m (trains ~0.04 high, roads 0.004 proud of terrain),
     // so keep shadow bias/normalBias tightly scaled to avoid acne and peter-panning.
-    sunLight.shadow.bias = -0.00012;
-    sunLight.shadow.normalBias = 0.0016;
+    sunLight.shadow.bias = -0.00018;
+    sunLight.shadow.normalBias = 0.0022;
     sunLight.shadow.camera.near = 15;
     sunLight.shadow.camera.far = 230;
-    sunLight.shadow.camera.left = -40;
-    sunLight.shadow.camera.right = 40;
-    sunLight.shadow.camera.top = 40;
-    sunLight.shadow.camera.bottom = -40;
+    sunLight.shadow.camera.left = -36;
+    sunLight.shadow.camera.right = 36;
+    sunLight.shadow.camera.top = 36;
+    sunLight.shadow.camera.bottom = -36;
     this.scene.add(sunLight);
     this.scene.add(sunLight.target);
     this._sunLight = sunLight;
     this._sunDirUnit = new THREE.Vector3(-290, 370, 230).normalize();
-    this._shadowHalfSize = 40;
+    this._shadowHalfSize = 36;
 
-    const fillLight = new THREE.DirectionalLight(0xdce7f2, 0.48);
+    const fillLight = new THREE.DirectionalLight(0xdce7f2, 0.30);
     fillLight.position.set(250, 220, -260);
     this.scene.add(fillLight);
     this._fillLight = fillLight;
@@ -575,58 +591,28 @@ export class RailwayScene {
     this._archMat = createArchitecturalBuildingMaterial({ envUniforms: this._bldgEnvUniforms });
     this._lodBoxGeo = createLodBuildingBoxGeometry();
     this._lodArchMat = createLodBuildingMaterial(this._bldgEnvUniforms);
-    this._treeMat = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
+    this._treeMat = this._createCityRtTreeMaterial();
     this._broadTreeGeo = buildBroadleafGeometry();
     this._conifTreeGeo = buildConiferGeometry();
     this._wardShedFrameMat = new THREE.MeshStandardMaterial({
       vertexColors: true,
       roughness: 0.36,
-      metalness: 0.62
+      metalness: 0.58
     });
     this._wardShedGlassMat = new THREE.MeshStandardMaterial({
-      color: 0xcbe8f7,
+      color: 0x9bc8d4,
       transparent: true,
-      opacity: 0.22,
-      roughness: 0.06,
-      metalness: 0.18,
+      opacity: 0.28,
+      roughness: 0.08,
+      metalness: 0.16,
       side: THREE.DoubleSide,
       depthWrite: false
     });
-    this._streetCaseMat = new THREE.MeshLambertMaterial({
-      color: 0xb5afa2,
-      side: THREE.DoubleSide,
-      polygonOffset: true,
-      polygonOffsetFactor: -1,
-      polygonOffsetUnits: -1
-    });
-    this._streetFillMat = new THREE.MeshLambertMaterial({
-      color: 0x5e6164,
-      side: THREE.DoubleSide,
-      polygonOffset: true,
-      polygonOffsetFactor: -4,
-      polygonOffsetUnits: -4
-    });
-    this._avenueCaseMat = new THREE.MeshLambertMaterial({
-      color: 0xb5afa2,
-      side: THREE.DoubleSide,
-      polygonOffset: true,
-      polygonOffsetFactor: -2,
-      polygonOffsetUnits: -2
-    });
-    this._avenueFillMat = new THREE.MeshLambertMaterial({
-      color: 0x5e6164,
-      side: THREE.DoubleSide,
-      polygonOffset: true,
-      polygonOffsetFactor: -5,
-      polygonOffsetUnits: -5
-    });
-    this._hwyGroundFillMat = new THREE.MeshLambertMaterial({
-      color: 0x5e6164,
-      side: THREE.DoubleSide,
-      polygonOffset: true,
-      polygonOffsetFactor: -6,
-      polygonOffsetUnits: -6
-    });
+    this._streetCaseMat = this._createCityRtSidewalkMaterial(-1);
+    this._streetFillMat = this._createCityRtRoadFillMaterial(-4);
+    this._avenueCaseMat = this._createCityRtSidewalkMaterial(-2);
+    this._avenueFillMat = this._createCityRtRoadFillMaterial(-5);
+    this._hwyGroundFillMat = this._createCityRtRoadFillMaterial(-6);
     this._coastLineMat = new THREE.LineBasicMaterial({
       color: 0x4f88b0,
       transparent: true,
@@ -1076,9 +1062,9 @@ export class RailwayScene {
       const focusPos = (this.followedTrainId && this.followMode === 'ride' && this._rideInited)
         ? this._ridePos
         : this.camTarget;
-      const dist = (this.followedTrainId && this.followMode === 'ride') ? 22 : this.camDistance;
-      const halfSize = Math.max(12, Math.min(125, dist * 1.15));
-      if (Math.abs(halfSize - this._shadowHalfSize) > 2.5) {
+      const dist = (this.followedTrainId && this.followMode === 'ride') ? 14 : this.camDistance;
+      const halfSize = Math.max(3.2, Math.min(80, dist * 0.74));
+      if (Math.abs(halfSize - this._shadowHalfSize) > 0.9) {
         this._shadowHalfSize = halfSize;
         const sc = this._sunLight.shadow.camera;
         sc.left = -halfSize;
@@ -1350,6 +1336,11 @@ export class RailwayScene {
 
     if (found) {
       this.soundEngine?.unlock();
+      this._ensureImmediateDetailAroundPoint(
+        found.headWorld.x,
+        found.headWorld.z,
+        found.line?.id || found.route?.legs?.[0]?.line?.id || null
+      );
     }
     this._syncFollowedTrainDetail();
 
@@ -1638,26 +1629,26 @@ export class RailwayScene {
 
     // 5. Station glass sheds & platform canopies warm interior glow
     if (this._wardShedGlassMat) {
-      this._wardShedGlassMat.color.setHex(0xcbe8f7).lerp(this._atmColorA.setHex(0xffe1ad), nf * 0.78);
+      this._wardShedGlassMat.color.setHex(0x9bc8d4).lerp(this._atmColorA.setHex(0xffe1ad), nf * 0.78);
       this._wardShedGlassMat.emissive.setHex(0xffc978);
       this._wardShedGlassMat.emissiveIntensity = nf * 0.74;
-      this._wardShedGlassMat.opacity = 0.22 + nf * 0.26;
+      this._wardShedGlassMat.opacity = 0.28 + nf * 0.24;
     }
     if (this._canopyMaterials?.glassRoof) {
       this._canopyMaterials.glassRoof.emissive.setHex(0xffcf86);
       this._canopyMaterials.glassRoof.emissiveIntensity = nf * 0.45;
     }
 
-    // 6. Unified road asphalt (0x5e6164) & curb (0xb5afa2) across ALL road tiers & bridges so every road matches!
+    // 6. Unified CityRT warm charcoal-taupe road asphalt (0x5c5753) & stone sidewalk (0xd9d1c3) across ALL road tiers & bridges!
     const tmpCaseCol = this._atmColorA
-      .setHex(0xb5afa2)
+      .setHex(0xd9d1c3)
       .lerp(this._atmColorB.setHex(0x3a4048), nf * 0.78);
     if (this._streetCaseMat) this._streetCaseMat.color.copy(tmpCaseCol);
     if (this._avenueCaseMat) this._avenueCaseMat.color.copy(tmpCaseCol);
     if (this._hwyCaseMat?.uniforms?.uColor) this._hwyCaseMat.uniforms.uColor.value.copy(tmpCaseCol);
 
     const tmpFillCol = this._atmColorA
-      .setHex(0x5e6164)
+      .setHex(0x5c5753)
       .lerp(this._atmColorB.setHex(0x282c32), nf * 0.72);
     if (this._streetFillMat) this._streetFillMat.color.copy(tmpFillCol);
     if (this._avenueFillMat) this._avenueFillMat.color.copy(tmpFillCol);
@@ -2968,6 +2959,26 @@ export class RailwayScene {
       }))
     ];
 
+    for (let ci = 0; ci < allCorridors.length; ci++) {
+      const c = allCorridors[ci];
+      let minUx = Infinity, maxUx = -Infinity, minUz = Infinity, maxUz = -Infinity;
+      const stks = c.stakes;
+      if (stks) {
+        for (let si = 0; si < stks.length; si++) {
+          const ux = stks[si].x * WORLD_SCALE;
+          const uz = stks[si].z * WORLD_SCALE;
+          if (ux < minUx) minUx = ux;
+          if (ux > maxUx) maxUx = ux;
+          if (uz < minUz) minUz = uz;
+          if (uz > maxUz) maxUz = uz;
+        }
+      }
+      c.minUx = minUx;
+      c.maxUx = maxUx;
+      c.minUz = minUz;
+      c.maxUz = maxUz;
+    }
+
     for (let sepPass = 0; sepPass < 2; sepPass++) {
       const snapStep3 = allCorridors.map(c => (c.stakes ? Float32Array.from(c.stakes, s => s.renderY ?? 0) : null));
       const liftStep3 = allCorridors.map(c => (c.stakes ? new Float32Array(c.stakes.length) : null));
@@ -2978,18 +2989,34 @@ export class RailwayScene {
         const ySnapA = snapStep3[aIdx];
         const lArrA = liftStep3[aIdx];
         const nA = ca.stakes.length;
-        for (let i = 0; i < nA - 1; i++) {
-          const a0 = ca.stakes[i], a1 = ca.stakes[i + 1];
-          if (a0.struct === 'tunnel' || a1.struct === 'tunnel') continue;
-          const aBridge = ca.isLoop || a0.struct === 'bridge' || a1.struct === 'bridge';
-          if (!aBridge) continue;
-          const ax0 = a0.x * WORLD_SCALE, az0 = a0.z * WORLD_SCALE;
-          const ax1 = a1.x * WORLD_SCALE, az1 = a1.z * WORLD_SCALE;
-          for (let bIdx = 0; bIdx < allCorridors.length; bIdx++) {
-            if (aIdx === bIdx) continue;
-            const cb = allCorridors[bIdx];
-            if (cb.isMetro || !cb.stakes || cb.stakes.length < 2) continue;
-            const ySnapB = snapStep3[bIdx];
+        for (let bIdx = 0; bIdx < allCorridors.length; bIdx++) {
+          if (aIdx === bIdx) continue;
+          const cb = allCorridors[bIdx];
+          if (cb.isMetro || !cb.stakes || cb.stakes.length < 2) continue;
+          if (
+            ca.maxUx + 0.82 < cb.minUx ||
+            ca.minUx - 0.82 > cb.maxUx ||
+            ca.maxUz + 0.82 < cb.minUz ||
+            ca.minUz - 0.82 > cb.maxUz
+          ) {
+            continue;
+          }
+          const ySnapB = snapStep3[bIdx];
+          for (let i = 0; i < nA - 1; i++) {
+            const a0 = ca.stakes[i], a1 = ca.stakes[i + 1];
+            if (a0.struct === 'tunnel' || a1.struct === 'tunnel') continue;
+            const aBridge = ca.isLoop || a0.struct === 'bridge' || a1.struct === 'bridge';
+            if (!aBridge) continue;
+            const ax0 = a0.x * WORLD_SCALE, az0 = a0.z * WORLD_SCALE;
+            if (
+              ax0 < cb.minUx - 0.82 ||
+              ax0 > cb.maxUx + 0.82 ||
+              az0 < cb.minUz - 0.82 ||
+              az0 > cb.maxUz + 0.82
+            ) {
+              continue;
+            }
+            const ax1 = a1.x * WORLD_SCALE, az1 = a1.z * WORLD_SCALE;
             for (let j = 0; j < cb.stakes.length - 1; j++) {
               const b0 = cb.stakes[j], b1 = cb.stakes[j + 1];
               if (b0.struct === 'tunnel' && b1.struct === 'tunnel') continue;
@@ -3668,9 +3695,52 @@ export class RailwayScene {
               }
             }
           }`
+        )
+        .replace(
+          '#include <map_fragment>',
+          `#include <map_fragment>
+          {
+            float urbanPlazaMask = smoothstep(0.45, 0.58, diffuseColor.r)
+                                 * (1.0 - smoothstep(-0.01, 0.045, diffuseColor.g - diffuseColor.r));
+            if (urbanPlazaMask > 0.02) {
+              vec2 wpM = vTerrainWorldPos.xz * 100.0;
+              float fwM = max(fwidth(wpM.x), fwidth(wpM.y));
+              float closeVis = 1.0 - smoothstep(0.45, 1.85, fwM);
+              vec2 cellId = floor(wpM / 24.0);
+              vec2 cellUv = fract(wpM / 24.0) - 0.5;
+              float cRand = fract(sin(dot(cellId, vec2(127.1, 311.7))) * 43758.5453);
+              if (cRand > 0.46) {
+                vec2 boxHalf = vec2(0.26 + 0.10 * fract(cRand * 13.7), 0.24 + 0.10 * fract(cRand * 29.3));
+                vec2 q = abs(cellUv) - boxHalf;
+                float sdf = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.055;
+                float aaG = max(0.012, (fwM / 24.0) * 1.25);
+                float inLawn = 1.0 - smoothstep(-aaG, aaG, sdf);
+                float lawnBorder = (1.0 - smoothstep(0.0, aaG * 1.6, abs(sdf))) * closeVis;
+                vec3 turfCol = mix(vec3(0.165, 0.295, 0.086), vec3(0.225, 0.355, 0.112), fract(cRand * 47.0));
+                diffuseColor.rgb = mix(diffuseColor.rgb, turfCol, inLawn * urbanPlazaMask * 0.90);
+                diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.030, 0.024, 0.020), lawnBorder * urbanPlazaMask * 0.44);
+              }
+              if (closeVis > 0.01) {
+                vec2 pv = abs(fract(wpM / 3.6) - 0.5);
+                float pAa = max(0.015, fwM / 3.6);
+                float pLine = smoothstep(0.47 - pAa, 0.495, max(pv.x, pv.y));
+                diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 0.86, pLine * closeVis * urbanPlazaMask * 0.42);
+              }
+            }
+          }`
+        )
+        .replace(
+          '#include <opaque_fragment>',
+          `{
+            float dLum = dot(reflectedLight.directDiffuse, vec3(0.3333));
+            float bLum = max(0.03, dot(diffuseColor.rgb, vec3(0.3333)));
+            float sAmt = 1.0 - clamp(dLum / (bLum * 0.46), 0.0, 1.0);
+            outgoingLight = mix(outgoingLight, outgoingLight * vec3(0.68, 0.71, 0.93), sAmt * 0.72);
+          }
+          #include <opaque_fragment>`
         );
     };
-    mat.customProgramCacheKey = () => 'terrain-portal-cutout-lambert-v1';
+    mat.customProgramCacheKey = () => 'terrain-portal-cutout-cityrt-v2';
     this.terrainMesh = new THREE.Mesh(geo, mat);
     this.terrainMesh.renderOrder = 0;
     this.terrainMesh.receiveShadow = true;
@@ -3930,16 +4000,21 @@ export class RailwayScene {
     this._roadCrossingAnalysis = null;
     this._clearGroup(this.urbanGroup);
     this._worldChunks = [];
+    this._worldChunkMap.clear();
     this._treeMeshes = [];
     if (!urbanData) return;
 
-    const chunkMap = new Map();
+    const chunkMap = this._worldChunkMap;
     const archGeos = this._archGeos;
     const archKeys = Object.keys(archGeos);
 
     const getOrCreateChunk = (ux, uz) => {
       const cx = Math.floor(ux / CHUNK_SIZE_U);
       const cz = Math.floor(uz / CHUNK_SIZE_U);
+      return getOrCreateChunkByIndex(cx, cz);
+    };
+
+    const getOrCreateChunkByIndex = (cx, cz) => {
       const key = packChunkKey(cx, cz);
       let ch = chunkMap.get(key);
       if (!ch) {
@@ -3948,19 +4023,21 @@ export class RailwayScene {
         ch = {
           cx,
           cz,
-          minX: Infinity,
-          maxX: -Infinity,
-          minY: Infinity,
-          maxY: -Infinity,
-          minZ: Infinity,
-          maxZ: -Infinity,
+          minX: cx * CHUNK_SIZE_U,
+          maxX: (cx + 1) * CHUNK_SIZE_U,
+          minY: 0,
+          maxY: 0.4,
+          minZ: cz * CHUNK_SIZE_U,
+          maxZ: (cz + 1) * CHUNK_SIZE_U,
           bldgBuckets,
           lod1Bldgs: [],
           lod2Bldgs: [],
           broadTrees: [],
           conifTrees: [],
           localStreets: [],
-          wardComplexes: []
+          wardComplexes: [],
+          roadsHydrated: false,
+          buildingsHydrated: false
         };
         chunkMap.set(key, ch);
       }
@@ -4023,6 +4100,7 @@ export class RailwayScene {
       ch.localStreets.push(s);
     }
 
+    this._avenueGridSet = new Set();
     for (let i = 0; i < roadAnalysis.avenueGroundSegs.length; i++) {
       const s = roadAnalysis.avenueGroundSegs[i];
       const ax = s.x0 * WORLD_SCALE, az = s.z0 * WORLD_SCALE;
@@ -4030,12 +4108,20 @@ export class RailwayScene {
       const yA = roadAnalysis.evalGroundRoadY(ax, az, 0.024, 1.0);
       const yB = roadAnalysis.evalGroundRoadY(bx, bz, 0.024, 1.0);
       this._roadClearIndex.addRoadSegment(ax, az, bx, bz, yA, yB, 0.056, false);
+      const segLen = Math.hypot(s.x1 - s.x0, s.z1 - s.z0);
+      const gSteps = Math.max(1, Math.ceil(segLen / 5));
+      for (let gs = 0; gs <= gSteps; gs++) {
+        const gt = gs / gSteps;
+        const gx = Math.round((s.x0 + (s.x1 - s.x0) * gt) / 6);
+        const gz = Math.round((s.z0 + (s.z1 - s.z0) * gt) / 6);
+        this._avenueGridSet.add(`${gx},${gz}`);
+      }/*.*/
     }
 
     // 3. Global Ground Arterial Avenues (all casings strictly below all fills so every junction fuses seamlessly!)
     if (roadAnalysis.avenueGroundSegs.length > 0) {
-      const casingMesh = this._buildDraped3DSegmentQuads(roadAnalysis.avenueGroundSegs, 0.056, 0.0145, 0xb5afa2, 5, -2, this._avenueCaseMat);
-      const fillMesh = this._buildDraped3DSegmentQuads(roadAnalysis.avenueGroundSegs, 0.044, 0.022, 0x5e6164, 8, -5, this._avenueFillMat);
+      const casingMesh = this._buildDraped3DSegmentQuads(roadAnalysis.avenueGroundSegs, 0.056, 0.0145, 0xd9d1c3, 5, -2, this._avenueCaseMat);
+      const fillMesh = this._buildDraped3DSegmentQuads(roadAnalysis.avenueGroundSegs, 0.044, 0.022, 0x5c5753, 8, -5, this._avenueFillMat);
       casingMesh.receiveShadow = true;
       fillMesh.receiveShadow = true;
       this.urbanGroup.add(casingMesh, fillMesh);
@@ -4045,7 +4131,7 @@ export class RailwayScene {
     if (this._hwyCaseMat) this._hwyCaseMat.dispose();
     if (this._hwyFillMat) this._hwyFillMat.dispose();
     const hwyCaseMat = this._createZoomRibbonMaterial({
-      colorHex: 0xb5afa2,
+      colorHex: 0xd9d1c3,
       opacity: 0.96,
       physSpacing: 0,
       pxSpacing: 0,
@@ -4556,10 +4642,12 @@ export class RailwayScene {
     if (clearTerminals.length > 0) {
       const termGeo = archGeos.euro_chateau.clone();
       const termInst = new THREE.InstancedMesh(termGeo, this._archMat, clearTerminals.length);
+      termInst.castShadow = true;
+      termInst.receiveShadow = true;
       termInst.userData.sharedMaterials = true;
       const roofArr = new Float32Array(clearTerminals.length * 3);
-      const col = new THREE.Color(0xf2ece0);
-      const rCol = new THREE.Color(0x4a645f);
+      const col = new THREE.Color(0xf4efe4);
+      const rCol = new THREE.Color(0x6d8760);
 
       for (let i = 0; i < clearTerminals.length; i++) {
         const t = clearTerminals[i];
@@ -4586,152 +4674,45 @@ export class RailwayScene {
       this.urbanGroup.add(termInst);
     }
 
-    // 6. Materialize GPU InstancedMeshes & Geometries for every non-empty 8km x 8km Spatial Chunk!
-    const BROAD_TINTS = [0x6f9a4a, 0x80a852, 0x5d8a45, 0x8fae5a, 0x678f4c, 0x9ab35e].map(h => new THREE.Color(h));
-    const CONIF_TINTS = [0x4f7a4c, 0x456f47, 0x5b8552, 0x3f6743].map(h => new THREE.Color(h));
-    const wallCol = new THREE.Color();
-    const roofCol = new THREE.Color();
-    const treeCol = new THREE.Color();
-
-    const buildBldgInst = (items, baseGeo, mat) => {
-      if (!items || items.length === 0) return null;
-      const geo = baseGeo.clone();
-      const roofArr = new Float32Array(items.length * 3);
-      const inst = new THREE.InstancedMesh(geo, mat, items.length);
-      inst.frustumCulled = false; // Culled accurately per chunk via ch.sphere!
-      inst.userData.sharedMaterials = true;
-
-      for (let i = 0; i < items.length; i++) {
-        const it = items[i];
-        this._dummy.position.set(it.ux, it.baseY - 0.012, it.uz);
-        this._dummy.rotation.set(0, it.rotY, 0);
-        this._dummy.scale.set(it.sw, it.h + 0.012, it.sd);
-        this._dummy.updateMatrix();
-        inst.setMatrixAt(i, this._dummy.matrix);
-
-        wallCol.setHex(it.colorHex);
-        inst.setColorAt(i, wallCol);
-
-        roofCol.setHex(it.roofColorHex);
-        roofArr[i * 3] = roofCol.r;
-        roofArr[i * 3 + 1] = roofCol.g;
-        roofArr[i * 3 + 2] = roofCol.b;
+    // 6. Pre-register all land-bearing 5km x 5km Spatial Chunks (lightweight macro shells;
+    //    local block streets hydrate at Stage 1 zoom, surrounding buildings & trees hydrate at Stage 2 zoom!)
+    if (this.terrain) {
+      const halfWU = this.terrain.widthM * 0.5 * WORLD_SCALE;
+      const halfHU = this.terrain.heightM * 0.5 * WORLD_SCALE;
+      const minCx = Math.floor(-halfWU / CHUNK_SIZE_U);
+      const maxCx = Math.ceil(halfWU / CHUNK_SIZE_U) - 1;
+      const minCz = Math.floor(-halfHU / CHUNK_SIZE_U);
+      const maxCz = Math.ceil(halfHU / CHUNK_SIZE_U) - 1;
+      for (let cz = minCz; cz <= maxCz; cz++) {
+        for (let cx = minCx; cx <= maxCx; cx++) {
+          if (chunkMap.has(packChunkKey(cx, cz))) continue;
+          const x0 = cx * CHUNK_SIZE_U;
+          const z0 = cz * CHUNK_SIZE_U;
+          let maxLandY = -1;
+          let minLandY = Infinity;
+          for (const fx of [0.15, 0.5, 0.85]) {
+            for (const fz of [0.15, 0.5, 0.85]) {
+              const sy = this._sampleTerrainMeshY(x0 + fx * CHUNK_SIZE_U, z0 + fz * CHUNK_SIZE_U);
+              if (sy > maxLandY) maxLandY = sy;
+              if (sy < minLandY) minLandY = sy;
+            }
+          }
+          if (maxLandY > 0.002) {
+            const ch = getOrCreateChunkByIndex(cx, cz);
+            ch.minY = Math.max(0, minLandY);
+            ch.maxY = Math.max(0.4, maxLandY + 0.55);
+          }
+        }
       }
-      geo.setAttribute('aRoofColor', new THREE.InstancedBufferAttribute(roofArr, 3));
-      if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
-      return inst;
-    };
+    }
 
-    const buildTreeInst = (list, baseGeo, tints, hJitter) => {
-      if (!list || list.length === 0) return null;
-      const inst = new THREE.InstancedMesh(baseGeo, this._treeMat, list.length);
-      inst.frustumCulled = false;
-      inst.castShadow = true;
-      inst.receiveShadow = false;
-      inst.userData.sharedResources = true;
-      inst.userData.fullCount = list.length;
-      inst.userData.midCount = Math.max(1, Math.ceil(list.length * 0.42));
-
-      for (let i = 0; i < list.length; i++) {
-        const t = list[i];
-        const s = t.scale;
-        const tone = t.tone;
-        this._dummy.position.set(t.ux, t.uy, t.uz);
-        this._dummy.rotation.set(0, tone * Math.PI * 2, 0);
-        this._dummy.scale.set(s, s * (1 - hJitter + tone * hJitter * 2), s);
-        this._dummy.updateMatrix();
-        inst.setMatrixAt(i, this._dummy.matrix);
-
-        const k = Math.floor(tone * tints.length) % tints.length;
-        treeCol.copy(tints[k]).lerp(tints[(k + 1) % tints.length], (tone * tints.length) % 1);
-        inst.setColorAt(i, treeCol);
-      }
-      if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
-      return inst;
-    };
+    const hasLazyChunkGen = typeof urbanData.ensureChunkRoads === 'function';
 
     for (const ch of chunkMap.values()) {
       if (!Number.isFinite(ch.minX)) continue;
       const root = new THREE.Group();
       const lod0Group = new THREE.Group();
-
-      for (let k = 0; k < archKeys.length; k++) {
-        const key = archKeys[k];
-        const inst = buildBldgInst(ch.bldgBuckets[key], archGeos[key], this._archMat);
-        if (inst) {
-          inst.castShadow = true;
-          inst.receiveShadow = false;
-          lod0Group.add(inst);
-        }
-      }
-
-      let localFillMesh = null;
-      if (ch.localStreets.length > 0) {
-        const caseMesh = this._buildDraped3DSegmentQuads(ch.localStreets, 0.034, 0.013, 0xb5afa2, 4, -1, this._streetCaseMat);
-        caseMesh.frustumCulled = false;
-        caseMesh.receiveShadow = true;
-        lod0Group.add(caseMesh);
-
-        localFillMesh = this._buildDraped3DSegmentQuads(ch.localStreets, 0.026, 0.020, 0x5e6164, 7, -4, this._streetFillMat);
-        localFillMesh.frustumCulled = false;
-        localFillMesh.receiveShadow = true;
-        root.add(localFillMesh);
-      }
       root.add(lod0Group);
-
-      const lod1Inst = buildBldgInst(ch.lod1Bldgs, this._lodBoxGeo, this._lodArchMat);
-      let lod1Group = null;
-      if (lod1Inst) {
-        lod1Group = new THREE.Group();
-        lod1Group.visible = false;
-        lod1Group.add(lod1Inst);
-        root.add(lod1Group);
-      }
-
-      const lod2Inst = buildBldgInst(ch.lod2Bldgs, this._lodBoxGeo, this._lodArchMat);
-      let lod2Group = null;
-      if (lod2Inst) {
-        lod2Group = new THREE.Group();
-        lod2Group.visible = false;
-        lod2Group.add(lod2Inst);
-        root.add(lod2Group);
-      }
-
-      let wardShedGroup = null;
-      if (ch.wardComplexes.length > 0) {
-        const { frameGeo, glassGeo } = buildMultiTrackStationComplexGeometry(
-          ch.wardComplexes,
-          (ux, uz) => this._sampleTerrainMeshY(ux, uz),
-          WORLD_SCALE,
-          STATION_SHED_H_SCALE,
-          ELEV_SCALE,
-          shedTrackQuery
-        );
-        wardShedGroup = new THREE.Group();
-        const fMesh = new THREE.Mesh(frameGeo, this._wardShedFrameMat);
-        fMesh.frustumCulled = false;
-        fMesh.userData.sharedMaterials = true;
-        const gMesh = new THREE.Mesh(glassGeo, this._wardShedGlassMat);
-        gMesh.renderOrder = 25;
-        gMesh.frustumCulled = false;
-        gMesh.userData.sharedMaterials = true;
-        wardShedGroup.add(fMesh, gMesh);
-        root.add(wardShedGroup);
-      }
-
-      const treeMeshes = [];
-      const bTree = buildTreeInst(ch.broadTrees, this._broadTreeGeo, BROAD_TINTS, 0.12);
-      if (bTree) {
-        root.add(bTree);
-        treeMeshes.push(bTree);
-        this._treeMeshes.push(bTree);
-      }
-      const cTree = buildTreeInst(ch.conifTrees, this._conifTreeGeo, CONIF_TINTS, 0.18);
-      if (cTree) {
-        root.add(cTree);
-        treeMeshes.push(cTree);
-        this._treeMeshes.push(cTree);
-      }
 
       const cxMid = (ch.minX + ch.maxX) * 0.5;
       const cyMid = (ch.minY + ch.maxY) * 0.5;
@@ -4746,27 +4727,615 @@ export class RailwayScene {
       );
 
       this.urbanGroup.add(root);
-      this._worldChunks.push({
+      const worldCh = {
         cx: ch.cx,
         cz: ch.cz,
+        minX: ch.minX,
+        maxX: ch.maxX,
+        minY: ch.minY,
+        maxY: ch.maxY,
+        minZ: ch.minZ,
+        maxZ: ch.maxZ,
+        bldgBuckets: ch.bldgBuckets,
+        lod1Bldgs: ch.lod1Bldgs,
+        lod2Bldgs: ch.lod2Bldgs,
+        broadTrees: ch.broadTrees,
+        conifTrees: ch.conifTrees,
+        localStreets: ch.localStreets,
+        wardComplexes: ch.wardComplexes,
         root,
         lod0Group,
-        lod1Group,
-        lod2Group,
-        localFillMesh,
-        wardShedGroup,
-        treeMeshes,
+        lod1Group: null,
+        lod2Group: null,
+        localFillMesh: null,
+        wardShedGroup: null,
+        treeMeshes: [],
         sphere,
         horizRadius,
         currentLod: -1,
-        treeBand: -1
-      });
+        treeBand: -1,
+        roadsHydrated: !hasLazyChunkGen && ch.localStreets.length === 0 && ch.wardComplexes.length === 0,
+        buildingsHydrated: !hasLazyChunkGen
+      };
+      chunkMap.set(packChunkKey(ch.cx, ch.cz), worldCh);
+      this._worldChunks.push(worldCh);
+
+      let hasMacroBldgs = false;
+      for (let k = 0; k < archKeys.length; k++) {
+        if (worldCh.bldgBuckets[archKeys[k]].length > 0) {
+          hasMacroBldgs = true;
+          break;
+        }
+      }
+      if (!hasLazyChunkGen) {
+        this._mountChunkRoadMeshes(worldCh, worldCh.localStreets, this._roadCrossingAnalysis);
+        this._mountChunkBuildingAndTreeMeshes(worldCh);
+      } else if (hasMacroBldgs) {
+        this._mountChunkMacroLandmarks(worldCh);
+      }
     }
   }
 
-  _buildDraped3DSegmentQuads(segments, halfWidth, yLift, colorHex, renderOrder, polyOffsetFactor, sharedMat = null) {
-    const analysis = this._roadCrossingAnalysis;
+  _buildChunkInstancedBuildings(items, baseGeo, mat) {
+    if (!items || items.length === 0) return null;
+    const geo = baseGeo.clone();
+    const roofArr = new Float32Array(items.length * 3);
+    const inst = new THREE.InstancedMesh(geo, mat, items.length);
+    inst.frustumCulled = false;
+    inst.userData.sharedMaterials = true;
+    const wallCol = new THREE.Color();
+    const roofCol = new THREE.Color();
+
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      this._dummy.position.set(it.ux, it.baseY - 0.012, it.uz);
+      this._dummy.rotation.set(0, it.rotY, 0);
+      this._dummy.scale.set(it.sw, it.h + 0.012, it.sd);
+      this._dummy.updateMatrix();
+      inst.setMatrixAt(i, this._dummy.matrix);
+
+      wallCol.setHex(it.colorHex);
+      inst.setColorAt(i, wallCol);
+
+      roofCol.setHex(it.roofColorHex);
+      roofArr[i * 3] = roofCol.r;
+      roofArr[i * 3 + 1] = roofCol.g;
+      roofArr[i * 3 + 2] = roofCol.b;
+    }
+    geo.setAttribute('aRoofColor', new THREE.InstancedBufferAttribute(roofArr, 3));
+    if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+    return inst;
+  }
+
+  _buildChunkInstancedTrees(list, baseGeo, tints, hJitter) {
+    if (!list || list.length === 0) return null;
+    const inst = new THREE.InstancedMesh(baseGeo, this._treeMat, list.length);
+    inst.frustumCulled = false;
+    inst.castShadow = true;
+    inst.receiveShadow = false;
+    inst.userData.sharedResources = true;
+    inst.userData.fullCount = list.length;
+    inst.userData.midCount = Math.max(1, Math.ceil(list.length * 0.42));
+    const treeCol = new THREE.Color();
+
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      const s = t.scale;
+      const tone = t.tone;
+      this._dummy.position.set(t.ux, t.uy, t.uz);
+      this._dummy.rotation.set(0, tone * Math.PI * 2, 0);
+      this._dummy.scale.set(s, s * (1 - hJitter + tone * hJitter * 2), s);
+      this._dummy.updateMatrix();
+      inst.setMatrixAt(i, this._dummy.matrix);
+
+      const clampedTone = Math.max(0, Math.min(0.9999, tone));
+      const scaledT = clampedTone * (tints.length - 1);
+      const k = Math.floor(scaledT);
+      const kNext = Math.min(tints.length - 1, k + 1);
+      treeCol.copy(tints[k]).lerp(tints[kNext], scaledT - k);
+      inst.setColorAt(i, treeCol);
+    }
+    if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+    return inst;
+  }
+
+  _mountChunkMacroLandmarks(ch) {
+    const macroGroup = new THREE.Group();
+    const archKeys = Object.keys(this._archGeos);
+    for (let k = 0; k < archKeys.length; k++) {
+      const key = archKeys[k];
+      const inst = this._buildChunkInstancedBuildings(ch.bldgBuckets[key], this._archGeos[key], this._archMat);
+      if (inst) {
+        inst.castShadow = true;
+        inst.receiveShadow = true;
+        macroGroup.add(inst);
+      }
+    }
+    ch._macroLandmarkGroup = macroGroup;
+    ch.root.add(macroGroup);
+  }
+
+  _mountChunkRoadMeshes(ch, groundSegs, analysis) {
+    if (groundSegs && groundSegs.length > 0) {
+      const caseMesh = this._buildDraped3DSegmentQuads(groundSegs, 0.034, 0.013, 0xb5afa2, 4, -1, this._streetCaseMat, analysis);
+      caseMesh.frustumCulled = false;
+      caseMesh.receiveShadow = true;
+      ch.lod0Group.add(caseMesh);
+
+      const localFillMesh = this._buildDraped3DSegmentQuads(groundSegs, 0.026, 0.020, 0x5e6164, 7, -4, this._streetFillMat, analysis);
+      localFillMesh.frustumCulled = false;
+      localFillMesh.receiveShadow = true;
+      ch.localFillMesh = localFillMesh;
+      ch.root.add(localFillMesh);
+    }
+
+    if (ch.wardComplexes && ch.wardComplexes.length > 0 && !ch.wardShedGroup) {
+      const shedTrackQuery = {
+        maxRailYInRadius: (ux, uz, radU) => this._maxTrackRailYInRadius(ux, uz, radU),
+        isBoxClearOfTracks: (ux, uz, radU, yBot, yTop) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop)
+      };
+      const { frameGeo, glassGeo } = buildMultiTrackStationComplexGeometry(
+        ch.wardComplexes,
+        (ux, uz) => this._sampleTerrainMeshY(ux, uz),
+        WORLD_SCALE,
+        STATION_SHED_H_SCALE,
+        ELEV_SCALE,
+        shedTrackQuery
+      );
+      const wardShedGroup = new THREE.Group();
+      const fMesh = new THREE.Mesh(frameGeo, this._wardShedFrameMat);
+      fMesh.frustumCulled = false;
+      fMesh.userData.sharedMaterials = true;
+      const gMesh = new THREE.Mesh(glassGeo, this._wardShedGlassMat);
+      gMesh.renderOrder = 25;
+      gMesh.frustumCulled = false;
+      gMesh.userData.sharedMaterials = true;
+      wardShedGroup.add(fMesh, gMesh);
+      ch.wardShedGroup = wardShedGroup;
+      ch.root.add(wardShedGroup);
+    }
+  }
+
+  _mountChunkBuildingAndTreeMeshes(ch) {
+    if (ch._macroLandmarkGroup) {
+      this._clearGroup(ch._macroLandmarkGroup);
+      ch.root.remove(ch._macroLandmarkGroup);
+      ch._macroLandmarkGroup = null;
+    }
+
+    const archGeos = this._archGeos;
+    const archKeys = Object.keys(archGeos);
+    for (let k = 0; k < archKeys.length; k++) {
+      const key = archKeys[k];
+      const inst = this._buildChunkInstancedBuildings(ch.bldgBuckets[key], archGeos[key], this._archMat);
+      if (inst) {
+        inst.castShadow = true;
+        inst.receiveShadow = true;
+        ch.lod0Group.add(inst);
+      }
+    }
+
+    const lod1Inst = this._buildChunkInstancedBuildings(ch.lod1Bldgs, this._lodBoxGeo, this._lodArchMat);
+    if (lod1Inst) {
+      const lod1Group = new THREE.Group();
+      lod1Group.visible = false;
+      lod1Group.add(lod1Inst);
+      ch.lod1Group = lod1Group;
+      ch.root.add(lod1Group);
+    }
+
+    const lod2Inst = this._buildChunkInstancedBuildings(ch.lod2Bldgs, this._lodBoxGeo, this._lodArchMat);
+    if (lod2Inst) {
+      const lod2Group = new THREE.Group();
+      lod2Group.visible = false;
+      lod2Group.add(lod2Inst);
+      ch.lod2Group = lod2Group;
+      ch.root.add(lod2Group);
+    }
+
+    // Indices 0..5: CityRT warm olive / meadow / sage greens (tone <= 0.78); Indices 6..7: sakura cherry-blossom pinks (tone >= 0.87)
+    const BROAD_TINTS = [0x608049, 0x739454, 0x82a35c, 0x93b068, 0x7b9b59, 0xa2bc73, 0xebb7c2, 0xe29fae].map(h => new THREE.Color(h));
+    const CONIF_TINTS = [0x4e6e46, 0x5c7d50, 0x43623e, 0x688959].map(h => new THREE.Color(h));
+    const bTree = this._buildChunkInstancedTrees(ch.broadTrees, this._broadTreeGeo, BROAD_TINTS, 0.12);
+    if (bTree) {
+      ch.root.add(bTree);
+      ch.treeMeshes.push(bTree);
+      this._treeMeshes.push(bTree);
+    }
+    const cTree = this._buildChunkInstancedTrees(ch.conifTrees, this._conifTreeGeo, CONIF_TINTS, 0.18);
+    if (cTree) {
+      ch.root.add(cTree);
+      ch.treeMeshes.push(cTree);
+      this._treeMeshes.push(cTree);
+    }
+
+    const cxMid = (ch.minX + ch.maxX) * 0.5;
+    const cyMid = (ch.minY + ch.maxY) * 0.5;
+    const czMid = (ch.minZ + ch.maxZ) * 0.5;
+    const dx = (ch.maxX - ch.minX) * 0.5;
+    const dy = (ch.maxY - ch.minY) * 0.5;
+    const dz = (ch.maxZ - ch.minZ) * 0.5;
+    ch.horizRadius = Math.hypot(dx, dz);
+    ch.sphere.set(new THREE.Vector3(cxMid, cyMid, czMid), Math.hypot(ch.horizRadius, dy) + 1.5);
+    ch.currentLod = -1;
+    ch.treeBand = -1;
+  }
+
+  _hydrateChunkRoads(ch) {
+    if (!ch || ch.roadsHydrated) return;
+    ch.roadsHydrated = true;
+    if (!this.urbanData || typeof this.urbanData.ensureChunkRoads !== 'function') return;
+
+    const chunkSizeM = CHUNK_SIZE_U / WORLD_SCALE;
+    const roadState = this.urbanData.ensureChunkRoads(ch.cx, ch.cz, chunkSizeM);
+    const localStreets = roadState?.localStreets || [];
+
+    let localAnalysis = null;
+    let groundSegs = [];
+    if (localStreets.length > 0) {
+      localAnalysis = analyzeUrbanRoadRailCrossings({
+        avenues: [],
+        localStreets,
+        trackClearGrid: this._trackClearGrid,
+        sampleTerrainYFn: (ux, uz) => this._sampleTerrainMeshY(ux, uz),
+        isTerrainCutOutFn: (ux, uy, uz) => this._isTerrainCutOutAt(ux, uy, uz),
+        isBoxClearOfTracksFn: (ux, uz, radU, yBot, yTop, skipId) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop, skipId),
+        isNearAnyStationFn: (ux, uz) => this._isNearAnyStationZone(ux, uz, 8),
+        worldScale: WORLD_SCALE
+      });
+      groundSegs = localAnalysis.localGroundSegs;
+
+      for (let i = 0; i < groundSegs.length; i++) {
+        const s = groundSegs[i];
+        const ax = s.x0 * WORLD_SCALE, az = s.z0 * WORLD_SCALE;
+        const bx = s.x1 * WORLD_SCALE, bz = s.z1 * WORLD_SCALE;
+        const yA = localAnalysis.evalGroundRoadY(ax, az, 0.018, 1.0);
+        const yB = localAnalysis.evalGroundRoadY(bx, bz, 0.018, 1.0);
+        this._roadClearIndex.addRoadSegment(ax, az, bx, bz, yA, yB, 0.034, false);
+      }
+
+      if (localAnalysis.localOverpassSegs.length > 0) {
+        const ovBuilt = build3DRoadOverpassesAndPiers({
+          overpassSegments: localAnalysis.localOverpassSegs,
+          highwayBridgeRuns: [],
+          roadIndex: this._roadClearIndex,
+          isBoxClearOfTracksFn: (ux, uz, radU, yBot, yTop, skipId) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop, skipId),
+          sampleTerrainYFn: (ux, uz) => this._sampleTerrainMeshY(ux, uz),
+          isInsideStationShedFn: (wx, wz) => this._isInsideStationShed(wx, wz, 5),
+          worldScale: WORLD_SCALE
+        });
+        if (ovBuilt.bridgeMesh) {
+          ovBuilt.bridgeMesh.receiveShadow = true;
+          ovBuilt.bridgeMesh.castShadow = true;
+          ch.root.add(ovBuilt.bridgeMesh);
+        }
+        if ((ovBuilt.pierChains && ovBuilt.pierChains.length > 0) || ovBuilt.piers.length > 0) {
+          const cChains = this._filterPierChainsClearOfTracks(ovBuilt.pierChains || [], this.lines || [], this.urbanRailData?.urbanLines || []);
+          const cSingle = this._filterPiersClearOfTracks(ovBuilt.piers || [], this.lines || [], this.urbanRailData?.urbanLines || []);
+          const pMesh = buildPierToPierArchedViaductMesh(cChains, cSingle, {
+            isBoxClearOfTracksFn: (ux, uz, radU, yBot, yTop, skipId) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop, skipId),
+            roadIndex: this._roadClearIndex,
+            tintHex: 0xf2f5f8
+          });
+          if (pMesh) ch.root.add(pMesh);
+        }
+      }
+
+      if (localAnalysis.levelCrossings.length > 0 && this.structureGroup) {
+        addLevelCrossings3DToTrackChunks({
+          levelCrossings: localAnalysis.levelCrossings,
+          trackDetailSystem: this._trackDetailSystem,
+          evalGroundRoadY: localAnalysis.evalGroundRoadY,
+          isBoxClearOfTracksFn: (ux, uz, radU, yBot, yTop) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop)
+        });
+        const newDetailChunks = this._trackDetailSystem.finalizeIntoGroup(this.structureGroup);
+        if (newDetailChunks.length > 0) {
+          this._trackDetailChunks.push(...newDetailChunks);
+        }
+      }
+    }
+
+    this._mountChunkRoadMeshes(ch, groundSegs, localAnalysis);
+    ch.currentLod = -1;
+  }
+
+  _hydrateChunkBuildingsAndTrees(ch) {
+    if (!ch || ch.buildingsHydrated) return;
+    if (!ch.roadsHydrated) this._hydrateChunkRoads(ch);
+    ch.buildingsHydrated = true;
+    if (!this.urbanData || typeof this.urbanData.ensureChunkBuildingsAndTrees !== 'function') return;
+
+    const chunkSizeM = CHUNK_SIZE_U / WORLD_SCALE;
+    const detail = this.urbanData.ensureChunkBuildingsAndTrees(ch.cx, ch.cz, chunkSizeM);
+    const bldgList = detail?.buildings || [];
+    const treeList = detail?.trees || [];
+    const archGeos = this._archGeos;
+
+    for (let i = 0; i < bldgList.length; i++) {
+      const b = bldgList[i];
+      if (b.category === 'pier') continue;
+      const ux = b.x * WORLD_SCALE;
+      const uz = b.z * WORLD_SCALE;
+      const baseY = Math.max(0.005, this._sampleTerrainMeshY(ux, uz));
+      if (this._isTerrainCutOutAt(ux, baseY + 0.012, uz)) continue;
+      const sw = b.w * WORLD_SCALE;
+      const sd = b.d * WORLD_SCALE;
+      if (!this._isFootprintClearOfSurfaceTracks(ux, uz, Math.hypot(sw, sd) * 0.5 + 0.022)) continue;
+      const minVisualW = Math.min(sw, sd) * 0.88;
+      const maxVisualRatio = b.isLandmarkPeak ? 3.55 : 2.86;
+      const fullH = Math.min(minVisualW * maxVisualRatio, Math.max(0.052, b.h * BLDG_H_SCALE));
+      const rotY = b.angle + Math.PI * 0.5;
+      const shapeKey = archGeos[b.shape] ? b.shape : 'ikkodate_gable';
+      const item = {
+        ux,
+        uz,
+        baseY,
+        sw,
+        sd,
+        h: fullH,
+        rotY,
+        colorHex: b.colorHex,
+        roofColorHex: b.roofColorHex ?? b.towerColorHex ?? 0x49535b
+      };
+      if (baseY + fullH > ch.maxY) ch.maxY = baseY + fullH;
+      ch.bldgBuckets[shapeKey].push(item);
+
+      const isUrbanCoreBldg = b.category !== 'house' || b.h >= 10.5;
+      if (isUrbanCoreBldg) {
+        ch.lod1Bldgs.push(item);
+        ch.lod2Bldgs.push(item);
+      } else if (b.h >= 7.2 || (((i * 2654435761) >>> 0) % 100) < 55) {
+        ch.lod1Bldgs.push(item);
+      }
+    }
+
+    for (let i = 0; i < treeList.length; i++) {
+      const t = treeList[i];
+      const ux = t.x * WORLD_SCALE;
+      const uz = t.z * WORLD_SCALE;
+      const uy = this._sampleTerrainMeshY(ux, uz) - 0.004;
+      if (this._isTerrainCutOutAt(ux, uy + 0.012, uz)) continue;
+      if (!this._isFootprintClearOfSurfaceTracks(ux, uz, 0.038 * (t.scale || 1.0) + 0.016)) continue;
+      const item = { ux, uy, uz, scale: t.scale, tone: t.tone ?? ((i * 0.618) % 1) };
+      if (t.kind === 'conifer') ch.conifTrees.push(item);
+      else ch.broadTrees.push(item);
+    }
+
+    this._mountChunkBuildingAndTreeMeshes(ch);
+    for (const k of Object.keys(ch.bldgBuckets)) ch.bldgBuckets[k] = [];
+    ch.lod1Bldgs = [];
+    ch.lod2Bldgs = [];
+    ch.broadTrees = [];
+    ch.conifTrees = [];
+
+    this.callbacks.onChunkDetailProgress?.(this.urbanData.loadedStats);
+  }
+
+  _createCityRtTreeMaterial() {
+    const mat = new THREE.MeshLambertMaterial({
+      vertexColors: true,
+      flatShading: false
+    });
+    mat.customProgramCacheKey = () => 'cityrt-tree-gouache-v1';
+    mat.onBeforeCompile = (shader) => {
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           varying vec3 vTreeViewNorm;
+           varying vec3 vTreeViewDir;`
+        )
+        .replace(
+          '#include <project_vertex>',
+          `#include <project_vertex>
+           vTreeViewNorm = normalize(transformedNormal);
+           vTreeViewDir = normalize(-mvPosition.xyz);`
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           varying vec3 vTreeViewNorm;
+           varying vec3 vTreeViewDir;`
+        )
+        .replace(
+          '#include <opaque_fragment>',
+          `#include <opaque_fragment>
+           {
+             float litLuma = dot(gl_FragColor.rgb, vec3(0.2126, 0.7152, 0.0722));
+             float shadMask = 1.0 - smoothstep(0.05, 0.30, litLuma);
+             vec3 coolFoliageShad = mix(gl_FragColor.rgb, gl_FragColor.rgb * vec3(0.84, 0.88, 1.12) + vec3(0.008, 0.008, 0.018), 0.42);
+             gl_FragColor.rgb = mix(gl_FragColor.rgb, coolFoliageShad, shadMask * 0.65);
+             float ndv = abs(dot(normalize(vTreeViewNorm), normalize(vTreeViewDir)));
+             float rimInk = 1.0 - smoothstep(0.14, 0.32, ndv);
+             gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(0.023, 0.017, 0.014), rimInk * 0.38);
+           }`
+        );
+    };
+    return mat;
+  }
+
+  _createCityRtSidewalkMaterial(polyOffsetFactor) {
+    const mat = new THREE.MeshLambertMaterial({
+      color: 0xd9d1c3,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: polyOffsetFactor,
+      polygonOffsetUnits: polyOffsetFactor
+    });
+    mat.customProgramCacheKey = () => `cityrt-sidewalk-v1-${polyOffsetFactor}`;
+    mat.onBeforeCompile = (shader) => {
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           attribute vec4 aRoadUV;
+           varying vec4 vRoadUV;`
+        )
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+           vRoadUV = aRoadUV;`
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           varying vec4 vRoadUV;`
+        )
+        .replace(
+          '#include <color_fragment>',
+          `#include <color_fragment>
+           {
+             float tier = abs(vRoadUV.w);
+             if (tier > 0.5) {
+               float uAbs = abs(vRoadUV.x);
+               float dAlong = vRoadUV.y;
+               float segLen = abs(vRoadUV.z);
+               float dStart = (vRoadUV.z > 0.0) ? dAlong : 1e4;
+               float dEnd = (vRoadUV.w > 0.0) ? (segLen - dAlong) : 1e4;
+               float distJ = min(dStart, dEnd);
+               float juncFade = smoothstep(3.8, 6.2, distJ);
+               float uFw = max(fwidth(uAbs), 0.010);
+               float dFw = max(fwidth(dAlong), 0.05);
+               float detailVis = 1.0 - smoothstep(0.12, 0.30, uFw);
+               float jDist = abs(fract(dAlong / 2.8 + 0.5) - 0.5) * 2.8;
+               float paverTick = (1.0 - smoothstep(0.03, 0.03 + dFw * 1.1, jDist))
+                               * smoothstep(0.74, 0.80, uAbs) * juncFade * detailVis;
+               diffuseColor.rgb *= (1.0 - paverTick * 0.10);
+               float outerInk = smoothstep(0.92 - uFw, 0.92 + uFw * 0.7, uAbs) * juncFade * detailVis;
+               diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.023, 0.017, 0.014), outerInk * 0.54);
+             }
+           }`
+        )
+        .replace(
+          '#include <opaque_fragment>',
+          `{
+             float dLum = dot(reflectedLight.directDiffuse, vec3(0.3333));
+             float bLum = max(0.03, dot(diffuseColor.rgb, vec3(0.3333)));
+             float sAmt = 1.0 - clamp(dLum / (bLum * 0.46), 0.0, 1.0);
+             outgoingLight = mix(outgoingLight, outgoingLight * vec3(0.68, 0.70, 0.93), sAmt * 0.76);
+           }
+           #include <opaque_fragment>`
+        );
+    };
+    return mat;
+  }
+
+  _createCityRtRoadFillMaterial(polyOffsetFactor) {
+    const mat = new THREE.MeshLambertMaterial({
+      color: 0x5c5753,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: polyOffsetFactor,
+      polygonOffsetUnits: polyOffsetFactor
+    });
+    mat.customProgramCacheKey = () => `cityrt-road-fill-v1-${polyOffsetFactor}`;
+    mat.onBeforeCompile = (shader) => {
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           attribute vec4 aRoadUV;
+           varying vec4 vRoadUV;`
+        )
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+           vRoadUV = aRoadUV;`
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           varying vec4 vRoadUV;`
+        )
+        .replace(
+          '#include <color_fragment>',
+          `#include <color_fragment>
+           {
+             float tier = abs(vRoadUV.w);
+             if (tier > 0.5) {
+               float u = vRoadUV.x;
+               float uAbs = abs(u);
+               float dAlong = vRoadUV.y;
+               float segLen = abs(vRoadUV.z);
+               float dStart = (vRoadUV.z > 0.0) ? dAlong : 1e4;
+               float dEnd = (vRoadUV.w > 0.0) ? (segLen - dAlong) : 1e4;
+               float distJ = min(dStart, dEnd);
+
+               float uFw = max(fwidth(u), 0.008);
+               float dFw = max(fwidth(dAlong), 0.04);
+               float detailVis = 1.0 - smoothstep(0.14, 0.34, uFw);
+
+               float laneWear = smoothstep(0.12, 0.48, uAbs) * (1.0 - smoothstep(0.60, 0.90, uAbs));
+               diffuseColor.rgb *= (1.0 + laneWear * 0.05);
+
+               float paintMask = 0.0;
+
+               // 1. Symmetric CityRT zebra crosswalks & stop bars at real intersections
+               if (segLen >= 17.0 && detailVis > 0.01) {
+                 float zStart = (tier > 1.5) ? 5.6 : 5.7;
+                 float zEnd   = (tier > 1.5) ? 8.8 : 8.1;
+                 float inZebraAlong = smoothstep(zStart - dFw, zStart + dFw, distJ)
+                                    * (1.0 - smoothstep(zEnd - dFw, zEnd + dFw, distJ));
+                 float inZebraAcross = 1.0 - smoothstep(0.86 - uFw, 0.86 + uFw, uAbs);
+                 float stripeFreq = (tier > 1.5) ? 4.4 : 3.2;
+                 float sPhase = abs(fract(uAbs * stripeFreq) - 0.5) * 2.0;
+                 float sFw = min(0.45, uFw * stripeFreq * 2.0);
+                 float zebraBar = 1.0 - smoothstep(0.48 - sFw, 0.48 + sFw, sPhase);
+                 paintMask = max(paintMask, inZebraAlong * inZebraAcross * zebraBar);
+
+                 float sbPos = zEnd + 1.05;
+                 float inStopAlong = 1.0 - smoothstep(0.24 - dFw * 0.5, 0.24 + dFw * 0.6, abs(distJ - sbPos));
+                 paintMask = max(paintMask, inStopAlong * inZebraAcross * 0.90);
+               }
+
+               // 2. Dashed center lane divider
+               if ((tier > 1.5 || segLen >= 25.0) && detailVis > 0.01) {
+                 float clearOfJunc = smoothstep(10.5, 11.5, distJ);
+                 float centerHalfW = (tier > 1.5) ? 0.038 : 0.044;
+                 float inCenter = 1.0 - smoothstep(centerHalfW - uFw * 0.8, centerHalfW + uFw * 0.9, uAbs);
+                 float dashPeriod = (tier > 1.5) ? 9.0 : 7.5;
+                 float dashPhase = fract(dAlong / dashPeriod);
+                 float pFw = min(0.22, dFw / dashPeriod);
+                 float inDash = smoothstep(0.06, 0.06 + pFw, dashPhase)
+                              * (1.0 - smoothstep(0.48 - pFw, 0.48 + pFw, dashPhase));
+                 paintMask = max(paintMask, clearOfJunc * inCenter * inDash * ((tier > 1.5) ? 0.92 : 0.72));
+               }
+
+               // 3. Subtle curb-side lane edge line on arterial avenues & highways
+               if (tier > 1.5 && detailVis > 0.01) {
+                 float clearShoulder = smoothstep(5.4, 6.4, distJ);
+                 float shDist = abs(uAbs - 0.90);
+                 float inShoulder = 1.0 - smoothstep(0.024 - uFw * 0.6, 0.024 + uFw * 0.8, shDist);
+                 paintMask = max(paintMask, clearShoulder * inShoulder * 0.52);
+               }
+
+               float envDim = clamp(dot(diffuseColor.rgb, vec3(0.3333)) / 0.096, 0.28, 1.05);
+               vec3 paintCol = vec3(0.86, 0.81, 0.72) * envDim;
+               diffuseColor.rgb = mix(diffuseColor.rgb, paintCol, clamp(paintMask * detailVis, 0.0, 1.0));
+             }
+           }`
+        )
+        .replace(
+          '#include <opaque_fragment>',
+          `{
+             float dLum = dot(reflectedLight.directDiffuse, vec3(0.3333));
+             float bLum = max(0.03, dot(diffuseColor.rgb, vec3(0.3333)));
+             float sAmt = 1.0 - clamp(dLum / (bLum * 0.46), 0.0, 1.0);
+             outgoingLight = mix(outgoingLight, outgoingLight * vec3(0.65, 0.67, 0.90), sAmt * 0.78);
+           }
+           #include <opaque_fragment>`
+        );
+    };
+    return mat;
+  }
+
+  _buildDraped3DSegmentQuads(segments, halfWidth, yLift, colorHex, renderOrder, polyOffsetFactor, sharedMat = null, overrideAnalysis = null) {
+    const analysis = overrideAnalysis || this._roadCrossingAnalysis;
     const isFillLayer = renderOrder >= 7 ? 1.0 : 0.35;
+    const roadTier = halfWidth >= 0.062 ? 3.0 : (halfWidth >= 0.040 ? 2.0 : 1.0);
 
     const subsArr = new Uint8Array(segments.length);
     const nearArr = new Uint8Array(segments.length);
@@ -4785,15 +5354,29 @@ export class RailwayScene {
       for (const [jx, jz] of [[s.x0, s.z0], [s.x1, s.z1]]) {
         const jk = `${Math.round(jx * 2)},${Math.round(jz * 2)}`;
         const prev = jointMap.get(jk);
-        if (!prev) jointMap.set(jk, { ux: jx * WORLD_SCALE, uz: jz * WORLD_SCALE, near: nearCross });
-        else if (nearCross) prev.near = true;
+        if (!prev) {
+          jointMap.set(jk, { wx: jx, wz: jz, ux: jx * WORLD_SCALE, uz: jz * WORLD_SCALE, near: nearCross, deg: 1, isJunc: false });
+        } else {
+          prev.deg++;
+          if (nearCross) prev.near = true;
+        }
       }
+    }
+
+    const aveSet = this._avenueGridSet;
+    for (const jt of jointMap.values()) {
+      jt.isJunc = jt.deg >= 3 || (
+        roadTier < 1.5 &&
+        jt.deg === 1 &&
+        Boolean(aveSet && aveSet.has(`${Math.round(jt.wx / 6)},${Math.round(jt.wz / 6)}`))
+      );
     }
 
     const CAP_SIDES = 8;
     const maxVerts = maxQuads * 4 + jointMap.size * (CAP_SIDES + 1);
     const maxIndices = maxQuads * 6 + jointMap.size * (CAP_SIDES * 3);
     const positions = new Float32Array(maxVerts * 3);
+    const roadUVs = new Float32Array(maxVerts * 4);
     const indices = new Uint32Array(maxIndices);
     let vi = 0;
     let ii = 0;
@@ -4828,6 +5411,11 @@ export class RailwayScene {
       const s = segments[i];
       const subs = subsArr[i];
       const near = nearArr[i] === 1;
+      const segLenM = Math.max(0.1, Math.hypot(s.x1 - s.x0, s.z1 - s.z0));
+      const jt0 = jointMap.get(`${Math.round(s.x0 * 2)},${Math.round(s.z0 * 2)}`);
+      const jt1 = jointMap.get(`${Math.round(s.x1 * 2)},${Math.round(s.z1 * 2)}`);
+      const signedLen = (jt0 && jt0.isJunc && !near) ? segLenM : -segLenM;
+      const signedTier = (jt1 && jt1.isJunc && !near) ? roadTier : -roadTier;
 
       const xStart = s.x0 * WORLD_SCALE;
       const zStart = s.z0 * WORLD_SCALE;
@@ -4865,6 +5453,14 @@ export class RailwayScene {
         positions[p + 3] = ax + nx; positions[p + 4]  = y0R; positions[p + 5]  = az + nz;
         positions[p + 6] = bx - nx; positions[p + 7]  = y1L; positions[p + 8]  = bz - nz;
         positions[p + 9] = bx + nx; positions[p + 10] = y1R; positions[p + 11] = bz + nz;
+
+        const d0 = t0 * segLenM;
+        const d1 = t1 * segLenM;
+        const q = vi * 4;
+        roadUVs[q]      = -1.0; roadUVs[q + 1]  = d0; roadUVs[q + 2]  = signedLen; roadUVs[q + 3]  = signedTier;
+        roadUVs[q + 4]  =  1.0; roadUVs[q + 5]  = d0; roadUVs[q + 6]  = signedLen; roadUVs[q + 7]  = signedTier;
+        roadUVs[q + 8]  = -1.0; roadUVs[q + 9]  = d1; roadUVs[q + 10] = signedLen; roadUVs[q + 11] = signedTier;
+        roadUVs[q + 12] =  1.0; roadUVs[q + 13] = d1; roadUVs[q + 14] = signedLen; roadUVs[q + 15] = signedTier;
         vi += 4;
 
         indices[ii]     = vc;
@@ -4877,7 +5473,7 @@ export class RailwayScene {
       }
     }
 
-    // Rounded circular joint caps at every street bend & intersection
+    // Rounded circular joint caps at every street bend & intersection (roadUVs stay 0 so caps render clean asphalt/stone)
     const cosTab = new Float32Array(CAP_SIDES);
     const sinTab = new Float32Array(CAP_SIDES);
     for (let a = 0; a < CAP_SIDES; a++) {
@@ -4912,6 +5508,7 @@ export class RailwayScene {
     }
 
     const usedPos = vi === maxVerts ? positions : positions.subarray(0, vi * 3);
+    const usedUVs = vi === maxVerts ? roadUVs : roadUVs.subarray(0, vi * 4);
     const usedNorm = new Float32Array(vi * 3);
     for (let ni = 1; ni < usedNorm.length; ni += 3) {
       usedNorm[ni] = 1.0;
@@ -4920,6 +5517,7 @@ export class RailwayScene {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(usedPos, 3));
     geo.setAttribute('normal', new THREE.BufferAttribute(usedNorm, 3));
+    geo.setAttribute('aRoadUV', new THREE.BufferAttribute(usedUVs, 4));
     geo.setIndex(new THREE.BufferAttribute(usedIdx, 1));
     const mat = sharedMat || new THREE.MeshBasicMaterial({
       color: colorHex,
@@ -5739,6 +6337,9 @@ export class RailwayScene {
     this._clearLabels();
 
     this._netChunks = [];
+    this._netChunkMap = new Map();
+    this._pendingUrbanRail3DJobs = [];
+    this._pendingIntercityDetailJob = null;
     this._trackDetailChunks = [];
     this._macroTunnelMeshes = [];
     this._trackDetailSystem.clear();
@@ -5758,46 +6359,42 @@ export class RailwayScene {
     const allPierChains = [];
     const allPiers = [];
     const allPortals = [];
-    const netChunkMap = new Map();
+    const netChunkMap = this._netChunkMap;
 
+    // 1. Fast Macro Urban Rail Ribbons & Ward Markers (< 35ms); queues heavy 3D girders/beds/platforms/rails for zoom hydration!
     this._build3DUrbanRailways(this.urbanRailData, allPiers, allPortals, allPierChains);
     this._build3DStationSymbols(stations);
     this._build3DIntercityRailways(lines, allPiers, allPortals, netChunkMap, allPierChains);
 
-    // Build 3D Japanese At-Grade Level Crossings (`平交道 / 踏切`: flush crossing slabs, white stop lines, striped warning signals & gates)
-    addLevelCrossings3DToTrackChunks({
-      levelCrossings: this._roadCrossingAnalysis?.levelCrossings || [],
-      trackDetailSystem: this._trackDetailSystem,
-      evalGroundRoadY: this._roadCrossingAnalysis?.evalGroundRoadY || null,
-      isBoxClearOfTracksFn: (ux, uz, radU, yBot, yTop) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop)
-    });
-
-    // Finalize 8x8 km spatial detail chunks (3D steel rails, switch hardware, catenary portals, wires, signals & level crossings)
-    this._trackDetailChunks = this._trackDetailSystem.finalizeIntoGroup(this.structureGroup);
-
-    const clearChains = this._filterPierChainsClearOfTracks(
-      allPierChains,
-      lines,
-      this.urbanRailData?.urbanLines || []
-    );
-    const clearPiers = this._filterPiersClearOfTracks(
-      allPiers,
-      lines,
-      this.urbanRailData?.urbanLines || []
-    );
-    const archedViaductPiersMesh = buildPierToPierArchedViaductMesh(clearChains, clearPiers, {
-      isBoxClearOfTracksFn: (ux, uz, radU, yBot, yTop, skipId) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop, skipId),
-      roadIndex: this._roadClearIndex,
-      tintHex: 0xf6f8fa
-    });
-    if (archedViaductPiersMesh) {
-      this.structureGroup.add(archedViaductPiersMesh);
-    }
     if (allPortals.length > 0) {
       this._addInstancedTunnelPortals(allPortals, netChunkMap);
     }
+    this._finalizeNetChunksFromMap(netChunkMap);
 
+    // Defer close-up 3D steel rails, catenary wires, level crossings & arched viaduct piers until zooming in (< 23.5 km)!
+    this._pendingIntercityDetailJob = {
+      hydrated: false,
+      lines,
+      allPierChains,
+      allPiers
+    };
+
+    this._build3DTrains(lines);
+    this._syncCameraTransform();
+
+    if (opts.animateConstruction && this.constructionSpeed < 100 && lines.length > 0) {
+      this.buildProgress = 0.0;
+      this.isConstructing = true;
+      this._applyConstructionDrawRanges(0.0);
+    } else {
+      this.finishConstructionImmediately();
+    }
+  }
+
+  _finalizeNetChunksFromMap(netChunkMap) {
     for (const nch of netChunkMap.values()) {
+      if (nch._mounted) continue;
+      nch._mounted = true;
       const cxMid = (nch.minX + nch.maxX) * 0.5;
       const cyMid = (nch.minY + nch.maxY) * 0.5;
       const czMid = (nch.minZ + nch.maxZ) * 0.5;
@@ -5813,16 +6410,44 @@ export class RailwayScene {
       this.structureGroup.add(nch.root);
       this._netChunks.push(nch);
     }
+  }
 
-    this._build3DTrains(lines);
-    this._syncCameraTransform();
+  _hydrateIntercityDetails() {
+    const job = this._pendingIntercityDetailJob;
+    if (!job || job.hydrated) return;
+    job.hydrated = true;
 
-    if (opts.animateConstruction && this.constructionSpeed < 100 && lines.length > 0) {
-      this.buildProgress = 0.0;
-      this.isConstructing = true;
-      this._applyConstructionDrawRanges(0.0);
-    } else {
-      this.finishConstructionImmediately();
+    addLevelCrossings3DToTrackChunks({
+      levelCrossings: this._roadCrossingAnalysis?.levelCrossings || [],
+      trackDetailSystem: this._trackDetailSystem,
+      evalGroundRoadY: this._roadCrossingAnalysis?.evalGroundRoadY || null,
+      isBoxClearOfTracksFn: (ux, uz, radU, yBot, yTop) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop)
+    });
+
+    const newDetailChunks = this._trackDetailSystem.finalizeIntoGroup(this.structureGroup);
+    if (newDetailChunks.length > 0) {
+      this._trackDetailChunks.push(...newDetailChunks);
+    }
+
+    const clearChains = this._filterPierChainsClearOfTracks(
+      job.allPierChains,
+      job.lines,
+      this.urbanRailData?.urbanLines || []
+    );
+    const clearPiers = this._filterPiersClearOfTracks(
+      job.allPiers,
+      job.lines,
+      this.urbanRailData?.urbanLines || []
+    );
+    const archedViaductPiersMesh = buildPierToPierArchedViaductMesh(clearChains, clearPiers, {
+      isBoxClearOfTracksFn: (ux, uz, radU, yBot, yTop, skipId) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop, skipId),
+      roadIndex: this._roadClearIndex,
+      tintHex: 0xf6f8fa
+    });
+    if (archedViaductPiersMesh) {
+      archedViaductPiersMesh.castShadow = true;
+      archedViaductPiersMesh.receiveShadow = true;
+      this.structureGroup.add(archedViaductPiersMesh);
     }
   }
 
@@ -8048,19 +8673,9 @@ export class RailwayScene {
       const maxL = lanes[lanes.length - 1];
       const outerTrackEdgeU = Math.max(Math.abs(minL), Math.abs(maxL)) * physSpacing;
       const uTrussRanges = [];
-      const uTrackPaths = [];
+      const deferredBridgeSpans = [];
 
-      // Build 3D swept tunnel bores, portals & concrete approach cutting U-trenches for urban/coastal tunnels
-      this._buildLineTunnelsAndTrenches(
-        stakes,
-        () => (uLine.trackCount >= 2 ? 2 : 1),
-        0.0219,
-        allPortals,
-        this.structureGroup,
-        uLine.id
-      );
-
-      const emitUrbanBridgeSpan = (b0, b1, deckHalfW, deckThick, vMode, vColorHex, pierSpacingM) => {
+      const planUrbanBridgeSpan = (b0, b1, deckHalfW, deckThick, vMode, vColorHex, pierSpacingM) => {
         if (b1 <= b0) return;
         const split = isTram
           ? { trussSpans: [], viaductSpans: [{ i0: b0, i1: b1 }] }
@@ -8088,71 +8703,29 @@ export class RailwayScene {
           else keptTruss.push(ts);
         }
 
-        for (const vs of viaductList) {
-          if (vs.i1 <= vs.i0) continue;
-          const girder = this._build3DViaductGirderMesh(stakes, vs.i0, vs.i1, deckHalfW, deckThick, vMode, vColorHex, 0.0172, false, uLine.id);
-          this.structureGroup.add(girder.mesh);
-
-          sampleViaductSpanArchedPiers({
-            stakes,
-            i0: vs.i0,
-            i1: vs.i1,
-            pitchM: Math.min(28, pierSpacingM || 28),
-            evalFrameAtStakePairFn: (sA, sB, t) => {
-              let tx = sA.tx + (sB.tx - sA.tx) * t;
-              let tz = sA.tz + (sB.tz - sA.tz) * t;
-              const tl = Math.hypot(tx, tz) || 1;
-              const ux = (sA.x + (sB.x - sA.x) * t) * WORLD_SCALE;
-              const uz = (sA.z + (sB.z - sA.z) * t) * WORLD_SCALE;
-              const yA = this._stake3DY(sA, 0.0172, 'viaduct');
-              const yB = this._stake3DY(sB, 0.0172, 'viaduct');
-              const yTop = yA * (1 - t) + yB * t - (deckThick - 0.002);
-              return { ux, uz, yTop, tx: tx / tl, tz: tz / tl, baseW: deckHalfW * 1.92 };
-            },
-            d: 0.026,
-            lineId: uLine.id,
-            roadIndex: this._roadClearIndex,
-            isBoxClearOfTracksFn: (ux, uz, radU, yBot, yTop, skipId) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop, skipId),
-            sampleTerrainYFn: (ux, uz) => this._sampleTerrainMeshY(ux, uz),
-            isInsideStationShedFn: (wx, wz) => this._isInsideStationShed(wx, wz, 5),
-            worldScale: WORLD_SCALE,
-            outPierChains: allPierChains,
-            outPiers: allPiers
-          });
-        }
-
         for (const ts of keptTruss) {
-          if (ts.i1 <= ts.i0) continue;
-          const d0 = stakes[ts.i0].distM ?? 0;
-          const d1 = stakes[ts.i1].distM ?? d0;
-          uTrussRanges.push({ i0: ts.i0, i1: ts.i1, d0, d1 });
-
-          const builtTruss = buildWarrenTrussBridgeGeometry({
-            stakes,
-            i0: ts.i0,
-            i1: ts.i1,
-            laneIndices: lanes,
-            physSpacing,
-            railYOffset: 0.0219,
-            worldScale: WORLD_SCALE,
-            sampleStakeYFn: (s, yOff) => this._stake3DY(s, yOff, 'viaduct'),
-            sampleTerrainYFn: (ux, uz) => this._sampleTerrainMeshY(ux, uz),
-            lineId: uLine.id
-          });
-          if (builtTruss) {
-            const trussMesh = new THREE.Mesh(builtTruss.geo, this._trussMat);
-            trussMesh.userData.sharedMaterials = true;
-            trussMesh.renderOrder = 15;
-            this.structureGroup.add(trussMesh);
-            if (builtTruss.piers.length > 0) {
-              allPiers.push(...builtTruss.piers);
-            }
+          if (ts.i1 > ts.i0) {
+            uTrussRanges.push({
+              i0: ts.i0,
+              i1: ts.i1,
+              d0: stakes[ts.i0].distM ?? 0,
+              d1: stakes[ts.i1].distM ?? 0
+            });
           }
         }
+        deferredBridgeSpans.push({
+          viaductList,
+          keptTruss,
+          deckHalfW,
+          deckThick,
+          vMode,
+          vColorHex,
+          pierSpacingM
+        });
       };
 
       if (isLoop) {
-        emitUrbanBridgeSpan(0, stakes.length - 1, 0.058, 0.028, 'viaduct', 0xd3dae0, 120);
+        planUrbanBridgeSpan(0, stakes.length - 1, 0.058, 0.028, 'viaduct', 0xd3dae0, 120);
       } else {
         const uDeckHalfW = uLine.trackCount >= 2 ? 0.058 : 0.040;
         let spanStart = -1;
@@ -8163,7 +8736,7 @@ export class RailwayScene {
           } else if (!isBr && spanStart >= 0) {
             const i0 = Math.max(0, spanStart - 1);
             const i1 = Math.min(stakes.length - 1, si);
-            emitUrbanBridgeSpan(i0, i1, uDeckHalfW, 0.026, 'auto', 0xd5dce2, 90);
+            planUrbanBridgeSpan(i0, i1, uDeckHalfW, 0.026, 'auto', 0xd5dce2, 90);
             spanStart = -1;
           }
         }
@@ -8171,7 +8744,6 @@ export class RailwayScene {
 
       uTrussRanges.sort((a, b) => a.i0 - b.i0);
 
-      // Macro-only (> 3.5 km) corridor casing & bed sheets
       if (isLoop || isTram || isCoastal) {
         const caseGeo = this._createZoomRibbonGeometry3D(stakes, 0, stakes.length - 1, minL, maxL, 0.0176, { elevMode });
         const caseMat = this._createZoomRibbonMaterial({
@@ -8206,7 +8778,6 @@ export class RailwayScene {
       bedMesh.renderOrder = 13;
       this.urbanRailGroup.add(bedMesh);
 
-      // Partition stake index spans into open-deck truss vs normal ballast/slab spans
       const uSubSpans = [];
       let curIdx = 0;
       for (const tr of uTrussRanges) {
@@ -8238,193 +8809,39 @@ export class RailwayScene {
           tMesh.renderOrder = 14;
           this.urbanRailGroup.add(tMesh);
         }
-
-        const tPath = this._buildTrackPathFromStakes(stakes, 0, stakes.length - 1, lane, physSpacing, {
-          elevMode,
-          trussRanges: uTrussRanges,
-          isUrban: true,
-          isTram,
-          electrified: true,
-          railYOffset: 0.0219,
-          deckYOffset: 0.0172
-        });
-        if (tPath) {
-          uTrackPaths.push(tPath);
-          this._trackDetailSystem.addTrackPath3D(tPath);
-        }
       }
 
-      const uSampleCenterFn = d => this._sampleTrackFrame(stakes, d, 0, elevMode, uTrussRanges);
-
-      // Terminal scissors crossovers on double-track non-loop urban & coastal lines
-      if (!isLoop && uLine.trackCount >= 2 && uTotalM >= 760) {
-        for (const [dA, dB] of [[72, 142], [uTotalM - 142, uTotalM - 72]]) {
-          const fMid = uSampleCenterFn((dA + dB) * 0.5);
-          if (!fMid || fMid.mode === 'tunnel' || fMid.mode === 'truss_open') continue;
-          for (const [l0, l1] of [[-0.5, +0.5], [+0.5, -0.5]]) {
-            const xPath = this._buildCurvedTrackPath(
-              stakes,
-              dA,
-              dB,
-              u => l0 + (l1 - l0) * (u * u * (3 - 2 * u)),
-              physSpacing,
-              {
-                steps: 14,
-                elevMode,
-                trussRanges: uTrussRanges,
-                isUrban: true,
-                isTram,
-                isTurnout: true,
-                railYOffset: 0.0219,
-                deckYOffset: 0.0172
-              }
-            );
-            if (xPath) {
-              uTrackPaths.push(xPath);
-              this._trackDetailSystem.addTrackPath3D(xPath);
-            }
-            if (!isTram) {
-              this._trackDetailSystem.addTurnoutHardware3D({
-                sampleCenterFn: uSampleCenterFn,
-                dStart: dA,
-                dEnd: dB,
-                laneStart: l0,
-                laneEnd: l1,
-                physSpacing,
-                railYOffset: 0.0219,
-                isUrban: true
-              });
-            }
-          }
-        }
+      let minUx = Infinity, maxUx = -Infinity, minUz = Infinity, maxUz = -Infinity;
+      for (let si = 0; si < stakes.length; si++) {
+        const ux = stakes[si].x * WORLD_SCALE;
+        const uz = stakes[si].z * WORLD_SCALE;
+        if (ux < minUx) minUx = ux;
+        if (ux > maxUx) maxUx = ux;
+        if (uz < minUz) minUz = uz;
+        if (uz > maxUz) maxUz = uz;
       }
-
-      // Build merged 3D Ballast / PC Viaduct Slab / Tram Bed for this urban line
-      const uBed3DGeo = build3DTrackBedGeometry(uTrackPaths);
-      if (uBed3DGeo) {
-        const uBed3DMesh = new THREE.Mesh(uBed3DGeo, this._trackBedMat);
-        uBed3DMesh.userData.sharedMaterials = true;
-        uBed3DMesh.renderOrder = 13;
-        this.urbanRailGroup.add(uBed3DMesh);
-      }
-
-      // Compact Japanese Yellow-Tactile-Line Side Platforms at outdoor urban/coastal stops
-      const uPlatSpans = [];
-      if (!isTram && Array.isArray(uLine.stops)) {
-        const sides = uLine.trackCount >= 2 ? [-1, 1] : [1];
-        const halfPlatW = 0.0155;
-        const outerTrackU = (uLine.trackCount >= 2 ? 0.5 : 0.0) * physSpacing;
-
-        for (let si = 0; si < uLine.stops.length; si++) {
-          const st = uLine.stops[si];
-          if (!st || !Number.isFinite(st.distM) || st.isHub) continue;
-          if (isBranch && (si === 0 || (si === uLine.stops.length - 1 && st.ward?.isTransfer))) continue;
-
-          const fcStop = uSampleCenterFn(st.distM);
-          if (!fcStop || fcStop.mode === 'tunnel' || fcStop.mode === 'truss_open') continue;
-          if (this._isInsideStationShed(fcStop.wx, fcStop.wz, 15)) continue;
-
-          const p0 = isLoop ? st.distM - 32 : Math.max(4, st.distM - 32);
-          const p1 = isLoop ? st.distM + 32 : Math.min(uTotalM - 4, st.distM + 32);
-          if (p1 - p0 < 28 || p0 < 0 || p1 > uTotalM) continue;
-
-          uPlatSpans.push({ p0: p0 - 4, p1: p1 + 4, idx: si });
-
-          for (const side of sides) {
-            const latOff = side * (outerTrackU + 0.0215 + halfPlatW);
-            const platSamples = [];
-            let platClear = true;
-            for (let k = 0; k <= 8; k++) {
-              const ps = this.trainSim.sampleStake(stakes, p0 + ((p1 - p0) * k) / 8);
-              const tLen = Math.hypot(ps.tx, ps.tz) || 1;
-              const nx = -ps.tz / tLen;
-              const nz = ps.tx / tLen;
-              const px = ps.x + (nx * latOff) / WORLD_SCALE;
-              const pz = ps.z + (nz * latOff) / WORLD_SCALE;
-              const yTopK = this._stake3DY(ps, 0.0298, elevMode);
-              if (!this._isBoxClearOfTracks(px * WORLD_SCALE, pz * WORLD_SCALE, halfPlatW + 0.016, yTopK - 0.028, yTopK + 0.014, uLine.id)) {
-                platClear = false;
-                break;
-              }
-              platSamples.push({
-                ...ps,
-                x: px,
-                z: pz
-              });
-            }
-            if (!platClear) continue;
-            const pGeo = buildJapanesePlatformGeometry({
-              samples: platSamples,
-              halfW: halfPlatW,
-              deckThick: 0.028,
-              yTopFn: s => this._stake3DY(s, 0.0298, elevMode),
-              yBotFn: (s, ux, uz, yTop) =>
-                (isLoop || s.struct === 'bridge')
-                  ? yTop - 0.0126
-                  : Math.min(yTop - 0.022, this._sampleTerrainMeshY(ux, uz) - 0.018),
-              worldScale: WORLD_SCALE,
-              trackSide: -side
-            });
-            if (pGeo) urbanPlatGeos.push(pGeo);
-          }
-        }
-      }
-
-      // Urban Overhead Catenary Portals / Cantilever Poles & 3-Aspect Wayside Signals
-      for (let d = 22; d <= uTotalM - 22; d += 48) {
-        const fc = uSampleCenterFn(d);
-        if (!fc || fc.mode === 'tunnel' || fc.mode === 'truss_open') continue;
-        if (this._isInsideStationShed(fc.wx, fc.wz, 6.0)) continue;
-        const inPlat = uPlatSpans.some(sp => d >= sp.p0 && d <= sp.p1);
-        this._trackDetailSystem.addCatenarySupport3D({
-          fc,
-          minLane: minL,
-          maxLane: maxL,
-          activeLanes: lanes,
-          physSpacing,
-          railYOffset: 0.0219,
-          extraMastClearU: inPlat ? 0.052 : (isTram ? 0.0180 : 0.0215),
-          poleSide: inPlat ? -1 : 1,
-          isTram
-        });
-      }
-
-      if (!isTram) {
-        for (const sp of uPlatSpans) {
-          const dDepPos = sp.p1 + 6;
-          if (dDepPos < uTotalM - 16) {
-            const fcPos = uSampleCenterFn(dDepPos);
-            if (fcPos && fcPos.mode !== 'tunnel' && fcPos.mode !== 'truss_open' && !this._isInsideStationShed(fcPos.wx, fcPos.wz, 5.0)) {
-              this._trackDetailSystem.addWaysideSignal3D({
-                fc: fcPos,
-                trackLane: uLine.trackCount >= 2 ? -0.5 : 0.0,
-                signalSideOffsetU: -0.0235,
-                physSpacing,
-                railYOffset: 0.0219,
-                travelDir: +1,
-                aspect: sp.idx % 3 === 1 ? 'amber' : 'green'
-              });
-            }
-          }
-          if (uLine.trackCount >= 2) {
-            const dDepNeg = sp.p0 - 6;
-            if (dDepNeg > 16) {
-              const fcNeg = uSampleCenterFn(dDepNeg);
-              if (fcNeg && fcNeg.mode !== 'tunnel' && fcNeg.mode !== 'truss_open' && !this._isInsideStationShed(fcNeg.wx, fcNeg.wz, 5.0)) {
-                this._trackDetailSystem.addWaysideSignal3D({
-                  fc: fcNeg,
-                  trackLane: +0.5,
-                  signalSideOffsetU: -0.0235,
-                  physSpacing,
-                  railYOffset: 0.0219,
-                  travelDir: -1,
-                  aspect: 'green'
-                });
-              }
-            }
-          }
-        }
-      }
+      const centerUx = (minUx + maxUx) * 0.5;
+      const centerUz = (minUz + maxUz) * 0.5;
+      const radiusU = Math.hypot((maxUx - minUx) * 0.5, (maxUz - minUz) * 0.5) + 1.5;
+      this._pendingUrbanRail3DJobs.push({
+        hydrated: false,
+        uLine,
+        stakes,
+        isTram,
+        isLoop,
+        isBranch,
+        elevMode,
+        uTotalM,
+        physSpacing,
+        lanes,
+        minL,
+        maxL,
+        uTrussRanges,
+        deferredBridgeSpans,
+        centerUx,
+        centerUz,
+        radiusU
+      });
 
       if (isCoastal && !isBranch) {
         const midS = stakes[Math.floor(stakes.length * 0.52)];
@@ -8455,16 +8872,6 @@ export class RailwayScene {
             _qy: NaN
           });
         }
-      }
-    }
-
-    if (urbanPlatGeos.length > 0) {
-      const mergedUrbanPlats = mergeGeometries(urbanPlatGeos, false);
-      for (let i = 0; i < urbanPlatGeos.length; i++) urbanPlatGeos[i].dispose();
-      if (mergedUrbanPlats) {
-        const urbanPlatMesh = new THREE.Mesh(mergedUrbanPlats, this._jpPlatformMat);
-        urbanPlatMesh.userData.sharedMaterials = true;
-        this.structureGroup.add(urbanPlatMesh);
       }
     }
 
@@ -8549,6 +8956,468 @@ export class RailwayScene {
         _qx: NaN,
         _qy: NaN
       });
+    }
+  }
+
+  _hydrateUrbanLine3D(job) {
+    if (!job || job.hydrated) return;
+    job.hydrated = true;
+
+    const {
+      uLine,
+      stakes,
+      isTram,
+      isLoop,
+      isBranch,
+      elevMode,
+      uTotalM,
+      physSpacing,
+      lanes,
+      minL,
+      maxL,
+      uTrussRanges,
+      deferredBridgeSpans
+    } = job;
+
+    const linePortals = [];
+    const linePierChains = [];
+    const linePiers = [];
+    const uTrackPaths = [];
+    const urbanPlatGeos = [];
+
+    this._buildLineTunnelsAndTrenches(
+      stakes,
+      () => (uLine.trackCount >= 2 ? 2 : 1),
+      0.0219,
+      linePortals,
+      this.structureGroup,
+      uLine.id
+    );
+    if (linePortals.length > 0 && this._netChunkMap) {
+      this._addInstancedTunnelPortals(linePortals, this._netChunkMap);
+      this._finalizeNetChunksFromMap(this._netChunkMap);
+    }
+
+    for (const sp of deferredBridgeSpans) {
+      for (const vs of sp.viaductList) {
+        if (vs.i1 <= vs.i0) continue;
+        const girder = this._build3DViaductGirderMesh(
+          stakes,
+          vs.i0,
+          vs.i1,
+          sp.deckHalfW,
+          sp.deckThick,
+          sp.vMode,
+          sp.vColorHex,
+          0.0172,
+          false,
+          uLine.id
+        );
+        this.structureGroup.add(girder.mesh);
+
+        sampleViaductSpanArchedPiers({
+          stakes,
+          i0: vs.i0,
+          i1: vs.i1,
+          pitchM: Math.min(28, sp.pierSpacingM || 28),
+          evalFrameAtStakePairFn: (sA, sB, t) => {
+            const tx = sA.tx + (sB.tx - sA.tx) * t;
+            const tz = sA.tz + (sB.tz - sA.tz) * t;
+            const tl = Math.hypot(tx, tz) || 1;
+            const ux = (sA.x + (sB.x - sA.x) * t) * WORLD_SCALE;
+            const uz = (sA.z + (sB.z - sA.z) * t) * WORLD_SCALE;
+            const yA = this._stake3DY(sA, 0.0172, 'viaduct');
+            const yB = this._stake3DY(sB, 0.0172, 'viaduct');
+            const yTop = yA * (1 - t) + yB * t - (sp.deckThick - 0.002);
+            return { ux, uz, yTop, tx: tx / tl, tz: tz / tl, baseW: sp.deckHalfW * 1.92 };
+          },
+          d: 0.026,
+          lineId: uLine.id,
+          roadIndex: this._roadClearIndex,
+          isBoxClearOfTracksFn: (ux, uz, radU, yBot, yTop, skipId) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop, skipId),
+          sampleTerrainYFn: (ux, uz) => this._sampleTerrainMeshY(ux, uz),
+          isInsideStationShedFn: (wx, wz) => this._isInsideStationShed(wx, wz, 5),
+          worldScale: WORLD_SCALE,
+          outPierChains: linePierChains,
+          outPiers: linePiers
+        });
+      }
+
+      for (const ts of sp.keptTruss) {
+        if (ts.i1 <= ts.i0) continue;
+        const builtTruss = buildWarrenTrussBridgeGeometry({
+          stakes,
+          i0: ts.i0,
+          i1: ts.i1,
+          laneIndices: lanes,
+          physSpacing,
+          railYOffset: 0.0219,
+          worldScale: WORLD_SCALE,
+          sampleStakeYFn: (s, yOff) => this._stake3DY(s, yOff, 'viaduct'),
+          sampleTerrainYFn: (ux, uz) => this._sampleTerrainMeshY(ux, uz),
+          lineId: uLine.id
+        });
+        if (builtTruss) {
+          const trussMesh = new THREE.Mesh(builtTruss.geo, this._trussMat);
+          trussMesh.userData.sharedMaterials = true;
+          trussMesh.renderOrder = 15;
+          this.structureGroup.add(trussMesh);
+          if (builtTruss.piers.length > 0) linePiers.push(...builtTruss.piers);
+        }
+      }
+    }
+
+    if (linePierChains.length > 0 || linePiers.length > 0) {
+      const clearChains = this._filterPierChainsClearOfTracks(linePierChains, this.lines || [], this.urbanRailData?.urbanLines || []);
+      const clearPiers = this._filterPiersClearOfTracks(linePiers, this.lines || [], this.urbanRailData?.urbanLines || []);
+      const pierMesh = buildPierToPierArchedViaductMesh(clearChains, clearPiers, {
+        isBoxClearOfTracksFn: (ux, uz, radU, yBot, yTop, skipId) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop, skipId),
+        roadIndex: this._roadClearIndex,
+        tintHex: 0xf6f8fa
+      });
+      if (pierMesh) {
+        pierMesh.castShadow = true;
+        pierMesh.receiveShadow = true;
+        this.structureGroup.add(pierMesh);
+      }
+    }
+
+    for (const lane of lanes) {
+      const tPath = this._buildTrackPathFromStakes(stakes, 0, stakes.length - 1, lane, physSpacing, {
+        elevMode,
+        trussRanges: uTrussRanges,
+        isUrban: true,
+        isTram,
+        electrified: true,
+        railYOffset: 0.0219,
+        deckYOffset: 0.0172
+      });
+      if (tPath) {
+        uTrackPaths.push(tPath);
+        this._trackDetailSystem.addTrackPath3D(tPath);
+      }
+    }
+
+    const uSampleCenterFn = d => this._sampleTrackFrame(stakes, d, 0, elevMode, uTrussRanges);
+
+    if (!isLoop && uLine.trackCount >= 2 && uTotalM >= 760) {
+      for (const [dA, dB] of [[72, 142], [uTotalM - 142, uTotalM - 72]]) {
+        const fMid = uSampleCenterFn((dA + dB) * 0.5);
+        if (!fMid || fMid.mode === 'tunnel' || fMid.mode === 'truss_open') continue;
+        for (const [l0, l1] of [[-0.5, +0.5], [+0.5, -0.5]]) {
+          const xPath = this._buildCurvedTrackPath(
+            stakes,
+            dA,
+            dB,
+            u => l0 + (l1 - l0) * (u * u * (3 - 2 * u)),
+            physSpacing,
+            {
+              steps: 14,
+              elevMode,
+              trussRanges: uTrussRanges,
+              isUrban: true,
+              isTram,
+              isTurnout: true,
+              railYOffset: 0.0219,
+              deckYOffset: 0.0172
+            }
+          );
+          if (xPath) {
+            uTrackPaths.push(xPath);
+            this._trackDetailSystem.addTrackPath3D(xPath);
+          }
+          if (!isTram) {
+            this._trackDetailSystem.addTurnoutHardware3D({
+              sampleCenterFn: uSampleCenterFn,
+              dStart: dA,
+              dEnd: dB,
+              laneStart: l0,
+              laneEnd: l1,
+              physSpacing,
+              railYOffset: 0.0219,
+              isUrban: true
+            });
+          }
+        }
+      }
+    }
+
+    const uBed3DGeo = build3DTrackBedGeometry(uTrackPaths);
+    if (uBed3DGeo) {
+      const uBed3DMesh = new THREE.Mesh(uBed3DGeo, this._trackBedMat);
+      uBed3DMesh.userData.sharedMaterials = true;
+      uBed3DMesh.renderOrder = 13;
+      this.urbanRailGroup.add(uBed3DMesh);
+    }
+
+    const uPlatSpans = [];
+    if (!isTram && Array.isArray(uLine.stops)) {
+      const sides = uLine.trackCount >= 2 ? [-1, 1] : [1];
+      const halfPlatW = 0.0155;
+      const outerTrackU = (uLine.trackCount >= 2 ? 0.5 : 0.0) * physSpacing;
+
+      for (let si = 0; si < uLine.stops.length; si++) {
+        const st = uLine.stops[si];
+        if (!st || !Number.isFinite(st.distM) || st.isHub) continue;
+        if (isBranch && (si === 0 || (si === uLine.stops.length - 1 && st.ward?.isTransfer))) continue;
+
+        const fcStop = uSampleCenterFn(st.distM);
+        if (!fcStop || fcStop.mode === 'tunnel' || fcStop.mode === 'truss_open') continue;
+        if (this._isInsideStationShed(fcStop.wx, fcStop.wz, 15)) continue;
+
+        const p0 = isLoop ? st.distM - 32 : Math.max(4, st.distM - 32);
+        const p1 = isLoop ? st.distM + 32 : Math.min(uTotalM - 4, st.distM + 32);
+        if (p1 - p0 < 28 || p0 < 0 || p1 > uTotalM) continue;
+
+        uPlatSpans.push({ p0: p0 - 4, p1: p1 + 4, idx: si });
+
+        for (const side of sides) {
+          const latOff = side * (outerTrackU + 0.0215 + halfPlatW);
+          const platSamples = [];
+          let platClear = true;
+          for (let k = 0; k <= 8; k++) {
+            const ps = this.trainSim.sampleStake(stakes, p0 + ((p1 - p0) * k) / 8);
+            const tLen = Math.hypot(ps.tx, ps.tz) || 1;
+            const nx = -ps.tz / tLen;
+            const nz = ps.tx / tLen;
+            const px = ps.x + (nx * latOff) / WORLD_SCALE;
+            const pz = ps.z + (nz * latOff) / WORLD_SCALE;
+            const yTopK = this._stake3DY(ps, 0.0298, elevMode);
+            if (!this._isBoxClearOfTracks(px * WORLD_SCALE, pz * WORLD_SCALE, halfPlatW + 0.016, yTopK - 0.028, yTopK + 0.014, uLine.id)) {
+              platClear = false;
+              break;
+            }
+            platSamples.push({ ...ps, x: px, z: pz });
+          }
+          if (!platClear) continue;
+          const pGeo = buildJapanesePlatformGeometry({
+            samples: platSamples,
+            halfW: halfPlatW,
+            deckThick: 0.028,
+            yTopFn: s => this._stake3DY(s, 0.0298, elevMode),
+            yBotFn: (s, ux, uz, yTop) =>
+              (isLoop || s.struct === 'bridge')
+                ? yTop - 0.0126
+                : Math.min(yTop - 0.022, this._sampleTerrainMeshY(ux, uz) - 0.018),
+            worldScale: WORLD_SCALE,
+            trackSide: -side
+          });
+          if (pGeo) urbanPlatGeos.push(pGeo);
+        }
+      }
+    }
+
+    if (urbanPlatGeos.length > 0) {
+      const mergedUrbanPlats = mergeGeometries(urbanPlatGeos, false);
+      for (let i = 0; i < urbanPlatGeos.length; i++) urbanPlatGeos[i].dispose();
+      if (mergedUrbanPlats) {
+        const urbanPlatMesh = new THREE.Mesh(mergedUrbanPlats, this._jpPlatformMat);
+        urbanPlatMesh.userData.sharedMaterials = true;
+        this.structureGroup.add(urbanPlatMesh);
+      }
+    }
+
+    for (let d = 22; d <= uTotalM - 22; d += 48) {
+      const fc = uSampleCenterFn(d);
+      if (!fc || fc.mode === 'tunnel' || fc.mode === 'truss_open') continue;
+      if (this._isInsideStationShed(fc.wx, fc.wz, 6.0)) continue;
+      const inPlat = uPlatSpans.some(sp => d >= sp.p0 && d <= sp.p1);
+      this._trackDetailSystem.addCatenarySupport3D({
+        fc,
+        minLane: minL,
+        maxLane: maxL,
+        activeLanes: lanes,
+        physSpacing,
+        railYOffset: 0.0219,
+        extraMastClearU: inPlat ? 0.052 : (isTram ? 0.0180 : 0.0215),
+        poleSide: inPlat ? -1 : 1,
+        isTram
+      });
+    }
+
+    if (!isTram) {
+      for (const sp of uPlatSpans) {
+        const dDepPos = sp.p1 + 6;
+        if (dDepPos < uTotalM - 16) {
+          const fcPos = uSampleCenterFn(dDepPos);
+          if (fcPos && fcPos.mode !== 'tunnel' && fcPos.mode !== 'truss_open' && !this._isInsideStationShed(fcPos.wx, fcPos.wz, 5.0)) {
+            this._trackDetailSystem.addWaysideSignal3D({
+              fc: fcPos,
+              trackLane: uLine.trackCount >= 2 ? -0.5 : 0.0,
+              signalSideOffsetU: -0.0235,
+              physSpacing,
+              railYOffset: 0.0219,
+              travelDir: +1,
+              aspect: sp.idx % 3 === 1 ? 'amber' : 'green'
+            });
+          }
+        }
+        if (uLine.trackCount >= 2) {
+          const dDepNeg = sp.p0 - 6;
+          if (dDepNeg > 16) {
+            const fcNeg = uSampleCenterFn(dDepNeg);
+            if (fcNeg && fcNeg.mode !== 'tunnel' && fcNeg.mode !== 'truss_open' && !this._isInsideStationShed(fcNeg.wx, fcNeg.wz, 5.0)) {
+              this._trackDetailSystem.addWaysideSignal3D({
+                fc: fcNeg,
+                trackLane: +0.5,
+                signalSideOffsetU: -0.0235,
+                physSpacing,
+                railYOffset: 0.0219,
+                travelDir: -1,
+                aspect: 'green'
+              });
+            }
+          }
+        }
+      }
+    }
+
+    const newDetailChunks = this._trackDetailSystem.finalizeIntoGroup(this.structureGroup);
+    if (newDetailChunks.length > 0) {
+      this._trackDetailChunks.push(...newDetailChunks);
+    }
+  }
+
+  _ensureImmediateDetailAroundPoint(ux, uz, lineId = null) {
+    const cx = Math.floor(ux / CHUNK_SIZE_U);
+    const cz = Math.floor(uz / CHUNK_SIZE_U);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        const ch = this._worldChunkMap.get(packChunkKey(cx + dx, cz + dz));
+        if (ch && !ch.roadsHydrated) this._hydrateChunkRoads(ch);
+      }
+    }
+    if (this._pendingIntercityDetailJob && !this._pendingIntercityDetailJob.hydrated) {
+      this._hydrateIntercityDetails();
+    }
+    for (let i = 0; i < this._pendingUrbanRail3DJobs.length; i++) {
+      const job = this._pendingUrbanRail3DJobs[i];
+      if (job.hydrated) continue;
+      if (
+        (lineId && job.uLine.id === lineId) ||
+        Math.hypot(ux - job.centerUx, uz - job.centerUz) <= job.radiusU + 45
+      ) {
+        this._hydrateUrbanLine3D(job);
+      }
+    }
+    // Immediately hydrate all chunks whose boundary lies within 2.8km of (ux, uz) so stations near chunk borders show complete 3D cities!
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        const ch = this._worldChunkMap.get(packChunkKey(cx + dx, cz + dz));
+        if (!ch || ch.buildingsHydrated) continue;
+        const nearX = Math.max((cx + dx) * CHUNK_SIZE_U, Math.min(ux, (cx + dx + 1) * CHUNK_SIZE_U));
+        const nearZ = Math.max((cz + dz) * CHUNK_SIZE_U, Math.min(uz, (cz + dz + 1) * CHUNK_SIZE_U));
+        if (Math.hypot(ux - nearX, uz - nearZ) <= 28.0) {
+          this._hydrateChunkBuildingsAndTrees(ch);
+        }
+      }
+    }
+  }
+
+  _stepProgressiveDetailHydration() {
+    if (!this.terrain || !this.camera) return;
+
+    const inFollow = Boolean(this.followedTrainId);
+    const inRide = inFollow && this.followMode === 'ride';
+    const topDown = !inRide && this.is2DTopDown();
+    const roadTrigger = topDown ? CHUNK_ROAD_HYDRATE_2D : CHUNK_ROAD_HYDRATE_3D;
+    const bldgTrigger = topDown ? CHUNK_BLDG_HYDRATE_2D : CHUNK_BLDG_HYDRATE_3D;
+
+    if (!inFollow && this.camDistance > roadTrigger + 45) return;
+
+    const tStart = performance.now();
+    const budgetMs = inRide ? 24 : 12;
+    const camPos = this.camera.position;
+    let refX = this.camTarget.x;
+    let refZ = this.camTarget.z;
+    if (inFollow) {
+      const ftv = this._trainVisualById.get(this.followedTrainId);
+      if (ftv?.simTrain) {
+        refX = ftv.simTrain.headWorld.x;
+        refZ = ftv.simTrain.headWorld.z;
+      }
+    }
+
+    const frustum = this._frustum;
+
+    // Helper: prioritize visible in-frustum chunks; still allow immediate neighbor (< 5.5km) around camera/train
+    const evalChunkDist = ch => {
+      const d = inFollow
+        ? Math.max(0, Math.hypot(refX - ch.sphere.center.x, refZ - ch.sphere.center.z) - ch.horizRadius * 0.65)
+        : Math.max(0, camPos.distanceTo(ch.sphere.center) - ch.horizRadius * 0.55);
+      if (!inFollow && d > 55 && !frustum.intersectsSphere(ch.sphere)) return Infinity;
+      return d;
+    };
+
+    // Priority 1: Stage-1 Local Block Streets & Ward Sheds for closest visible chunk (< 12km urgent first)
+    let bestRoadCh = null;
+    let bestRoadScore = Infinity;
+    for (let i = 0; i < this._worldChunks.length; i++) {
+      const ch = this._worldChunks[i];
+      if (ch.roadsHydrated) continue;
+      const effDist = evalChunkDist(ch);
+      const lim = inFollow ? 75 : roadTrigger;
+      if (effDist <= lim && effDist < bestRoadScore) {
+        bestRoadScore = effDist;
+        bestRoadCh = ch;
+      }
+    }
+    // Hydrate urgent close-up roads (< 12.5km) immediately; defer far horizon roads (> 12.5km) until close-up buildings finish!
+    if (bestRoadCh && bestRoadScore <= 125) {
+      this._hydrateChunkRoads(bestRoadCh);
+      if (performance.now() - tStart >= budgetMs) return;
+    }
+
+    // Priority 2: 3D Railway Piers, Girders, Steel Rails & Catenary when zooming below 23.5km
+    if (
+      this._pendingIntercityDetailJob &&
+      !this._pendingIntercityDetailJob.hydrated &&
+      (inFollow || this.camDistance <= RAIL_3D_HYDRATE_DIST)
+    ) {
+      this._hydrateIntercityDetails();
+      if (performance.now() - tStart >= budgetMs) return;
+    }
+
+    if (inFollow || this.camDistance <= RAIL_3D_HYDRATE_DIST) {
+      let bestRailJob = null;
+      let bestRailDist = Infinity;
+      for (let i = 0; i < this._pendingUrbanRail3DJobs.length; i++) {
+        const job = this._pendingUrbanRail3DJobs[i];
+        if (job.hydrated) continue;
+        const d = Math.max(0, Math.hypot(refX - job.centerUx, refZ - job.centerUz) - job.radiusU);
+        const lim = inFollow ? 85 : 145;
+        if (d <= lim && d < bestRailDist) {
+          bestRailDist = d;
+          bestRailJob = job;
+        }
+      }
+      if (bestRailJob) {
+        this._hydrateUrbanLine3D(bestRailJob);
+        if (performance.now() - tStart >= budgetMs) return;
+      }
+    }
+
+    // Priority 3: Stage-2 Street-Fronting Buildings & Trees for visible zoomed-in chunks (right after their roads exist!)
+    let bestBldgCh = null;
+    let bestBldgScore = Infinity;
+    for (let i = 0; i < this._worldChunks.length; i++) {
+      const ch = this._worldChunks[i];
+      if (!ch.roadsHydrated || ch.buildingsHydrated) continue;
+      const effDist = evalChunkDist(ch);
+      const lim = inFollow ? 55 : bldgTrigger;
+      if (effDist <= lim && effDist < bestBldgScore) {
+        bestBldgScore = effDist;
+        bestBldgCh = ch;
+      }
+    }
+    if (bestBldgCh) {
+      this._hydrateChunkBuildingsAndTrees(bestBldgCh);
+      if (performance.now() - tStart >= budgetMs) return;
+    }
+
+    // Priority 4: Mid-range Stage-1 roads (12.5km - 26.5km) & remaining visible urban rail 3D structures
+    if (bestRoadCh && !bestRoadCh.roadsHydrated) {
+      this._hydrateChunkRoads(bestRoadCh);
     }
   }
 
@@ -9245,6 +10114,7 @@ export class RailwayScene {
     this.camPitch += (this.desiredPitch - this.camPitch) * smoothAlpha;
     this.camYaw += (this.desiredYaw - this.camYaw) * smoothAlpha;
 
+    this._stepProgressiveDetailHydration();
     this._syncCameraTransform();
 
     if (this.followedTrainId && this.followMode === 'track') {

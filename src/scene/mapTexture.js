@@ -24,55 +24,64 @@ function cubicHermite(p0, p1, p2, p3, t) {
   return ((a * t + b) * t + c) * t + p1;
 }
 
-function samplePalette(stops, val) {
-  if (val <= stops[0][0]) return [...stops[0][1]];
+function samplePaletteInto(stops, val, out) {
+  if (val <= stops[0][0]) {
+    const c = stops[0][1];
+    out[0] = c[0]; out[1] = c[1]; out[2] = c[2];
+    return;
+  }
   const last = stops[stops.length - 1];
-  if (val >= last[0]) return [...last[1]];
+  if (val >= last[0]) {
+    const c = last[1];
+    out[0] = c[0]; out[1] = c[1]; out[2] = c[2];
+    return;
+  }
   for (let i = 0; i < stops.length - 1; i++) {
     const [v0, c0] = stops[i];
     const [v1, c1] = stops[i + 1];
     if (val >= v0 && val <= v1) {
       const t = (val - v0) / (v1 - v0);
-      return [
-        lerp(c0[0], c1[0], t),
-        lerp(c0[1], c1[1], t),
-        lerp(c0[2], c1[2], t)
-      ];
+      out[0] = lerp(c0[0], c1[0], t);
+      out[1] = lerp(c0[1], c1[1], t);
+      out[2] = lerp(c0[2], c1[2], t);
+      return;
     }
   }
-  return [...last[1]];
+  const c = last[1];
+  out[0] = c[0]; out[1] = c[1]; out[2] = c[2];
 }
 
 const SEA_STOPS = [
-  [-160, [138, 184, 196]],
-  [-70,  [152, 196, 206]],
-  [-25,  [168, 208, 216]],
-  [-6,   [184, 218, 224]],
-  [0,    [194, 224, 229]]
+  [-160, [104, 152, 184]],
+  [-70,  [118, 166, 196]],
+  [-25,  [134, 179, 206]],
+  [-6,   [154, 194, 214]],
+  [0,    [172, 206, 220]]
 ];
 
-// Lush countryside palette: fresh coastal meadows -> deeper green hills ->
-// alpine scrub -> bare rock -> snow caps.
+// CityRT warm sunlit architectural miniature landscape palette:
+// warm olive meadows (#9DB77A / #B8CB93) -> deeper sage hills (#7F9B61) ->
+// alpine scrub -> warm limestone rock -> snow caps.
 const LAND_STOPS = [
-  [0,    [190, 212, 152]],
-  [45,   [170, 202, 134]],
-  [120,  [150, 189, 117]],
-  [260,  [130, 171, 104]],
-  [460,  [124, 153, 98]],
-  [700,  [148, 152, 118]],
-  [980,  [170, 163, 146]],
-  [1320, [238, 238, 235]]
+  [0,    [174, 198, 138]],
+  [45,   [157, 184, 122]],
+  [120,  [140, 169, 106]],
+  [260,  [124, 153, 94]],
+  [460,  [116, 141, 89]],
+  [700,  [144, 147, 114]],
+  [980,  [172, 163, 145]],
+  [1320, [240, 238, 232]]
 ];
 
-const SAND_RGB = [228, 219, 184];
-const FOREST_RGB = [92, 138, 82];
-const FOREST_HIGH_RGB = [78, 118, 82];
+const SAND_RGB = [230, 211, 168];
+const FOREST_RGB = [104, 136, 78];
+const FOREST_HIGH_RGB = [88, 118, 74];
 
 export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
   const showContours = opts.showContours ?? true;
 
-  // High-DPI 2500px+ cartographic canvas with bicubic smooth upsampling
-  const scale = Math.max(5, Math.min(7, Math.round(2560 / terrain.cols)));
+  // Crisp 2K cartographic canvas with bicubic smooth upsampling & zero per-pixel GC allocations
+  const scale = Math.max(4, Math.min(5, Math.round(2000 / terrain.cols)));
   const w = terrain.cols * scale;
   const h = terrain.rows * scale;
 
@@ -157,19 +166,86 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
   }
 
   const pixelSizeM = terrain.cellSizeM / scale;
+  const invTwoPixelM = 1.0 / (2 * pixelSizeM);
   const sunX = -0.62;
   const sunY = -0.62;
   const sunZ = 0.48;
 
-  for (let py = 0; py < h; py++) {
-    const yPrev = Math.max(0, py - 1);
-    const yNext = Math.min(h - 1, py + 1);
+  // Precompute urban catchment & woodland canopy density on a 2x2 pixel grid (4x fewer polygon & noise evaluations!)
+  const cw = (w >> 1) + 1;
+  const ch = (h >> 1) + 1;
+  const coarseUrban = new Float32Array(cw * ch);
+  const coarseTod = new Float32Array(cw * ch);
+  const coarseForest = forestDensity ? new Float32Array(cw * ch) : null;
+
+  for (let cy = 0; cy < ch; cy++) {
+    const py = Math.min(h - 1, cy << 1);
     const worldZ = ((py + 0.5) / h - 0.5) * terrain.heightM;
     const dRow = Math.max(0, Math.min(dRows - 1, Math.floor((worldZ + halfHM) / dCellM)));
+    const rowOff = cy * cw;
+    const pRowOff = py * w;
+    for (let cx = 0; cx < cw; cx++) {
+      const px = Math.min(w - 1, cx << 1);
+      const z = pixH[pRowOff + px];
+      if (z <= -1.5) continue;
+      const worldX = ((px + 0.5) / w - 0.5) * terrain.widthM;
+
+      let maxU = 0;
+      let inCore = 0;
+      if (districts.length > 0 && z < 340) {
+        const dCol = Math.max(0, Math.min(dCols - 1, Math.floor((worldX + halfWM) / dCellM)));
+        const cellDistricts = dBuckets[dRow * dCols + dCol];
+        for (let di = 0; di < cellDistricts.length; di++) {
+          const d = cellDistricts[di];
+          const boundR = d.boundRadiusM || d.radiusM;
+          const dx = worldX - d.x;
+          const dz = worldZ - d.z;
+          if (Math.abs(dx) > boundR || Math.abs(dz) > boundR) continue;
+          let dist = 0;
+          if (d.polyPlanes) {
+            const planes = d.polyPlanes;
+            for (let pi = 0; pi < planes.length; pi++) {
+              const pl = planes[pi];
+              const pd = (dx * pl.nx + dz * pl.nz) * pl.invH;
+              if (pd > dist) {
+                dist = pd;
+                if (dist >= d.radiusM) break;
+              }
+            }
+          } else {
+            dist = Math.hypot(dx, dz);
+          }
+          if (dist < d.radiusM) {
+            const u = 1.0 - dist / d.radiusM;
+            if (u > maxU) maxU = u;
+            const todR = d.todRadiusM || 0;
+            if (todR > 0 && dist <= todR * 1.06) {
+              const cVal = 1.0 - dist / (todR * 1.06);
+              if (cVal > inCore) inCore = cVal;
+            }
+          }
+        }
+      }
+      coarseUrban[rowOff + cx] = maxU;
+      coarseTod[rowOff + cx] = inCore;
+      if (coarseForest && maxU < 0.6) {
+        coarseForest[rowOff + cx] = forestDensity(worldX, worldZ, z) * (1.0 - smoothstep(0.1, 0.6, maxU));
+      }
+    }
+  }
+
+  const seaRgb = new Float32Array(3);
+  const landRgb = new Float32Array(3);
+
+  for (let py = 0; py < h; py++) {
+    const yPrev = py > 0 ? py - 1 : 0;
+    const yNext = py < h - 1 ? py + 1 : h - 1;
+    const worldZ = ((py + 0.5) / h - 0.5) * terrain.heightM;
+    const cRowOff = (py >> 1) * cw;
 
     for (let px = 0; px < w; px++) {
-      const xPrev = Math.max(0, px - 1);
-      const xNext = Math.min(w - 1, px + 1);
+      const xPrev = px > 0 ? px - 1 : 0;
+      const xNext = px < w - 1 ? px + 1 : w - 1;
       const idx = py * w + px;
       const z = pixH[idx];
 
@@ -178,15 +254,13 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
       const zU = pixH[yPrev * w + px];
       const zD = pixH[yNext * w + px];
 
-      const gradPx = Math.max(0.04, Math.hypot(zR - zL, zD - zU) * 0.5);
-      // Signed pixel distance to 0m shoreline for silky anti-aliased coastlines
+      const gx = (zR - zL) * 0.5;
+      const gz = (zD - zU) * 0.5;
+      const gradPx = Math.max(0.04, Math.sqrt(gx * gx + gz * gz));
       const sdfCoastPx = z / gradPx;
 
-      let seaRgb = null;
-      let landRgb = null;
-
       if (sdfCoastPx < 1.25) {
-        seaRgb = samplePalette(SEA_STOPS, Math.min(0, z));
+        samplePaletteInto(SEA_STOPS, z < 0 ? z : 0, seaRgb);
         if (showContours && z < -6) {
           const bathyStep = 30;
           const b0 = Math.floor(z / bathyStep);
@@ -199,8 +273,7 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
       }
 
       if (sdfCoastPx > -1.25) {
-        landRgb = samplePalette(LAND_STOPS, Math.max(0, z));
-        // Sandy beach fringe along the shoreline
+        samplePaletteInto(LAND_STOPS, z > 0 ? z : 0, landRgb);
         if (z < 4.5) {
           const sand = 1.0 - smoothstep(1.2, 4.5, z);
           landRgb[0] = lerp(landRgb[0], SAND_RGB[0], sand);
@@ -208,47 +281,14 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
           landRgb[2] = lerp(landRgb[2], SAND_RGB[2], sand);
         }
         const worldX = ((px + 0.5) / w - 0.5) * terrain.widthM;
-        const dzdx = (zR - zL) / (2 * pixelSizeM);
-        const dzdy = (zD - zU) / (2 * pixelSizeM);
-        const slopeMag = Math.hypot(dzdx, dzdy);
+        const dzdx = (zR - zL) * invTwoPixelM;
+        const dzdy = (zD - zU) * invTwoPixelM;
+        const slopeMag = Math.sqrt(dzdx * dzdx + dzdy * dzdy);
 
-        let maxUrban = 0;
-        let inTodCore = 0;
-        if (districts.length > 0 && z < 340) {
-          const dCol = Math.max(0, Math.min(dCols - 1, Math.floor((worldX + halfWM) / dCellM)));
-          const cellDistricts = dBuckets[dRow * dCols + dCol];
-          for (let di = 0; di < cellDistricts.length; di++) {
-            const d = cellDistricts[di];
-            const boundR = d.boundRadiusM || d.radiusM;
-            const dx = worldX - d.x;
-            const dz = worldZ - d.z;
-            if (Math.abs(dx) > boundR || Math.abs(dz) > boundR) continue;
-            let dist = 0;
-            if (d.polyPlanes) {
-              const planes = d.polyPlanes;
-              for (let pi = 0; pi < planes.length; pi++) {
-                const pl = planes[pi];
-                const pd = (dx * pl.nx + dz * pl.nz) * pl.invH;
-                if (pd > dist) {
-                  dist = pd;
-                  if (dist >= d.radiusM) break;
-                }
-              }
-            } else {
-              dist = Math.hypot(dx, dz);
-            }
-            if (dist < d.radiusM) {
-              const u = 1.0 - dist / d.radiusM;
-              if (u > maxUrban) maxUrban = u;
-              const todR = d.todRadiusM || 0;
-              if (todR > 0 && dist <= todR * 1.06) {
-                inTodCore = Math.max(inTodCore, 1.0 - dist / (todR * 1.06));
-              }
-            }
-          }
-        }
+        const cIdx = cRowOff + (px >> 1);
+        const maxUrban = coarseUrban[cIdx];
+        const inTodCore = coarseTod[cIdx];
 
-        // Sunlit patchwork agricultural farmland parcels across gentle lowland plains outside dense urban blocks!
         if (z > 1.2 && z < 98 && slopeMag < 0.055 && maxUrban < 0.55) {
           const elevFade = smoothstep(1.2, 4.5, z) * (1.0 - smoothstep(64, 98, z));
           const slopeFade = 1.0 - smoothstep(0.028, 0.055, slopeMag);
@@ -256,7 +296,6 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
           const farmStrength = elevFade * slopeFade * urbanClear;
 
           if (farmStrength > 0.02) {
-            // Gently warped & locally rotated agricultural parcel coordinates (~165m x 230m plots)
             const warpX = worldX + Math.sin(worldZ * 0.0011 + 0.7) * 58 + Math.cos(worldX * 0.0008) * 34;
             const warpZ = worldZ + Math.cos(worldX * 0.0010 - 0.4) * 58 + Math.sin(worldZ * 0.0009) * 34;
             const rotA = 0.28 + 0.22 * Math.sin(worldX * 0.00022 + worldZ * 0.00019);
@@ -270,30 +309,23 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
             const fu = uField - iu;
             const fv = vField - iv;
 
-            // Deterministic per-parcel crop palette (paddy sage, golden wheat, meadow olive, loamy fallow)
             const hVal = Math.sin(iu * 127.1 + iv * 311.7) * 43758.5453;
             const cropRoll = hVal - Math.floor(hVal);
             let fR, fG, fB;
-            if (cropRoll < 0.32) {
-              // Fresh green rice paddy
-              fR = 166; fG = 204; fB = 126;
-            } else if (cropRoll < 0.56) {
-              // Golden wheat / rapeseed field
-              fR = 222; fG = 208; fB = 138;
-            } else if (cropRoll < 0.80) {
-              // Lush pasture / vegetable plot
-              fR = 146; fG = 190; fB = 112;
+            if (cropRoll < 0.34) {
+              fR = 158; fG = 188; fB = 118;
+            } else if (cropRoll < 0.58) {
+              fR = 216; fG = 198; fB = 134;
+            } else if (cropRoll < 0.82) {
+              fR = 140; fG = 174; fB = 104;
             } else {
-              // Warm loamy fallow parcel
-              fR = 196; fG = 182; fB = 142;
+              fR = 196; fG = 178; fB = 138;
             }
 
-            // Subtle furrow stripe direction & delicate parcel bund/hedgerow edge
             const edgeDist = Math.min(fu, 1.0 - fu, fv, 1.0 - fv);
-            const isBund = edgeDist < 0.032;
-            if (isBund) {
-              fR -= 13;
-              fG -= 11;
+            if (edgeDist < 0.032) {
+              fR -= 15;
+              fG -= 13;
               fB -= 12;
             } else {
               const furrow = Math.sin((cropRoll < 0.5 ? uField : vField) * 36.0) * 2.2;
@@ -309,9 +341,8 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
           }
         }
 
-        // Woodland canopy (same density field that scatters the 3D trees)
-        if (forestDensity && maxUrban < 0.6) {
-          const fd = forestDensity(worldX, worldZ, z) * (1.0 - smoothstep(0.1, 0.6, maxUrban));
+        if (coarseForest && maxUrban < 0.6) {
+          const fd = coarseForest[cIdx];
           if (fd > 0.02) {
             const hi = smoothstep(150, 520, z);
             const fR = lerp(FOREST_RGB[0], FOREST_HIGH_RGB[0], hi);
@@ -325,32 +356,46 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
         }
 
         if (maxUrban > 0) {
-          // Green neighborhood park lawns woven organically into suburban fabric
           const parkField =
             0.5 + 0.5 * Math.sin(worldX * 0.0048 + 0.9) * Math.cos(worldZ * 0.0052 - 0.6);
-          const isParkPatch = inTodCore < 0.15 && parkField > 0.78;
-          const uBlend = Math.min(0.90, maxUrban * 1.22);
+          const gardenPatch =
+            0.5 + 0.5 * Math.sin(worldX * 0.0175 - 0.4) * Math.cos(worldZ * 0.0182 + 1.1);
+          const isParkPatch =
+            (inTodCore < 0.18 && parkField > 0.72) ||
+            (inTodCore < 0.55 && gardenPatch > 0.80);
+          const uBlend = Math.min(0.92, maxUrban * 1.24);
           if (isParkPatch) {
-            landRgb[0] = lerp(landRgb[0], 146, uBlend * 0.85);
-            landRgb[1] = lerp(landRgb[1], 192, uBlend * 0.85);
-            landRgb[2] = lerp(landRgb[2], 118, uBlend * 0.85);
+            // CityRT warm pocket-park & courtyard lawn (#9DB77A)
+            landRgb[0] = lerp(landRgb[0], 154, uBlend * 0.88);
+            landRgb[1] = lerp(landRgb[1], 181, uBlend * 0.88);
+            landRgb[2] = lerp(landRgb[2], 118, uBlend * 0.88);
           } else {
-            landRgb[0] = lerp(landRgb[0], 228, uBlend);
-            landRgb[1] = lerp(landRgb[1], 226, uBlend);
-            landRgb[2] = lerp(landRgb[2], 216, uBlend);
+            // CityRT warm stone / oat sidewalk & block courtyard (#D4C9B6 -> #DDD2BF)
+            const courtWarm = gardenPatch > 0.45 ? 1.0 : 0.0;
+            landRgb[0] = lerp(landRgb[0], courtWarm ? 218 : 210, uBlend);
+            landRgb[1] = lerp(landRgb[1], courtWarm ? 208 : 200, uBlend);
+            landRgb[2] = lerp(landRgb[2], courtWarm ? 191 : 183, uBlend);
           }
         }
         if (inTodCore > 0) {
-          const cBlend = Math.min(0.72, 0.26 + inTodCore * 0.56);
-          landRgb[0] = lerp(landRgb[0], 236, cBlend);
-          landRgb[1] = lerp(landRgb[1], 226, cBlend);
-          landRgb[2] = lerp(landRgb[2], 214, cBlend);
+          const plazaCheck =
+            0.5 + 0.5 * Math.sin(worldX * 0.024 + 0.5) * Math.cos(worldZ * 0.024 - 0.3);
+          const isCoreLawn = plazaCheck > 0.78 && inTodCore < 0.75;
+          const cBlend = Math.min(0.78, 0.28 + inTodCore * 0.54);
+          if (isCoreLawn) {
+            landRgb[0] = lerp(landRgb[0], 148, cBlend * 0.86);
+            landRgb[1] = lerp(landRgb[1], 176, cBlend * 0.86);
+            landRgb[2] = lerp(landRgb[2], 112, cBlend * 0.86);
+          } else {
+            landRgb[0] = lerp(landRgb[0], 216, cBlend);
+            landRgb[1] = lerp(landRgb[1], 206, cBlend);
+            landRgb[2] = lerp(landRgb[2], 189, cBlend);
+          }
         }
 
         const nx = -dzdx * 1.6;
         const ny = -dzdy * 1.6;
-        const nz = 1.0;
-        const dot = (nx * sunX + ny * sunY + nz * sunZ) / Math.hypot(nx, ny, nz);
+        const dot = (nx * sunX + ny * sunY + sunZ) / Math.sqrt(nx * nx + ny * ny + 1.0);
         const shade = Math.max(0.86, Math.min(1.07, 0.97 + (dot - 0.48) * 0.28));
 
         landRgb[0] = Math.min(255, landRgb[0] * shade);
@@ -374,29 +419,22 @@ export function buildTopographicCanvas(terrain, urbanData = null, opts = {}) {
         }
       }
 
-      let rgb;
-      if (sdfCoastPx <= -1.25) {
-        rgb = seaRgb;
-      } else if (sdfCoastPx >= 1.25) {
-        rgb = landRgb;
-      } else {
-        // Sub-pixel anti-aliased transition across 0m shoreline + crisp #689ec2 shoreline ink
-        const landMix = smoothstep(-0.8, 0.8, sdfCoastPx);
-        rgb = [
-          lerp(seaRgb[0], landRgb[0], landMix),
-          lerp(seaRgb[1], landRgb[1], landMix),
-          lerp(seaRgb[2], landRgb[2], landMix)
-        ];
-        const strokeBell = Math.max(0, 1.0 - Math.abs(sdfCoastPx) / 0.95) * 0.65;
-        rgb[0] = lerp(rgb[0], 104, strokeBell);
-        rgb[1] = lerp(rgb[1], 158, strokeBell);
-        rgb[2] = lerp(rgb[2], 194, strokeBell);
-      }
-
       const p4 = idx * 4;
-      data[p4] = rgb[0];
-      data[p4 + 1] = rgb[1];
-      data[p4 + 2] = rgb[2];
+      if (sdfCoastPx <= -1.25) {
+        data[p4] = seaRgb[0];
+        data[p4 + 1] = seaRgb[1];
+        data[p4 + 2] = seaRgb[2];
+      } else if (sdfCoastPx >= 1.25) {
+        data[p4] = landRgb[0];
+        data[p4 + 1] = landRgb[1];
+        data[p4 + 2] = landRgb[2];
+      } else {
+        const landMix = smoothstep(-0.8, 0.8, sdfCoastPx);
+        const strokeBell = Math.max(0, 1.0 - Math.abs(sdfCoastPx) / 0.95) * 0.65;
+        data[p4] = lerp(lerp(seaRgb[0], landRgb[0], landMix), 104, strokeBell);
+        data[p4 + 1] = lerp(lerp(seaRgb[1], landRgb[1], landMix), 158, strokeBell);
+        data[p4 + 2] = lerp(lerp(seaRgb[2], landRgb[2], landMix), 194, strokeBell);
+      }
       data[p4 + 3] = 255;
     }
   }

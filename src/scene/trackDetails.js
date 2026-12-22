@@ -24,7 +24,7 @@ import * as THREE from 'three';
  *   (`CHUNK_SIZE_U = 80`) and merged into at most 4 draw calls per visible near-camera chunk (0 draw calls > 3 km).
  */
 
-const CHUNK_SIZE_U = 80;
+const CHUNK_SIZE_U = 50;
 
 function packChunkKey(cx, cz) {
   return ((cx + 16384) << 16) | ((cz + 16384) & 0xffff);

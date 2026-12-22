@@ -1,41 +1,55 @@
 import * as THREE from 'three';
 
 /**
- * Gongbi / Jiehua + Futuristic Modernist 3D Architectural Typologies & Ribbon-Glass Shader
+ * CityRT-Caliber Hand-Inked Architectural Miniature 3D Typologies & Shader System
  *
- * Combines restrained, low-saturation Xuan-paper ivory & pine-soot ink outlines (铁线描)
- * with rich horizontal AND vertical architectural diversity:
- *   - Classical & heritage horizontal-ribbon blocks (mansard, 3-bay townhouse, corner pavilion,
- *     grand tiered station/civic hall, 4-wing courtyard compound)
- *   - Futuristic horizontal continuous ribbon-window slabs (curtain block, twin-wing atrium,
- *     deep-slab panoramic residence, cruciform loggia block, chamfered octagon, L-plan block,
- *     stepped cantilevered terrace block, staggered wide-slot complex)
- *   - Futuristic vertical-fin / vertical-ribbon towers (uninterrupted vertical fin shaft,
- *     asymmetric vertical-vs-horizontal blade pair)
- *   - Minimalist pitched-roof residential houses (一戸建て) with asymmetric horizontal ribbon glazing
+ * Combines warm sun-washed plaster/cream/oat/celadon/terracotta pigments, luminous sky-aqua &
+ * celadon horizontal/vertical ribbon glazing, rich rooftop life (green rooftop gardens, shrubs,
+ * helipad `H` decks, off-center cream elevator penthouses, twin brushed-metal HVAC units),
+ * ground-floor commercial lobby/shopfront glazing, cool violet-slate shadow contrast (#3B3550),
+ * and crisp dark-sepia architectural ink outlines (#2A2320).
  *
- * Zero mid-facade horizontal beams/belt-courses crossing any window!
+ * Invariants:
+ *   - Zero mid-facade horizontal belt-courses/beams cutting across windows.
+ *   - Zero boxy square punched windows.
+ *   - Zero diagonal reflection streaks (`斜条纹`) on glass.
+ *   - Every unit geometry is normalized inside x,z in [-0.5, 0.5], y in [0, 1].
  *
- * Every unit geometry is normalized strictly inside x,z in [-0.5, 0.5], y in [0, 1]
- * with per-vertex `aPartMask` and analytical `aFaceUV` (`vec3(u, v, fanMode)`):
- *   0.00 = Classical / heritage facade with sleek horizontal ribbon strips
- *   0.12 = Detached small house facade (asymmetric horizontal ribbon strips + timber Genkan)
- *   0.14 = 3-bay terraced shophouse facade (clean horizontal ribbon glazing, no crossing visor)
- *   0.22 = Futuristic continuous horizontal wrap-around ribbon curtain wall
- *   0.28 = Futuristic deep-slab cantilevered horizontal ribbon residence
- *   0.30 = Futuristic vertical-fin / continuous vertical ribbon-glass tower
+ * Per-vertex `aPartMask` encoding:
+ *   0.00 = Classical / heritage plaster facade with sleek horizontal ribbon glazing
+ *   0.12 = Detached small house facade (asymmetric horizontal ribbon strips + walnut Genkan door)
+ *   0.14 = 3-bay terraced shophouse facade (horizontal ribbon glazing + shopfront header)
+ *   0.20 = Japanese recessed-balcony mansion facade (deep balcony shadow + celadon glass rail)
+ *   0.22 = Futuristic continuous horizontal wrap-around sky-aqua ribbon curtain wall
+ *   0.26 = Luminous high-glazing commercial atrium / faceted curtain wall
+ *   0.28 = Futuristic deep-slab cantilevered panoramic horizontal ribbon residence
+ *   0.30 = Futuristic vertical-fin / continuous vertical aqua-ribbon tower
  *   0.32 = Futuristic staggered wide-slot horizontal ribbon complex
- *   0.38 = Ground plinth / corner pilaster / top parapet wall trim (never mid-wall!)
- *   0.55 = Recessed rooftop stone terrace / courtyard deck (Jiehua stone paver grid)
- *   1.00 = Pitched clay-tile roof / overhanging eave / dark ink-slate parapet coping / canopy
+ *   0.36 = Ground-floor commercial lobby & shopfront plinth (aqua lobby glass + muted awning accent)
+ *   0.38 = Solid plaster/stone trim, corner pilaster, parapet wall & light-cream elevator penthouse
+ *   0.55 = Recessed light oat-stone rooftop terrace deck (stone paver grid + perimeter AO)
+ *   0.60 = Lush rooftop garden lawn / terrace turf (#86A85E botanical turf)
+ *   0.62 = Sculpted rooftop garden shrub / miniature rooftop tree foliage (#6F944A)
+ *   0.64 = Brushed silver-slate rooftop HVAC chiller unit (#9EA5AB with louver detail)
+ *   0.68 = Analytical rooftop helipad deck (#6B7178 pad with crisp ivory circle + 'H' marking)
+ *   1.00 = Pitched tile/slate/copper roof or slim architectural roof cap (tinted by `aRoofColor`)
+ *
+ * Per-vertex `aFaceUV` (`vec3(u, v, mode)`):
+ *   mode = 0.0: Rectangular quad face (`u,v in [0..1]`, ink outlines on all 4 edges)
+ *   mode = 1.0: Centroid-fanned convex polygon (`v = altitudeFrac`, ink outline on outer perimeter edge)
+ *   mode = 2.0: Smooth curved/rounded-corner vertical wall (`u` = continuous perimeter wrap,
+ *               `v in [0..1]` vertical span -> horizontal top/bottom ink edges + smooth radial normals,
+ *               zero internal vertical facet lines!)
  */
 
 function mergeNonIndexedParts(parts) {
   let totalVerts = 0;
   const converted = [];
-  for (const { geo, mask } of parts) {
+  for (const { geo, mask, keepNormals } of parts) {
     const g = geo.index ? geo.toNonIndexed() : geo;
-    g.computeVertexNormals();
+    if (!keepNormals || !g.getAttribute('normal')) {
+      g.computeVertexNormals();
+    }
     totalVerts += g.getAttribute('position').count;
     converted.push({ g, mask });
   }
@@ -88,9 +102,6 @@ function pushRectQuad(tris, uvs, a, b, c, d) {
 
 /**
  * Emits a centroid-fanned convex polygon (k >= 3 vertices in CCW outward order).
- * aFaceUV = (edgeT, altitudeFrac, 1.0) guarantees exact screen-pixel perpendicular
- * edge distance v / fwidth(v) on triangles, trapezoids, hipped roofs & octagons
- * with zero internal diagonal artifacts.
  */
 function pushConvexPolyFan(tris, uvs, pts) {
   const n = pts.length;
@@ -148,6 +159,104 @@ function makeBoxPart(w, h, d, cx, y0, cz, mask = 0.0) {
 }
 
 /**
+ * Smooth rounded-rectangle extruded prism (`y0..y1`) for CityRT futurist curved-corner architecture.
+ * Uses smooth radial normals along rounded corners and `aFaceUV.z = 2.0` so continuous horizontal
+ * ribbon windows wrap 360 deg seamlessly around curved corners with zero vertical facet lines!
+ */
+function makeRoundedPrismPart(w, d, radius, y0, y1, mask = 0.22, cx = 0, cz = 0, cornerSegs = 4) {
+  const hw = w * 0.5;
+  const hd = d * 0.5;
+  const r = Math.min(radius, hw * 0.92, hd * 0.92);
+  const ix = hw - r;
+  const iz = hd - r;
+
+  // Build CCW ring in XZ (so outward normal is +radial and top cap faces +Y)
+  // Corners in CCW order when viewed from +Y (X right, Z down-screen):
+  // (+ix, +iz) angle 0..PI/2? Wait: cross((0,1,0), dir) -> for dir from (xA,zA) to (xB,zB):
+  // InmakeBoxPart +Z front goes (-hw, +hd) -> (+hw, +hd), +X right goes (+hw, +hd) -> (+hw, -hd),
+  // -Z back goes (+hw, -hd) -> (-hw, -hd), -X left goes (-hw, -hd) -> (-hw, +hd).
+  const ring = [];
+  const corners = [
+    { ox: +ix, oz: +iz, a0: 0.5 * Math.PI, a1: 0.0 },            // front-right (+X, +Z)
+    { ox: +ix, oz: -iz, a0: 0.0,           a1: -0.5 * Math.PI }, // back-right (+X, -Z)
+    { ox: -ix, oz: -iz, a0: -0.5 * Math.PI, a1: -Math.PI },      // back-left (-X, -Z)
+    { ox: -ix, oz: +iz, a0: Math.PI,       a1: 0.5 * Math.PI }   // front-left (-X, +Z)
+  ];
+  for (let c = 0; c < 4; c++) {
+    const { ox, oz, a0, a1 } = corners[c];
+    for (let s = 0; s <= cornerSegs; s++) {
+      const t = s / cornerSegs;
+      const ang = a0 + (a1 - a0) * t;
+      const nx = Math.cos(ang);
+      const nz = Math.sin(ang);
+      ring.push({
+        x: cx + ox + nx * r,
+        z: cz + oz + nz * r,
+        nx,
+        nz
+      });
+    }
+  }
+
+  const n = ring.length;
+  let perim = 0;
+  const cumLen = [0];
+  for (let i = 0; i < n; i++) {
+    const a = ring[i];
+    const b = ring[(i + 1) % n];
+    perim += Math.hypot(b.x - a.x, b.z - a.z);
+    cumLen.push(perim);
+  }
+  const invPerim = 1.0 / Math.max(1e-5, perim);
+
+  const tris = [];
+  const norms = [];
+  const uvs = [];
+
+  for (let i = 0; i < n; i++) {
+    const a = ring[i];
+    const b = ring[(i + 1) % n];
+    const segLen = cumLen[i + 1] - cumLen[i];
+    if (segLen < 1e-6) continue;
+    const u0 = cumLen[i] * invPerim * 4.0;
+    const u1 = cumLen[i + 1] * invPerim * 4.0;
+
+    // Flat straight side vs curved corner normal
+    const isStraight = Math.abs(a.nx - b.nx) < 1e-3 && Math.abs(a.nz - b.nz) < 1e-3;
+    const fnx = isStraight ? a.nx : a.nx;
+    const fnz = isStraight ? a.nz : a.nz;
+    const bnx = isStraight ? a.nx : b.nx;
+    const bnz = isStraight ? a.nz : b.nz;
+
+    // Tri 1: (a,y0) -> (b,y0) -> (b,y1)
+    tris.push(a.x, y0, a.z,  b.x, y0, b.z,  b.x, y1, b.z);
+    norms.push(fnx, 0, fnz,  bnx, 0, bnz,   bnx, 0, bnz);
+    uvs.push(u0, 0, 2.0,     u1, 0, 2.0,    u1, 1, 2.0);
+
+    // Tri 2: (a,y0) -> (b,y1) -> (a,y1)
+    tris.push(a.x, y0, a.z,  b.x, y1, b.z,  a.x, y1, a.z);
+    norms.push(fnx, 0, fnz,  bnx, 0, bnz,   fnx, 0, fnz);
+    uvs.push(u0, 0, 2.0,     u1, 1, 2.0,    u0, 1, 2.0);
+  }
+
+  // Top cap (+Y normal, mode = 1.0 perimeter ink outline)
+  for (let i = 0; i < n; i++) {
+    const a = ring[i];
+    const b = ring[(i + 1) % n];
+    if (Math.hypot(b.x - a.x, b.z - a.z) < 1e-6) continue;
+    tris.push(cx, y1, cz,  a.x, y1, a.z,  b.x, y1, b.z);
+    norms.push(0, 1, 0,    0, 1, 0,       0, 1, 0);
+    uvs.push(0.5, 1.0, 1.0,  0.0, 0.0, 1.0,  1.0, 0.0, 1.0);
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(tris), 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(norms), 3));
+  geo.setAttribute('aFaceUV', new THREE.BufferAttribute(new Float32Array(uvs), 3));
+  return { geo, mask, keepNormals: true };
+}
+
+/**
  * Straight bottomless extruded polygon prism from y0..y1 with exact `aFaceUV` on all vertical facets & top cap.
  */
 function makeStraightPrismPart(pts2D, y0, y1, mask = 0.22, cxOff = 0, czOff = 0, scaleXZ = 1.0) {
@@ -175,7 +284,7 @@ function makeStraightPrismPart(pts2D, y0, y1, mask = 0.22, cxOff = 0, czOff = 0,
 }
 
 /**
- * Extruded polygon frustum roof / skirt from base scale `s0` at `y0` to top scale `s1` at `y1`.
+ * Extruded polygon frustum from base scale `s0` at `y0` to top scale `s1` at `y1`.
  */
 function makePolygonFrustumRoofPart(pts2D, y0, y1, s0, s1, cxOff = 0, czOff = 0, mask = 1.0) {
   const n = pts2D.length;
@@ -212,7 +321,9 @@ function makePolygonFrustumRoofPart(pts2D, y0, y1, s0, s1, cxOff = 0, czOff = 0,
 }
 
 /**
- * 4-sloped hipped or mansard pyramid frustum roof from y0..y1 with exact centroid-fanned trapezoid UVs.
+ * 4-sloped hipped or tapered frustum volume from `bx x bz` at `y0` to `tx x tz` at `y1`.
+ * Uses rectangular `aFaceUV` (`mode = 0.0`) on the 4 sloped faces when used for architectural
+ * sloped glass facades (`mask < 0.85`), or centroid fan (`mode = 1.0`) for roofs.
  */
 function makeHippedRoofPart(bx, bz, tx, tz, y0, y1, cx = 0, cz = 0, mask = 1.0) {
   const hx0 = bx * 0.5;
@@ -232,20 +343,29 @@ function makeHippedRoofPart(bx, bz, tx, tz, y0, y1, cx = 0, cz = 0, mask = 1.0) 
 
   const tris = [];
   const uvs = [];
-  pushConvexPolyFan(tris, uvs, [b0, t0, t1, b1]); // -Z slope
-  pushConvexPolyFan(tris, uvs, [b1, t1, t2, b2]); // +X slope
-  pushConvexPolyFan(tris, uvs, [b2, t2, t3, b3]); // +Z slope
-  pushConvexPolyFan(tris, uvs, [b3, t3, t0, b0]); // -X slope
+  if (mask < 0.5) {
+    // Architectural sloped facade (e.g. A-frame glass atrium): clean [0..1]x[0..1] quad UVs!
+    pushRectQuad(tris, uvs, b1, b0, t0, t1); // -Z back
+    pushRectQuad(tris, uvs, b2, b1, t1, t2); // +X right
+    pushRectQuad(tris, uvs, b3, b2, t2, t3); // +Z front
+    pushRectQuad(tris, uvs, b0, b3, t3, t0); // -X left
+  } else {
+    pushConvexPolyFan(tris, uvs, [b0, t0, t1, b1]); // -Z slope
+    pushConvexPolyFan(tris, uvs, [b1, t1, t2, b2]); // +X slope
+    pushConvexPolyFan(tris, uvs, [b2, t2, t3, b3]); // +Z slope
+    pushConvexPolyFan(tris, uvs, [b3, t3, t0, b0]); // -X slope
+  }
   if (tx > 0.02 && tz > 0.02) {
     pushRectQuad(tris, uvs, t3, t2, t1, t0);
   }
-  pushRectQuad(tris, uvs, b0, b1, b2, b3);
+  if (mask >= 0.85) {
+    pushRectQuad(tris, uvs, b0, b1, b2, b3);
+  }
   return makePartFromBuffers(tris, uvs, mask);
 }
 
 /**
- * Analytical overhanging 2-slope Jiehua pitched gable roof with triangular gable end walls,
- * bargeboard fascias, and raised central ridge beam.
+ * Overhanging 2-slope pitched gable roof with triangular gable end walls & ridge beam.
  */
 function makeGableRoofWithWalls(wallW, wallD, eaveW, eaveD, yEave, yPeak, cx = 0, cz = 0, wallMask = 0.12) {
   const parts = [];
@@ -309,12 +429,23 @@ function makeGableRoofWithWalls(wallW, wallD, eaveW, eaveD, yEave, yPeak, cx = 0
 }
 
 /**
- * Clean hollow perimeter rooftop parapet wall + slim ink-slate coping
- * enclosing a recessed stone-paved roof terrace (aPartMask = 0.55).
+ * Clean hollow perimeter rooftop parapet wall in light warm plaster/stone (`0.38`) enclosing
+ * either a recessed oat-stone roof deck (`0.55`) or a lush rooftop garden lawn (`0.60`).
+ * Eliminates dark-grey flat roof caps!
  */
-function makePerimeterRoofCrown(w, d, yDeck, parH = 0.032, wallT = 0.038, cx = 0, cz = 0, cornerPosts = false) {
+function makePerimeterRoofCrown(w, d, yDeck, parH = 0.028, wallT = 0.034, cx = 0, cz = 0, deckMask = 0.55) {
   const parts = [];
-  parts.push(makeBoxPart(Math.max(0.08, w - wallT * 1.5), 0.014, Math.max(0.08, d - wallT * 1.5), cx, yDeck - 0.012, cz, 0.55));
+  parts.push(
+    makeBoxPart(
+      Math.max(0.08, w - wallT * 1.5),
+      0.014,
+      Math.max(0.08, d - wallT * 1.5),
+      cx,
+      yDeck - 0.010,
+      cz,
+      deckMask
+    )
+  );
 
   const zOff = (d - wallT) * 0.5;
   const xOff = (w - wallT) * 0.5;
@@ -325,33 +456,78 @@ function makePerimeterRoofCrown(w, d, yDeck, parH = 0.032, wallT = 0.038, cx = 0
   parts.push(makeBoxPart(wallT, parH, innerD, cx - xOff, yDeck, cz, 0.38));
   parts.push(makeBoxPart(wallT, parH, innerD, cx + xOff, yDeck, cz, 0.38));
 
-  const copT = wallT * 1.18;
-  const copH = 0.010;
+  const copT = wallT * 1.14;
+  const copH = 0.007;
   const yCop = yDeck + parH;
-  parts.push(makeBoxPart(w + 0.010, copH, copT, cx, yCop, cz + zOff, 1.0));
-  parts.push(makeBoxPart(w + 0.010, copH, copT, cx, yCop, cz - zOff, 1.0));
-  parts.push(makeBoxPart(copT, copH, innerD + 0.008, cx - xOff, yCop, cz, 1.0));
-  parts.push(makeBoxPart(copT, copH, innerD + 0.008, cx + xOff, yCop, cz, 1.0));
+  parts.push(makeBoxPart(w + 0.008, copH, copT, cx, yCop, cz + zOff, 0.55));
+  parts.push(makeBoxPart(w + 0.008, copH, copT, cx, yCop, cz - zOff, 0.55));
+  parts.push(makeBoxPart(copT, copH, innerD + 0.006, cx - xOff, yCop, cz, 0.55));
+  parts.push(makeBoxPart(copT, copH, innerD + 0.006, cx + xOff, yCop, cz, 0.55));
 
-  if (cornerPosts) {
-    const postS = wallT * 1.32;
-    for (const sx of [-1, 1]) {
-      for (const sz of [-1, 1]) {
-        parts.push(makeBoxPart(postS, copH + 0.008, postS, cx + sx * xOff, yCop, cz + sz * zOff, 1.0));
-      }
-    }
-  }
   return parts;
 }
 
 /**
- * Sleek futuristic flat-roofed recessed sky-pavilion + cantilevered canopy
- * (replaces old clunky hipped mini-pavilions on modern buildings).
+ * CityRT Rooftop Life Helper 1: Compact off-center light-cream elevator penthouse (`0.38` + `0.55` top)
+ * paired with twin brushed-metal HVAC chiller units (`0.64`).
  */
-function makeModernSkyPavilion(w, d, yBase, h = 0.044, cx = 0, cz = 0, facadeMask = 0.22) {
+function makeRooftopPenthouseAndHvac(w, d, yBase, h = 0.052, cx = -0.14, cz = -0.12, hvacX = 0.16, hvacZ = 0.10) {
   return [
-    makeBoxPart(w, h, d, cx, yBase, cz, facadeMask),
-    makeBoxPart(w + 0.06, 0.014, d + 0.06, cx, yBase + h, cz, 1.0)
+    makeBoxPart(w, h, d, cx, yBase, cz, 0.38),
+    makeBoxPart(w + 0.022, 0.009, d + 0.022, cx, yBase + h, cz, 0.55),
+    makeBoxPart(0.10, 0.026, 0.075, hvacX, yBase, hvacZ - 0.055, 0.64),
+    makeBoxPart(0.10, 0.026, 0.075, hvacX, yBase, hvacZ + 0.055, 0.64)
+  ];
+}
+
+function makeSmoothFoliageEllipsoidPart(rx, ry, rz, px, py, pz, mask = 0.62) {
+  const unit = new THREE.IcosahedronGeometry(1.0, 1);
+  const g = unit.index ? unit.toNonIndexed() : unit;
+  const pos = g.attributes.position;
+  const count = pos.count;
+  const norms = new Float32Array(count * 3);
+  const fuv = new Float32Array(count * 3);
+  for (let i = 0; i < count; i++) {
+    const ux = pos.getX(i);
+    const uy = pos.getY(i);
+    const uz = pos.getZ(i);
+    pos.setXYZ(i, px + ux * rx, py + uy * ry, pz + uz * rz);
+    const nx = ux / Math.max(1e-4, rx);
+    const ny = uy / Math.max(1e-4, ry);
+    const nz = uz / Math.max(1e-4, rz);
+    const nl = Math.hypot(nx, ny, nz) || 1.0;
+    norms[i * 3] = nx / nl;
+    norms[i * 3 + 1] = ny / nl;
+    norms[i * 3 + 2] = nz / nl;
+    // mode = 2.0 with constant v = 0.5 -> crisp outer silhouette ink ONLY, zero internal facet lines!
+    fuv[i * 3] = 0.5;
+    fuv[i * 3 + 1] = 0.5;
+    fuv[i * 3 + 2] = 2.0;
+  }
+  g.setAttribute('normal', new THREE.BufferAttribute(norms, 3));
+  g.setAttribute('aFaceUV', new THREE.BufferAttribute(fuv, 3));
+  return { geo: g, mask, keepNormals: true };
+}
+
+/**
+ * CityRT Rooftop Life Helper 2: Smooth organic multi-puff miniature rooftop tree (`0.62` crown + slim trunk).
+ */
+function makeRooftopShrubPuff(rx, ry, yBase, cx, cz) {
+  const trunkH = ry * 0.42;
+  return [
+    makeBoxPart(rx * 0.24, trunkH, rx * 0.24, cx, yBase, cz, 0.64),
+    makeSmoothFoliageEllipsoidPart(rx * 0.96, ry * 0.56, rx * 0.94, cx, yBase + trunkH + ry * 0.34, cz, 0.62),
+    makeSmoothFoliageEllipsoidPart(rx * 0.64, ry * 0.42, rx * 0.62, cx + rx * 0.44, yBase + trunkH + ry * 0.24, cz + rx * 0.22, 0.62)
+  ];
+}
+
+/**
+ * CityRT Rooftop Life Helper 3: Raised rooftop helipad `(H)` deck (`0.68`).
+ */
+function makeRooftopHelipad(size, yBase, cx = 0.08, cz = 0.06) {
+  return [
+    makeBoxPart(size + 0.03, 0.008, size + 0.03, cx, yBase, cz, 0.38),
+    makeBoxPart(size, 0.008, size, cx, yBase + 0.008, cz, 0.68)
   ];
 }
 
@@ -373,36 +549,34 @@ function makeCornerPilasters(w, d, y0, h, pilS = 0.046, cx = 0, cz = 0, mask = 0
 export function createArchitecturalGeometries() {
   // === 5 HERITAGE & CIVIC BLOCKS (Sleek horizontal ribbon windows, ZERO mid-wall beams!) ===
 
-  // 1. euro_mansard: Classical Mansard Block (no mid-wall belt course!)
+  // 1. euro_mansard: Classical Mansard Block with ground-floor shopfront plinth
   const euroMansard = mergeNonIndexedParts([
-    makeBoxPart(0.92, 0.13, 0.88, 0, 0.00, 0, 0.38),
-    makeBoxPart(0.94, 0.018, 0.90, 0, 0.13, 0, 0.38),
-    makeBoxPart(0.90, 0.58, 0.86, 0, 0.148, 0, 0.00),
-    ...makeCornerPilasters(0.90, 0.86, 0.148, 0.58, 0.046, 0, 0, 0.38),
-    makeBoxPart(0.96, 0.028, 0.92, 0, 0.728, 0, 0.38),
-    makeHippedRoofPart(0.98, 0.94, 0.56, 0.52, 0.756, 0.95, 0, 0, 1.0),
+    makeBoxPart(0.92, 0.14, 0.88, 0, 0.00, 0, 0.36),
+    makeBoxPart(0.94, 0.016, 0.90, 0, 0.14, 0, 0.38),
+    makeBoxPart(0.90, 0.58, 0.86, 0, 0.156, 0, 0.00),
+    ...makeCornerPilasters(0.90, 0.86, 0.156, 0.58, 0.044, 0, 0, 0.38),
+    makeBoxPart(0.96, 0.026, 0.92, 0, 0.736, 0, 0.38),
+    makeHippedRoofPart(0.98, 0.94, 0.56, 0.52, 0.762, 0.95, 0, 0, 1.0),
     makeBoxPart(0.52, 0.016, 0.48, 0, 0.945, 0, 0.55),
-    makeBoxPart(0.08, 0.052, 0.08, -0.17, 0.94, +0.10, 0.38),
-    makeBoxPart(0.095, 0.014, 0.095, -0.17, 0.988, +0.10, 1.0),
-    makeBoxPart(0.08, 0.048, 0.08, +0.17, 0.94, -0.10, 0.38),
-    makeBoxPart(0.095, 0.014, 0.095, +0.17, 0.984, -0.10, 1.0)
+    makeBoxPart(0.08, 0.050, 0.08, -0.17, 0.94, +0.10, 0.38),
+    makeBoxPart(0.08, 0.046, 0.08, +0.17, 0.94, -0.10, 0.38)
   ]);
 
-  // 2. euro_row_gables: 3-Bay Terraced Shophouse / Gabled Townhouse Row (removed 1st-floor visor crossing windows!)
+  // 2. euro_row_gables: 3-Bay Terraced Shophouse / Gabled Townhouse Row
   const rowParts = [
-    makeBoxPart(0.94, 0.07, 0.88, 0, 0.00, 0, 0.38),
-    ...makeCornerPilasters(0.93, 0.87, 0.07, 0.60, 0.040, 0, 0, 0.38)
+    makeBoxPart(0.94, 0.14, 0.88, 0, 0.00, 0, 0.36),
+    ...makeCornerPilasters(0.93, 0.87, 0.14, 0.53, 0.038, 0, 0, 0.38)
   ];
   const bayCenters = [-0.315, 0.0, 0.315];
   const bayEaves = [0.68, 0.72, 0.66];
   const bayPeaks = [0.95, 0.99, 0.93];
   for (let b = 0; b < 3; b++) {
     const bx = bayCenters[b];
-    rowParts.push(makeBoxPart(0.30, bayEaves[b] - 0.07, 0.86, bx, 0.07, 0, 0.14));
+    rowParts.push(makeBoxPart(0.30, bayEaves[b] - 0.14, 0.86, bx, 0.14, 0, 0.14));
     rowParts.push(...makeGableRoofWithWalls(0.30, 0.86, 0.335, 0.93, bayEaves[b], bayPeaks[b], bx, 0, 0.14));
   }
   for (const px of [-0.158, +0.158]) {
-    rowParts.push(makeBoxPart(0.026, 0.70, 0.89, px, 0.00, 0, 0.38));
+    rowParts.push(makeBoxPart(0.024, 0.70, 0.89, px, 0.00, 0, 0.38));
   }
   const euroRowGables = mergeNonIndexedParts(rowParts);
 
@@ -414,120 +588,123 @@ export function createArchitecturalGeometries() {
     [-0.19, -0.08], [-0.19,  0.08]
   ];
   const euroTurretCorner = mergeNonIndexedParts([
-    makeBoxPart(0.84, 0.12, 0.82, -0.04, 0.00, -0.04, 0.38),
-    makeBoxPart(0.82, 0.52, 0.80, -0.04, 0.12, -0.04, 0.00),
-    ...makeCornerPilasters(0.82, 0.80, 0.12, 0.52, 0.044, -0.04, -0.04, 0.38),
-    makeBoxPart(0.88, 0.026, 0.86, -0.04, 0.64, -0.04, 0.38),
-    makeHippedRoofPart(0.90, 0.88, 0.34, 0.24, 0.666, 0.84, -0.04, -0.04, 1.0),
-    makeBoxPart(0.36, 0.024, 0.05, -0.04, 0.835, -0.04, 1.0),
+    makeBoxPart(0.84, 0.13, 0.82, -0.04, 0.00, -0.04, 0.36),
+    makeBoxPart(0.82, 0.51, 0.80, -0.04, 0.13, -0.04, 0.00),
+    ...makeCornerPilasters(0.82, 0.80, 0.13, 0.51, 0.042, -0.04, -0.04, 0.38),
+    makeBoxPart(0.88, 0.024, 0.86, -0.04, 0.64, -0.04, 0.38),
+    makeHippedRoofPart(0.90, 0.88, 0.34, 0.24, 0.664, 0.84, -0.04, -0.04, 1.0),
+    makeBoxPart(0.36, 0.022, 0.05, -0.04, 0.835, -0.04, 1.0),
     makeStraightPrismPart(pavOctPts, 0.00, 0.68, 0.00, 0.26, 0.25, 1.0),
     makePolygonFrustumRoofPart(pavOctPts, 0.675, 0.735, 1.18, 0.84, 0.26, 0.25, 1.0),
     makeStraightPrismPart(pavOctPts, 0.73, 0.845, 0.00, 0.26, 0.25, 0.82),
     makePolygonFrustumRoofPart(pavOctPts, 0.84, 0.975, 1.05, 0.08, 0.26, 0.25, 1.0),
-    makeBoxPart(0.036, 0.032, 0.036, 0.26, 0.968, 0.25, 1.0)
+    makeBoxPart(0.036, 0.030, 0.036, 0.26, 0.968, 0.25, 1.0)
   ]);
 
   // 4. euro_chateau: Grand Tiered Hipped Station & Civic Hall
   const euroChateau = mergeNonIndexedParts([
-    makeBoxPart(0.94, 0.13, 0.80, 0, 0.00, 0, 0.38),
+    makeBoxPart(0.94, 0.14, 0.80, 0, 0.00, 0, 0.36),
     makeBoxPart(0.38, 0.28, 0.10, 0, 0.00, 0.41, 0.38),
     makeHippedRoofPart(0.44, 0.16, 0.24, 0.04, 0.28, 0.35, 0, 0.41, 1.0),
-    makeBoxPart(0.90, 0.44, 0.74, 0, 0.13, 0, 0.00),
-    ...makeCornerPilasters(0.90, 0.74, 0.13, 0.44, 0.048, 0, 0, 0.38),
-    makeBoxPart(0.95, 0.026, 0.79, 0, 0.57, 0, 0.38),
-    makeHippedRoofPart(0.98, 0.83, 0.58, 0.44, 0.595, 0.72, 0, 0, 1.0),
-    makeBoxPart(0.24, 0.54, 0.78, -0.34, 0.13, 0, 0.00),
+    makeBoxPart(0.90, 0.43, 0.74, 0, 0.14, 0, 0.00),
+    ...makeCornerPilasters(0.90, 0.74, 0.14, 0.43, 0.046, 0, 0, 0.38),
+    makeBoxPart(0.95, 0.024, 0.79, 0, 0.57, 0, 0.38),
+    makeHippedRoofPart(0.98, 0.83, 0.58, 0.44, 0.594, 0.72, 0, 0, 1.0),
+    makeBoxPart(0.24, 0.53, 0.78, -0.34, 0.14, 0, 0.00),
     makeHippedRoofPart(0.30, 0.84, 0.08, 0.38, 0.67, 0.80, -0.34, 0, 1.0),
     makeBoxPart(0.04, 0.024, 0.40, -0.34, 0.795, 0, 1.0),
-    makeBoxPart(0.24, 0.54, 0.78, +0.34, 0.13, 0, 0.00),
+    makeBoxPart(0.24, 0.53, 0.78, +0.34, 0.14, 0, 0.00),
     makeHippedRoofPart(0.30, 0.84, 0.08, 0.38, 0.67, 0.80, +0.34, 0, 1.0),
     makeBoxPart(0.04, 0.024, 0.40, +0.34, 0.795, 0, 1.0),
     makeBoxPart(0.48, 0.15, 0.44, 0, 0.70, 0, 0.00),
     makeBoxPart(0.52, 0.024, 0.48, 0, 0.85, 0, 0.38),
     makeHippedRoofPart(0.58, 0.54, 0.22, 0.08, 0.872, 0.975, 0, 0, 1.0),
-    makeBoxPart(0.26, 0.028, 0.048, 0, 0.972, 0, 1.0)
+    makeBoxPart(0.26, 0.026, 0.046, 0, 0.972, 0, 1.0)
   ]);
 
-  // 5. euro_courtyard: 4-Wing Hollow Courtyard Compound
+  // 5. euro_courtyard: 4-Wing Hollow Courtyard Compound with lush green inner garden
   const euroCourtyard = mergeNonIndexedParts([
-    makeBoxPart(0.46, 0.03, 0.46, 0, 0.00, 0, 0.55),
-    makeBoxPart(0.94, 0.11, 0.26, 0, 0.00,  0.34, 0.38),
-    makeBoxPart(0.92, 0.61, 0.25, 0, 0.11,  0.34, 0.00),
+    makeBoxPart(0.46, 0.032, 0.46, 0, 0.00, 0, 0.60),
+    ...makeRooftopShrubPuff(0.08, 0.065, 0.032, -0.09, -0.06),
+    ...makeRooftopShrubPuff(0.07, 0.055, 0.032, +0.10, +0.08),
+    makeBoxPart(0.94, 0.13, 0.26, 0, 0.00,  0.34, 0.36),
+    makeBoxPart(0.92, 0.59, 0.25, 0, 0.13,  0.34, 0.00),
     makeBoxPart(0.96, 0.024, 0.28, 0, 0.72, 0.34, 0.38),
     makeHippedRoofPart(0.98, 0.32, 0.68, 0.04, 0.744, 0.95, 0, 0.34, 1.0),
-    makeBoxPart(0.70, 0.024, 0.042, 0, 0.946, 0.34, 1.0),
 
-    makeBoxPart(0.94, 0.11, 0.26, 0, 0.00, -0.34, 0.38),
-    makeBoxPart(0.92, 0.61, 0.25, 0, 0.11, -0.34, 0.00),
+    makeBoxPart(0.94, 0.13, 0.26, 0, 0.00, -0.34, 0.36),
+    makeBoxPart(0.92, 0.59, 0.25, 0, 0.13, -0.34, 0.00),
     makeBoxPart(0.96, 0.024, 0.28, 0, 0.72, -0.34, 0.38),
     makeHippedRoofPart(0.98, 0.32, 0.68, 0.04, 0.744, 0.95, 0, -0.34, 1.0),
-    makeBoxPart(0.70, 0.024, 0.042, 0, 0.946, -0.34, 1.0),
 
-    makeBoxPart(0.26, 0.11, 0.44, -0.34, 0.00, 0, 0.38),
-    makeBoxPart(0.25, 0.61, 0.44, -0.34, 0.11, 0, 0.00),
+    makeBoxPart(0.26, 0.13, 0.44, -0.34, 0.00, 0, 0.36),
+    makeBoxPart(0.25, 0.59, 0.44, -0.34, 0.13, 0, 0.00),
     makeBoxPart(0.28, 0.024, 0.46, -0.34, 0.72, 0, 0.38),
     makeHippedRoofPart(0.32, 0.52, 0.04, 0.42, 0.744, 0.94, -0.34, 0, 1.0),
-    makeBoxPart(0.042, 0.024, 0.44, -0.34, 0.936, 0, 1.0),
 
-    makeBoxPart(0.26, 0.11, 0.44,  0.34, 0.00, 0, 0.38),
-    makeBoxPart(0.25, 0.61, 0.44,  0.34, 0.11, 0, 0.00),
+    makeBoxPart(0.26, 0.13, 0.44,  0.34, 0.00, 0, 0.36),
+    makeBoxPart(0.25, 0.59, 0.44,  0.34, 0.13, 0, 0.00),
     makeBoxPart(0.28, 0.024, 0.46,  0.34, 0.72, 0, 0.38),
-    makeHippedRoofPart(0.32, 0.52, 0.04, 0.42, 0.744, 0.94,  0.34, 0, 1.0),
-    makeBoxPart(0.042, 0.024, 0.44,  0.34, 0.936, 0, 1.0)
+    makeHippedRoofPart(0.32, 0.52, 0.04, 0.42, 0.744, 0.94,  0.34, 0, 1.0)
   ]);
 
-  // === 10 FUTURISTIC MODERNIST URBAN TYPOLOGIES (HORIZONTAL + VERTICAL + STEPPED + STAGGERED!) ===
+  // === 16 CITYRT FUTURISTIC & JAPANESE URBAN TYPOLOGIES (Zero dark flat roof slabs!) ===
 
-  // 6. jp_curtain_tower: Sleek Continuous Horizontal Ribbon-Window Tower (ZERO mid-wall beam or cross-bars!)
+  // 6. jp_curtain_tower: Sleek Continuous Horizontal Ribbon Tower + Rooftop Helipad & Cream Penthouse
   const jpCurtainTower = mergeNonIndexedParts([
-    makeBoxPart(0.90, 0.11, 0.88, 0, 0.00, 0, 0.38),
+    makeBoxPart(0.90, 0.11, 0.88, 0, 0.00, 0, 0.36),
     makeBoxPart(0.90, 0.78, 0.88, 0, 0.11, 0, 0.22),
-    makeBoxPart(0.94, 0.020, 0.92, 0, 0.89, 0, 0.38),
-    ...makePerimeterRoofCrown(0.90, 0.88, 0.91, 0.028, 0.036, 0, 0, false),
-    ...makeModernSkyPavilion(0.46, 0.38, 0.91, 0.046, -0.06, -0.05, 0.22)
+    makeBoxPart(0.93, 0.018, 0.91, 0, 0.89, 0, 0.38),
+    ...makePerimeterRoofCrown(0.90, 0.88, 0.908, 0.026, 0.034, 0, 0, 0.55),
+    ...makeRooftopPenthouseAndHvac(0.24, 0.22, 0.908, 0.054, -0.22, -0.20, -0.22, +0.16),
+    ...makeRooftopHelipad(0.38, 0.908, +0.14, +0.04)
   ]);
 
-  // 7. jp_twin_fins: Interlocking Twin-Wing Atrium Block (sleek flat cantilevered skyboxes, clean ribbons)
+  // 7. jp_twin_fins: Interlocking Twin-Wing Atrium Block + Lush Rooftop Garden & Light Penthouse
   const jpTwinFins = mergeNonIndexedParts([
-    // Left taller horizontal-ribbon wing
-    makeBoxPart(0.45, 0.11, 0.88, -0.215, 0.00, +0.02, 0.38),
+    makeBoxPart(0.45, 0.11, 0.88, -0.215, 0.00, +0.02, 0.36),
     makeBoxPart(0.45, 0.80, 0.88, -0.215, 0.11, +0.02, 0.22),
-    makeBoxPart(0.47, 0.018, 0.90, -0.215, 0.91, +0.02, 0.38),
-    ...makePerimeterRoofCrown(0.45, 0.88, 0.928, 0.026, 0.034, -0.215, +0.02, false),
-    ...makeModernSkyPavilion(0.24, 0.36, 0.928, 0.042, -0.215, +0.02, 0.22),
-    // Right stepped vertical-fin wing (horizontal + vertical contrast in one complex!)
-    makeBoxPart(0.45, 0.11, 0.88, +0.215, 0.00, -0.02, 0.38),
+    makeBoxPart(0.47, 0.016, 0.90, -0.215, 0.91, +0.02, 0.38),
+    ...makePerimeterRoofCrown(0.45, 0.88, 0.926, 0.024, 0.032, -0.215, +0.02, 0.55),
+    ...makeRooftopPenthouseAndHvac(0.20, 0.24, 0.926, 0.050, -0.215, -0.18, -0.215, +0.20),
+    makeBoxPart(0.45, 0.11, 0.88, +0.215, 0.00, -0.02, 0.36),
     makeBoxPart(0.45, 0.72, 0.88, +0.215, 0.11, -0.02, 0.30),
-    makeBoxPart(0.47, 0.018, 0.90, +0.215, 0.83, -0.02, 0.38),
-    ...makePerimeterRoofCrown(0.45, 0.88, 0.848, 0.026, 0.034, +0.215, -0.02, false),
-    // Central recessed glass atrium link
-    makeBoxPart(0.14, 0.81, 0.66, 0.00, 0.00, 0.00, 0.22),
-    makeBoxPart(0.16, 0.018, 0.68, 0.00, 0.81, 0.00, 1.0)
+    makeBoxPart(0.47, 0.016, 0.90, +0.215, 0.83, -0.02, 0.38),
+    ...makePerimeterRoofCrown(0.45, 0.88, 0.846, 0.024, 0.032, +0.215, -0.02, 0.60),
+    ...makeRooftopShrubPuff(0.075, 0.048, 0.848, +0.215, -0.16),
+    ...makeRooftopShrubPuff(0.085, 0.055, 0.848, +0.215, +0.14),
+    makeBoxPart(0.14, 0.81, 0.66, 0.00, 0.00, 0.00, 0.26),
+    makeBoxPart(0.16, 0.016, 0.68, 0.00, 0.81, 0.00, 0.55)
   ]);
 
-  // 8. jp_mansion_slab: Futuristic Deep-Slab Panoramic Horizontal Ribbon Residence
-  // (Removed mid-wall beam at y=0.50 & center cross-bars — uninterrupted sleek panoramic glazing!)
+  // 8. jp_mansion_slab: Futuristic Deep-Slab Panoramic Horizontal Ribbon Residence + Rooftop Garden
   const jpMansionSlab = mergeNonIndexedParts([
-    makeBoxPart(0.92, 0.10, 0.82, 0.00, 0.00, 0, 0.38),
-    makeBoxPart(0.32, 0.018, 0.10, 0.00, 0.10, 0.44, 1.0), // Entrance canopy
-    makeBoxPart(0.92, 0.80, 0.82, 0.00, 0.10, 0, 0.28),
-    makeBoxPart(0.95, 0.020, 0.85, 0.00, 0.90, 0, 0.38),
-    ...makePerimeterRoofCrown(0.92, 0.82, 0.92, 0.028, 0.036, 0, 0, false),
-    ...makeModernSkyPavilion(0.38, 0.30, 0.92, 0.042, 0.10, -0.08, 0.28)
+    makeBoxPart(0.92, 0.11, 0.82, 0.00, 0.00, 0, 0.36),
+    makeBoxPart(0.32, 0.016, 0.10, 0.00, 0.11, 0.44, 0.38),
+    makeBoxPart(0.92, 0.79, 0.82, 0.00, 0.11, 0, 0.28),
+    makeBoxPart(0.95, 0.018, 0.85, 0.00, 0.90, 0, 0.38),
+    ...makePerimeterRoofCrown(0.92, 0.82, 0.918, 0.026, 0.034, 0, 0, 0.55),
+    makeBoxPart(0.38, 0.014, 0.48, +0.18, 0.918, 0.02, 0.60),
+    ...makeRooftopShrubPuff(0.075, 0.048, 0.930, +0.18, -0.10),
+    ...makeRooftopShrubPuff(0.085, 0.054, 0.930, +0.20, +0.12),
+    ...makeRooftopPenthouseAndHvac(0.24, 0.22, 0.918, 0.052, -0.20, -0.14, -0.18, +0.18)
   ]);
 
-  // 9. jp_tower_mansion: Cruciform Corner-Loggia Residence (horizontal ribbon + modern crown)
+  // 9. jp_tower_mansion: Cruciform Corner-Loggia Residence + Rooftop Garden & Off-Center Penthouse
   const jpTowerMansion = mergeNonIndexedParts([
-    makeBoxPart(0.84, 0.11, 0.84, 0, 0.00, 0, 0.38),
+    makeBoxPart(0.84, 0.11, 0.84, 0, 0.00, 0, 0.36),
     makeBoxPart(0.76, 0.78, 0.76, 0, 0.11, 0, 0.22),
     makeBoxPart(0.90, 0.78, 0.54, 0, 0.11, 0, 0.28),
     makeBoxPart(0.54, 0.78, 0.90, 0, 0.11, 0, 0.28),
-    makeBoxPart(0.82, 0.022, 0.82, 0, 0.89, 0, 0.38),
-    ...makePerimeterRoofCrown(0.78, 0.78, 0.912, 0.028, 0.036, 0, 0, false),
-    ...makeModernSkyPavilion(0.38, 0.38, 0.912, 0.046, 0, 0, 0.22)
+    makeBoxPart(0.82, 0.020, 0.82, 0, 0.89, 0, 0.38),
+    ...makePerimeterRoofCrown(0.78, 0.78, 0.91, 0.026, 0.034, 0, 0, 0.55),
+    makeBoxPart(0.46, 0.012, 0.24, 0.00, 0.91, +0.17, 0.60),
+    ...makeRooftopPenthouseAndHvac(0.24, 0.24, 0.91, 0.052, -0.12, -0.12, +0.16, -0.12),
+    ...makeRooftopShrubPuff(0.078, 0.054, 0.920, +0.14, +0.17),
+    ...makeRooftopShrubPuff(0.068, 0.048, 0.920, -0.14, +0.17)
   ]);
 
-  // 10. jp_chamfer_oct: Chamfered-Corner Futuristic Octagon (removed mid-wall belt ring!)
+  // 10. jp_chamfer_oct: Chamfered-Corner Futuristic Octagon + Warm Stone Terrace & Glass Skylight
   const octPts = [
     [-0.30,  0.44], [ 0.30,  0.44],
     [ 0.44,  0.30], [ 0.44, -0.30],
@@ -535,92 +712,191 @@ export function createArchitecturalGeometries() {
     [-0.44, -0.30], [-0.44,  0.30]
   ];
   const jpChamferOct = mergeNonIndexedParts([
-    makeStraightPrismPart(octPts, 0.00, 0.12, 0.38, 0, 0, 1.02),
+    makeStraightPrismPart(octPts, 0.00, 0.12, 0.36, 0, 0, 1.02),
     makeStraightPrismPart(octPts, 0.12, 0.89, 0.22, 0, 0, 1.00),
-    makeStraightPrismPart(octPts, 0.89, 0.922, 1.0, 0, 0, 1.03),
-    makeStraightPrismPart(octPts, 0.91, 0.928, 0.55, 0, 0, 0.88),
-    makeStraightPrismPart(octPts, 0.928, 0.976, 0.30, 0, 0, 0.50),
-    makeStraightPrismPart(octPts, 0.976, 0.992, 1.0, 0, 0, 0.55)
+    makeStraightPrismPart(octPts, 0.89, 0.918, 0.38, 0, 0, 1.03),
+    makeStraightPrismPart(octPts, 0.918, 0.934, 0.55, 0, 0, 0.90),
+    makeStraightPrismPart(octPts, 0.934, 0.978, 0.26, 0, 0, 0.44),
+    makeStraightPrismPart(octPts, 0.978, 0.992, 0.38, 0, 0, 0.48),
+    makeBoxPart(0.10, 0.024, 0.08, -0.24, 0.934, +0.18, 0.64),
+    makeBoxPart(0.10, 0.024, 0.08, +0.24, 0.934, -0.18, 0.64)
   ]);
 
-  // 11. jp_l_tower: Balanced L-Plan Corner Complex (clean ribbons + flat cantilevered skybox)
+  // 11. jp_l_tower: Balanced L-Plan Corner Complex + Rooftop Garden Wing & Stone Terrace Wing
   const jpLTower = mergeNonIndexedParts([
-    makeBoxPart(0.92, 0.11, 0.52,  0.00, 0.00,  0.19, 0.38),
-    makeBoxPart(0.52, 0.11, 0.44, -0.20, 0.00, -0.23, 0.38),
+    makeBoxPart(0.92, 0.11, 0.52,  0.00, 0.00,  0.19, 0.36),
+    makeBoxPart(0.52, 0.11, 0.44, -0.20, 0.00, -0.23, 0.36),
     makeBoxPart(0.92, 0.78, 0.52,  0.00, 0.11,  0.19, 0.22),
     makeBoxPart(0.52, 0.78, 0.44, -0.20, 0.11, -0.23, 0.22),
-    makeBoxPart(0.95, 0.020, 0.55,  0.00, 0.89,  0.19, 0.38),
-    makeBoxPart(0.55, 0.020, 0.47, -0.20, 0.89, -0.23, 0.38),
-    ...makePerimeterRoofCrown(0.92, 0.52, 0.91, 0.028, 0.036,  0.00,  0.19, false),
-    ...makePerimeterRoofCrown(0.52, 0.44, 0.91, 0.028, 0.036, -0.20, -0.23, false),
-    ...makeModernSkyPavilion(0.30, 0.28, 0.91, 0.044, -0.20, +0.16, 0.22)
+    makeBoxPart(0.95, 0.018, 0.55,  0.00, 0.89,  0.19, 0.38),
+    makeBoxPart(0.55, 0.018, 0.47, -0.20, 0.89, -0.23, 0.38),
+    ...makePerimeterRoofCrown(0.92, 0.52, 0.908, 0.026, 0.034,  0.00,  0.19, 0.55),
+    ...makePerimeterRoofCrown(0.52, 0.44, 0.908, 0.026, 0.034, -0.20, -0.23, 0.60),
+    ...makeRooftopPenthouseAndHvac(0.22, 0.20, 0.908, 0.050, -0.22, +0.18, +0.18, +0.19),
+    ...makeRooftopShrubPuff(0.08, 0.050, 0.91, -0.20, -0.23)
   ]);
 
-  // 12. jp_vert_fin_tower (NEW): Sleek Vertical-Fin / Continuous Vertical Ribbon-Glass Tower
+  // 12. jp_vert_fin_tower: Sleek Vertical-Fin / Continuous Vertical Aqua-Ribbon Tower + Helipad
   const jpVertFinTower = mergeNonIndexedParts([
-    makeBoxPart(0.88, 0.10, 0.86, 0, 0.00, 0, 0.38),
-    makeBoxPart(0.88, 0.80, 0.86, 0, 0.10, 0, 0.30),
-    makeBoxPart(0.92, 0.022, 0.90, 0, 0.90, 0, 0.38),
-    ...makePerimeterRoofCrown(0.88, 0.86, 0.922, 0.026, 0.034, 0, 0, false),
-    ...makeModernSkyPavilion(0.52, 0.42, 0.922, 0.048, 0.04, 0.00, 0.30)
+    makeBoxPart(0.88, 0.11, 0.86, 0, 0.00, 0, 0.36),
+    makeBoxPart(0.88, 0.79, 0.86, 0, 0.11, 0, 0.30),
+    makeBoxPart(0.91, 0.020, 0.89, 0, 0.90, 0, 0.38),
+    ...makePerimeterRoofCrown(0.88, 0.86, 0.92, 0.026, 0.034, 0, 0, 0.55),
+    ...makeRooftopPenthouseAndHvac(0.22, 0.22, 0.92, 0.052, -0.20, -0.18, -0.20, +0.16),
+    ...makeRooftopHelipad(0.38, 0.92, +0.14, +0.02)
   ]);
 
-  // 13. jp_vert_blade_pair (NEW): Asymmetric Vertical-Blade + Horizontal-Ribbon Duo Complex
+  // 13. jp_vert_blade_pair: Asymmetric Vertical-Blade + Horizontal-Ribbon Duo with Green Lower Roof
   const jpVertBladePair = mergeNonIndexedParts([
-    // Tall slim vertical-fin blade slab on rear/left
-    makeBoxPart(0.54, 0.10, 0.88, -0.18, 0.00,  0.00, 0.38),
-    makeBoxPart(0.54, 0.82, 0.88, -0.18, 0.10,  0.00, 0.30),
-    makeBoxPart(0.58, 0.022, 0.92, -0.18, 0.92, 0.00, 1.0),
-    makeBoxPart(0.46, 0.014, 0.80, -0.18, 0.94, 0.00, 0.55),
-    // Lower wide cantilevered horizontal-ribbon wing on front/right
-    makeBoxPart(0.44, 0.09, 0.72, +0.25, 0.00, +0.06, 0.38),
-    makeBoxPart(0.44, 0.56, 0.72, +0.25, 0.09, +0.06, 0.22),
-    makeBoxPart(0.48, 0.020, 0.76, +0.25, 0.65, +0.06, 1.0),
-    makeBoxPart(0.38, 0.014, 0.64, +0.25, 0.67, +0.06, 0.55)
+    makeBoxPart(0.54, 0.11, 0.88, -0.18, 0.00,  0.00, 0.36),
+    makeBoxPart(0.54, 0.81, 0.88, -0.18, 0.11,  0.00, 0.30),
+    ...makePerimeterRoofCrown(0.54, 0.88, 0.92, 0.024, 0.032, -0.18, 0.00, 0.55),
+    ...makeRooftopPenthouseAndHvac(0.20, 0.22, 0.92, 0.048, -0.18, -0.20, -0.18, +0.18),
+    makeBoxPart(0.44, 0.10, 0.72, +0.25, 0.00, +0.06, 0.36),
+    makeBoxPart(0.44, 0.55, 0.72, +0.25, 0.10, +0.06, 0.22),
+    ...makePerimeterRoofCrown(0.44, 0.72, 0.65, 0.024, 0.030, +0.25, +0.06, 0.60),
+    ...makeRooftopShrubPuff(0.08, 0.054, 0.652, +0.25, -0.08),
+    ...makeRooftopShrubPuff(0.075, 0.048, 0.652, +0.25, +0.18)
   ]);
 
-  // 14. jp_stepped_ribbon (NEW): 3-Tier Cantilevered Stepped Horizontal Ribbon Block
+  // 14. jp_stepped_ribbon: 3-Tier Cantilevered Stepped Horizontal Ribbon Block with Stone & Planter Terraces
   const jpSteppedRibbon = mergeNonIndexedParts([
-    // Ground plinth
-    makeBoxPart(0.92, 0.09, 0.86, 0.00, 0.00, 0.00, 0.38),
-    // Tier 1: broad base horizontal slab
-    makeBoxPart(0.92, 0.33, 0.86, 0.00, 0.09, 0.00, 0.28),
-    makeBoxPart(0.95, 0.018, 0.89, 0.00, 0.42, 0.00, 1.0),
-    makeBoxPart(0.86, 0.012, 0.80, 0.00, 0.436, 0.00, 0.55),
-    // Tier 2: slightly offset cantilevered mid volume
-    makeBoxPart(0.76, 0.27, 0.70, -0.05, 0.436, +0.04, 0.22),
-    makeBoxPart(0.80, 0.018, 0.74, -0.05, 0.706, +0.04, 1.0),
-    makeBoxPart(0.70, 0.012, 0.64, -0.05, 0.722, +0.04, 0.55),
-    // Tier 3: crown studio volume with flat overhanging canopy
-    makeBoxPart(0.56, 0.22, 0.54, +0.06, 0.722, -0.04, 0.32),
-    makeBoxPart(0.62, 0.020, 0.60, +0.06, 0.942, -0.04, 1.0)
+    makeBoxPart(0.92, 0.10, 0.86, 0.00, 0.00, 0.00, 0.36),
+    makeBoxPart(0.92, 0.32, 0.86, 0.00, 0.10, 0.00, 0.28),
+    makeBoxPart(0.95, 0.018, 0.89, 0.00, 0.42, 0.00, 0.38),
+    makeBoxPart(0.88, 0.014, 0.82, 0.00, 0.436, 0.00, 0.60),
+    ...makeRooftopShrubPuff(0.064, 0.048, 0.448, +0.34, -0.26),
+    makeBoxPart(0.74, 0.27, 0.68, -0.05, 0.442, +0.04, 0.22),
+    makeBoxPart(0.78, 0.018, 0.72, -0.05, 0.712, +0.04, 0.38),
+    makeBoxPart(0.70, 0.014, 0.64, -0.05, 0.728, +0.04, 0.55),
+    makeBoxPart(0.54, 0.20, 0.52, +0.04, 0.734, -0.03, 0.32),
+    ...makePerimeterRoofCrown(0.54, 0.52, 0.934, 0.022, 0.030, +0.04, -0.03, 0.55),
+    ...makeRooftopPenthouseAndHvac(0.18, 0.18, 0.934, 0.044, -0.06, -0.10, +0.14, +0.06)
   ]);
 
-  // 15. jp_slot_complex (NEW): Staggered Wide-Slot Interlocking Modernist Complex
+  // 15. jp_slot_complex: Staggered Wide-Slot Interlocking Modernist Complex
   const jpSlotComplex = mergeNonIndexedParts([
-    // Main front-shifted staggered slot volume
-    makeBoxPart(0.90, 0.10, 0.68, 0.00, 0.00, +0.11, 0.38),
-    makeBoxPart(0.90, 0.78, 0.68, 0.00, 0.10, +0.11, 0.32),
-    makeBoxPart(0.94, 0.020, 0.72, 0.00, 0.88, +0.11, 0.38),
-    ...makePerimeterRoofCrown(0.90, 0.68, 0.90, 0.024, 0.032, 0.00, +0.11, false),
-    // Offset taller rear accent box (vertical-ribbon texture contrast)
-    makeBoxPart(0.56, 0.10, 0.42, +0.14, 0.00, -0.24, 0.38),
-    makeBoxPart(0.56, 0.84, 0.42, +0.14, 0.10, -0.24, 0.30),
-    makeBoxPart(0.60, 0.020, 0.46, +0.14, 0.94, -0.24, 1.0),
-    makeBoxPart(0.48, 0.014, 0.34, +0.14, 0.958, -0.24, 0.55)
+    makeBoxPart(0.90, 0.11, 0.68, 0.00, 0.00, +0.11, 0.36),
+    makeBoxPart(0.90, 0.77, 0.68, 0.00, 0.11, +0.11, 0.32),
+    makeBoxPart(0.93, 0.018, 0.71, 0.00, 0.88, +0.11, 0.38),
+    ...makePerimeterRoofCrown(0.90, 0.68, 0.898, 0.024, 0.032, 0.00, +0.11, 0.55),
+    makeBoxPart(0.32, 0.012, 0.36, -0.22, 0.898, +0.14, 0.60),
+    ...makeRooftopShrubPuff(0.076, 0.052, 0.908, -0.22, +0.14),
+    makeBoxPart(0.56, 0.11, 0.42, +0.14, 0.00, -0.24, 0.36),
+    makeBoxPart(0.56, 0.83, 0.42, +0.14, 0.11, -0.24, 0.30),
+    ...makePerimeterRoofCrown(0.56, 0.42, 0.94, 0.022, 0.030, +0.14, -0.24, 0.55),
+    makeBoxPart(0.10, 0.024, 0.08, +0.14, 0.94, -0.24, 0.64)
   ]);
 
-  // === 3 MINIMALIST PITCHED-ROOF RESIDENTIAL HOUSES (Removed all mid-wall bars at y=0.35!) ===
+  // 16. fut_rounded_terrace (NEW CityRT Signature): 4-Tier Rounded-Corner Stepped Ziggurat with Green Garden Terraces & Helipad!
+  const futRoundedTerrace = mergeNonIndexedParts([
+    makeRoundedPrismPart(0.94, 0.90, 0.18, 0.00, 0.11, 0.36, 0, 0, 4),
+    // Tier 1
+    makeRoundedPrismPart(0.94, 0.90, 0.18, 0.11, 0.34, 0.22, 0, 0, 4),
+    makeRoundedPrismPart(0.96, 0.92, 0.19, 0.34, 0.358, 0.38, 0, 0, 4),
+    makeRoundedPrismPart(0.90, 0.86, 0.17, 0.358, 0.372, 0.60, 0, 0, 4),
+    ...makeRooftopShrubPuff(0.062, 0.048, 0.370, +0.35, +0.26),
+    ...makeRooftopShrubPuff(0.060, 0.045, 0.370, -0.35, -0.24),
+    // Tier 2
+    makeRoundedPrismPart(0.78, 0.74, 0.16, 0.366, 0.58, 0.22, -0.02, +0.01, 4),
+    makeRoundedPrismPart(0.80, 0.76, 0.17, 0.58, 0.598, 0.38, -0.02, +0.01, 4),
+    makeRoundedPrismPart(0.74, 0.70, 0.15, 0.598, 0.612, 0.60, -0.02, +0.01, 4),
+    ...makeRooftopShrubPuff(0.058, 0.045, 0.610, -0.28, +0.20),
+    // Tier 3 (warm stone terrace break)
+    makeRoundedPrismPart(0.62, 0.58, 0.14, 0.606, 0.80, 0.22, -0.03, +0.02, 4),
+    makeRoundedPrismPart(0.64, 0.60, 0.15, 0.80, 0.818, 0.38, -0.03, +0.02, 4),
+    makeRoundedPrismPart(0.58, 0.54, 0.13, 0.818, 0.832, 0.55, -0.03, +0.02, 4),
+    // Tier 4 Crown + Helipad on stone & garden ring
+    makeRoundedPrismPart(0.46, 0.44, 0.12, 0.826, 0.955, 0.22, -0.03, +0.02, 4),
+    makeRoundedPrismPart(0.48, 0.46, 0.125, 0.955, 0.972, 0.38, -0.03, +0.02, 4),
+    makeRoundedPrismPart(0.42, 0.40, 0.11, 0.972, 0.985, 0.60, -0.03, +0.02, 4),
+    ...makeRooftopHelipad(0.24, 0.980, -0.03, +0.02)
+  ]);
 
-  // 16. ikkodate_gable: Overhanging Pitched Gable House with asymmetric horizontal ribbon glazing
+  // 17. fut_oval_ribbon (NEW CityRT Signature): Smooth Capsule/Rounded-Corner Wrap-Around Aqua-Ribbon Building with Inset Rooftop Park!
+  const futOvalRibbon = mergeNonIndexedParts([
+    makeRoundedPrismPart(0.92, 0.84, 0.25, 0.00, 0.11, 0.36, 0, 0, 5),
+    makeRoundedPrismPart(0.92, 0.84, 0.25, 0.11, 0.89, 0.22, 0, 0, 5),
+    makeRoundedPrismPart(0.95, 0.87, 0.26, 0.89, 0.916, 0.38, 0, 0, 5),
+    makeRoundedPrismPart(0.86, 0.78, 0.23, 0.916, 0.928, 0.55, 0, 0, 5),
+    makeRoundedPrismPart(0.68, 0.58, 0.18, 0.926, 0.938, 0.60, +0.04, +0.02, 5),
+    makeRoundedPrismPart(0.24, 0.20, 0.06, 0.928, 0.980, 0.38, -0.18, -0.10, 3),
+    ...makeRooftopShrubPuff(0.088, 0.058, 0.936, +0.16, +0.08),
+    ...makeRooftopShrubPuff(0.072, 0.048, 0.936, +0.04, -0.14),
+    ...makeRooftopShrubPuff(0.068, 0.046, 0.936, -0.04, +0.16)
+  ]);
+
+  // 18. fut_aframe_atrium (NEW CityRT Signature): Tapered 4-Sided Panoramic Aqua-Glass Atrium with Slim Corner A-Frame Ribs!
+  const futAframeAtrium = mergeNonIndexedParts([
+    makeBoxPart(0.92, 0.11, 0.86, 0, 0.00, 0, 0.36),
+    // Tapered 4-sided sloped panoramic aqua-glass atrium body (ALL 4 faces open to glass!)
+    makeHippedRoofPart(0.90, 0.84, 0.52, 0.74, 0.11, 0.91, 0, 0, 0.26),
+    // Crisp horizontal sky-lobby terrace belt & 4 slim corner A-frame structural fins
+    makeBoxPart(0.75, 0.018, 0.82, 0, 0.50, 0, 0.38),
+    makeHippedRoofPart(0.08, 0.86, 0.07, 0.76, 0.11, 0.915,  0.00, 0, 0.38),
+    ...makePerimeterRoofCrown(0.54, 0.76, 0.91, 0.026, 0.032, 0, 0, 0.55),
+    makeBoxPart(0.24, 0.012, 0.24, 0, 0.912, -0.18, 0.60),
+    ...makeRooftopShrubPuff(0.072, 0.050, 0.922, 0, -0.18),
+    ...makeRooftopHelipad(0.28, 0.912, 0, +0.14)
+  ]);
+
+  // 19. jp_skybridge_portal (NEW CityRT Signature): Twin Broad Towers Joined by Elevated Skybridge Portal & Crown Ring!
+  const jpSkybridgePortal = mergeNonIndexedParts([
+    // Shared ground podium lobby with open central portal breezeway
+    makeBoxPart(0.34, 0.11, 0.84, -0.28, 0.00, 0, 0.36),
+    makeBoxPart(0.34, 0.11, 0.84, +0.28, 0.00, 0, 0.36),
+    // Left & Right broad shafts ( below skybridge )
+    makeBoxPart(0.34, 0.61, 0.82, -0.28, 0.11, 0, 0.22),
+    makeBoxPart(0.34, 0.61, 0.82, +0.28, 0.11, 0, 0.22),
+    // Elevated Skybridge Atrium spanning across y = 0.72..0.90!
+    makeBoxPart(0.92, 0.020, 0.84, 0, 0.72, 0, 0.38),
+    makeBoxPart(0.90, 0.17, 0.78, 0, 0.74, 0, 0.26),
+    makeBoxPart(0.93, 0.018, 0.82, 0, 0.91, 0, 0.38),
+    ...makePerimeterRoofCrown(0.90, 0.78, 0.928, 0.024, 0.032, 0, 0, 0.55),
+    makeRoundedPrismPart(0.36, 0.36, 0.16, 0.928, 0.952, 0.60, -0.18, 0, 4),
+    ...makeRooftopShrubPuff(0.075, 0.048, 0.950, -0.18, 0),
+    ...makeRooftopHelipad(0.32, 0.928, +0.20, 0)
+  ]);
+
+  // 20. metro_diagrid_glass (NEW CityRT Signature): Faceted Crystal Curtain-Wall Commercial Block!
+  const crystalPts = [
+    [-0.36,  0.44], [ 0.36,  0.44],
+    [ 0.46,  0.22], [ 0.46, -0.22],
+    [ 0.36, -0.44], [-0.36, -0.44],
+    [-0.46, -0.22], [-0.46,  0.22]
+  ];
+  const metroDiagridGlass = mergeNonIndexedParts([
+    makeStraightPrismPart(crystalPts, 0.00, 0.13, 0.36, 0, 0, 0.96),
+    makeStraightPrismPart(crystalPts, 0.13, 0.88, 0.26, 0, 0, 1.00),
+    makeStraightPrismPart(crystalPts, 0.88, 0.912, 0.38, 0, 0, 1.03),
+    makeStraightPrismPart(crystalPts, 0.912, 0.928, 0.55, 0, 0, 0.92),
+    ...makeRooftopPenthouseAndHvac(0.22, 0.20, 0.928, 0.048, -0.18, -0.12, -0.18, +0.16),
+    ...makeRooftopHelipad(0.34, 0.928, +0.14, +0.02)
+  ]);
+
+  // 21. jp_balcony_mansion (NEW CityRT Japanese Benchmark): Authentic Recessed-Balcony Japanese Mansion with 1F Shopfronts!
+  const jpBalconyMansion = mergeNonIndexedParts([
+    makeBoxPart(0.94, 0.13, 0.78, 0, 0.00, 0, 0.36),
+    makeBoxPart(0.96, 0.016, 0.82, 0, 0.13, 0, 0.38),
+    makeBoxPart(0.92, 0.76, 0.76, 0, 0.146, 0, 0.20),
+    // Crisp side shear-wall cheeks framing the continuous balcony bays
+    makeBoxPart(0.036, 0.76, 0.80, -0.45, 0.146, 0, 0.38),
+    makeBoxPart(0.036, 0.76, 0.80, +0.45, 0.146, 0, 0.38),
+    ...makePerimeterRoofCrown(0.94, 0.78, 0.906, 0.028, 0.034, 0, 0, 0.55),
+    ...makeRooftopPenthouseAndHvac(0.22, 0.24, 0.906, 0.064, -0.22, -0.10, +0.20, +0.06)
+  ]);
+
+  // === 3 MINIMALIST PITCHED-ROOF RESIDENTIAL HOUSES (Zero mid-wall bars!) ===
+
+  // 22. ikkodate_gable: Overhanging Pitched Gable House with asymmetric horizontal ribbon glazing
   const ikkodateGable = mergeNonIndexedParts([
     makeBoxPart(0.87, 0.08, 0.85, 0, 0.00, 0, 0.38),
     makeBoxPart(0.84, 0.57, 0.82, 0, 0.08, 0, 0.12),
-    makeBoxPart(0.26, 0.022, 0.10, 0, 0.27, 0.44, 1.0), // Front Genkan porch eave
+    makeBoxPart(0.26, 0.022, 0.10, 0, 0.27, 0.44, 1.0),
     ...makeGableRoofWithWalls(0.84, 0.82, 0.97, 0.95, 0.65, 0.97, 0, 0, 0.12)
   ]);
 
-  // 17. ikkodate_hip: Overhanging 4-Slope Hipped-Roof House with horizontal ribbon glazing
+  // 23. ikkodate_hip: Overhanging 4-Slope Hipped-Roof House with horizontal ribbon glazing
   const ikkodateHip = mergeNonIndexedParts([
     makeBoxPart(0.87, 0.08, 0.87, 0, 0.00, 0, 0.38),
     makeBoxPart(0.84, 0.57, 0.84, 0, 0.08, 0, 0.12),
@@ -629,7 +905,7 @@ export function createArchitecturalGeometries() {
     makeBoxPart(0.36, 0.028, 0.052, 0, 0.966, 0, 1.0)
   ]);
 
-  // 18. ikkodate_shed: Stepped Double-Gable Courtyard House (no mid-wall bar!)
+  // 24. ikkodate_shed: Stepped Double-Gable Courtyard House
   const ikkodateShed = mergeNonIndexedParts([
     makeBoxPart(0.58, 0.08, 0.85, -0.14, 0.00, 0.02, 0.38),
     makeBoxPart(0.56, 0.58, 0.82, -0.14, 0.08, 0.02, 0.12),
@@ -656,6 +932,12 @@ export function createArchitecturalGeometries() {
     jp_vert_blade_pair: jpVertBladePair,
     jp_stepped_ribbon: jpSteppedRibbon,
     jp_slot_complex: jpSlotComplex,
+    fut_rounded_terrace: futRoundedTerrace,
+    fut_oval_ribbon: futOvalRibbon,
+    fut_aframe_atrium: futAframeAtrium,
+    jp_skybridge_portal: jpSkybridgePortal,
+    metro_diagrid_glass: metroDiagridGlass,
+    jp_balcony_mansion: jpBalconyMansion,
     ikkodate_gable: ikkodateGable,
     ikkodate_hip: ikkodateHip,
     ikkodate_shed: ikkodateShed
@@ -669,19 +951,21 @@ export function createBuildingEnvUniforms() {
   return {
     uNightFactor: { value: 0.0 },
     uTimeSec: { value: 0.0 },
-    uSkyReflectColor: { value: new THREE.Color(0x567b9c) }
+    uSkyReflectColor: { value: new THREE.Color(0x8bb8cc) }
   };
 }
 
 /**
- * Gongbi / Jiehua + Futuristic Ribbon-Glass Architectural Material (LOD 0):
- * - True unrotated physical-meter local coordinates (vScaledPos) across any street angle.
- * - Layered daytime ribbon-glass depth: deep cobalt-slate cavity, upper lintel drop shadow,
- *   subtle diagonal sky specular sheen, slim pale lower sill, near-field hairline seams only.
- * - Zero boxy square windows, zero mid-wall beams, zero vertical picket balustrades!
- * - Distinct horizontal continuous ribbon (0.22), deep-slab panoramic ribbon (0.28),
- *   vertical-fin continuous glass slots (0.30), and staggered wide-slot ribbons (0.32).
- * - Crisp screen-space derivative-calibrated pine-soot ink outlines (铁线描).
+ * CityRT-Caliber Hand-Inked Architectural Miniature Building Material (LOD 0):
+ * - Calibrated linear-space luminous sky-aqua / celadon / slate-cerulean glass (`evalRibbonGlass`)
+ *   with crisp `#2A2320` window frames, bright `#F6F1E4` ivory sills, subtle per-room interior
+ *   blind/curtain variation, daytime sky-reflection lift, and ZERO diagonal streaks (`斜条纹`).
+ * - Rich rooftop rendering: lush rooftop gardens (`0.60`), sculpted green shrubs (`0.62`),
+ *   analytical `(H)` helipads (`0.68`), brushed-metal louvered HVAC chillers (`0.64`),
+ *   and light oat-stone paver terraces (`0.55`).
+ * - Ground-floor (`0.36`) commercial lobby glazing & muted CityRT shopfront awnings.
+ * - Post-lighting cool violet-slate shadow contrast (`#3B3550`) on shaded/cast-shadowed faces
+ *   + crisp dark-sepia (`#2A2320`) structural ink outlines.
  */
 export function createArchitecturalBuildingMaterial({
   vertexColors = false,
@@ -712,6 +996,7 @@ export function createArchitecturalBuildingMaterial({
         varying vec3 vInstScale;
         varying vec3 vWorldPosArch;
         varying vec3 vObjNormArch;
+        varying vec3 vWorldNormArch;
         varying float vInstSeed;
         varying float vBldgHWorld;`
       )
@@ -725,9 +1010,11 @@ export function createArchitecturalBuildingMaterial({
         vObjPosArch = position;
         vObjNormArch = normal;
         vec4 wpArch = vec4(transformed, 1.0);
+        vec3 wnArch = normal;
         vec3 instSc = vec3(0.24, 0.35, 0.24);
         #ifdef USE_INSTANCING
           wpArch = instanceMatrix * wpArch;
+          wnArch = mat3(instanceMatrix) * wnArch;
           instSc = vec3(
             length(instanceMatrix[0].xyz),
             length(instanceMatrix[1].xyz),
@@ -742,7 +1029,8 @@ export function createArchitecturalBuildingMaterial({
         #endif
         vInstScale = instSc;
         vScaledPos = position * instSc;
-        vWorldPosArch = (modelMatrix * wpArch).xyz;`
+        vWorldPosArch = (modelMatrix * wpArch).xyz;
+        vWorldNormArch = normalize(mat3(modelMatrix) * wnArch);`
       );
 
     shader.fragmentShader = shader.fragmentShader
@@ -761,6 +1049,7 @@ export function createArchitecturalBuildingMaterial({
         varying vec3 vInstScale;
         varying vec3 vWorldPosArch;
         varying vec3 vObjNormArch;
+        varying vec3 vWorldNormArch;
         varying float vInstSeed;
         varying float vBldgHWorld;
 
@@ -768,19 +1057,44 @@ export function createArchitecturalBuildingMaterial({
           return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
         }
 
-        // Layered daytime futuristic ribbon-glass shading (deep cobalt-slate cavity,
-        // upper lintel drop-shadow, clean vertical sky gradient, slim pale lower sill — zero diagonal streaks)
-        vec3 evalRibbonGlass(float uFrac, float vFrac, float bandId, float seed, float fineVis, vec3 skyCol) {
-          float topShadow = smoothstep(0.58, 0.98, vFrac);
-          float roomMod = 0.91 + 0.13 * archHash2(vec2(floor(uFrac * 3.0 + bandId * 1.7), bandId + seed * 41.3));
-          vec3 deepCavity = mix(vec3(0.12, 0.17, 0.23), vec3(0.06, 0.09, 0.13), topShadow);
-          vec3 glassCol = deepCavity * roomMod;
-          float skyGrad = smoothstep(0.10, 0.64, 1.0 - vFrac) * (1.0 - topShadow * 0.70);
-          vec3 skyTint = mix(vec3(0.36, 0.48, 0.60), skyCol, 0.42);
-          glassCol = mix(glassCol, skyTint, skyGrad * (0.24 + 0.08 * fineVis));
-          float lowSill = 1.0 - smoothstep(0.0, 0.10, vFrac);
-          glassCol = mix(glassCol, vec3(0.58, 0.64, 0.69), lowSill * 0.30);
+        // CityRT Luminous Sky-Aqua / Celadon / Slate-Cerulean Architectural Glass (Linear RGB!)
+        // Clean vertical sky-elevation gradient + upper lintel overhang drop-shadow + subtle interior
+        // room/curtain warmth + bright ivory lower sill — ZERO diagonal streaks!
+        vec3 evalRibbonGlass(float uRoomCoord, float vFrac, float bandId, float seed, float fineVis, vec3 skyCol) {
+          // Rich CityRT gouache architectural glass: celadon-teal (#6EA6AE), cerulean-slate (#6B9AB4), or deep aqua (#5E8E9E)
+          vec3 midAqua = seed < 0.44
+            ? vec3(0.185, 0.415, 0.455)
+            : (seed < 0.78 ? vec3(0.180, 0.365, 0.485) : vec3(0.150, 0.295, 0.395));
+          vec3 topLintelShadow = midAqua * vec3(0.38, 0.45, 0.52);
+          vec3 lowHorizonSky = mix(midAqua * 1.55 + vec3(0.04, 0.08, 0.09), skyCol * 0.82 + vec3(0.09, 0.19, 0.22), 0.32);
+
+          float topDrop = smoothstep(0.64, 0.98, vFrac);
+          float skyLift = smoothstep(0.06, 0.74, 1.0 - vFrac) * (1.0 - topDrop * 0.68);
+
+          vec3 glassCol = mix(midAqua, topLintelShadow, topDrop);
+          glassCol = mix(glassCol, lowHorizonSky, skyLift * (0.54 + 0.14 * fineVis));
+
+          // Subtle per-room interior depth & occasional warm cream window blind (~20% of rooms)
+          float rHash = archHash2(vec2(floor(uRoomCoord), bandId + floor(seed * 53.0)));
+          float roomMod = 0.90 + 0.18 * rHash;
+          glassCol *= roomMod;
+          if (rHash > 0.79) {
+            float blindDrop = smoothstep(0.35, 0.52, vFrac);
+            glassCol = mix(glassCol, vec3(0.58, 0.54, 0.45), blindDrop * 0.32 * fineVis);
+          }
+
+          // Crisp bright ivory lower window sill (#F6F1E4 -> linear ~0.88, 0.84, 0.75)
+          float lowSill = 1.0 - smoothstep(0.0, 0.11, vFrac);
+          glassCol = mix(glassCol, vec3(0.88, 0.84, 0.75), lowSill * (0.48 + 0.20 * fineVis));
           return glassCol;
+        }
+
+        vec3 pickCityRtAwningColor(float h) {
+          // CityRT muted shopfront accents in linear RGB: terracotta #C95B4B, indigo #5C7FA3, matcha #6F8F5E, ochre #E2B858
+          if (h < 0.27) return vec3(0.575, 0.108, 0.072);
+          if (h < 0.54) return vec3(0.108, 0.218, 0.372);
+          if (h < 0.78) return vec3(0.162, 0.278, 0.112);
+          return vec3(0.760, 0.485, 0.098);
         }`
       )
       .replace(
@@ -788,38 +1102,61 @@ export function createArchitecturalBuildingMaterial({
         `#include <color_fragment>
         vec3 archEmissive = vec3(0.0);
         vec3 wallBaseCol = diffuseColor.rgb;
-        // Pine-soot Gongbi charcoal ink (松烟墨色)
-        vec3 pineInkCol = mix(vec3(0.115, 0.112, 0.110), vRoofCol * 0.22, 0.22);
+        // CityRT Dark-Sepia Hand-Inked Line Color (#2A2320 sRGB -> linear vec3(0.023, 0.017, 0.014))
+        vec3 sepiaInkCol = vec3(0.024, 0.018, 0.015);
+        float glassReflectMask = 0.0;
+        vec3 glassSkyBase = vec3(0.0);
+        float postOutlineInk = 0.0;
 
-        bool isTrimPart = (vPartMask > 0.35 && vPartMask < 0.46);
-        bool isRoofDeck = (vPartMask > 0.48 && vPartMask < 0.62);
-        bool isRoofPart = (vPartMask > 0.85);
+        bool isShopPlinth = (vPartMask > 0.345 && vPartMask < 0.370);
+        bool isTrimPart   = (vPartMask >= 0.370 && vPartMask < 0.460);
+        bool isRoofDeck   = (vPartMask > 0.480 && vPartMask < 0.580);
+        bool isRoofGarden = (vPartMask >= 0.580 && vPartMask < 0.610);
+        bool isRoofShrub  = (vPartMask >= 0.610 && vPartMask < 0.630);
+        bool isRoofHvac   = (vPartMask >= 0.630 && vPartMask < 0.660);
+        bool isHelipad    = (vPartMask >= 0.660 && vPartMask < 0.720);
+        bool isRoofPart   = (vPartMask > 0.850);
 
-        if (isTrimPart) {
-          diffuseColor.rgb = mix(wallBaseCol * 0.90, vRoofCol * 1.18 + vec3(0.08), 0.30);
+        if (isTrimPart || isShopPlinth) {
+          // Warm oat/stone plaster trim (never muddy grey!)
+          diffuseColor.rgb = mix(wallBaseCol * 0.94, vec3(0.72, 0.67, 0.59), 0.24);
         } else if (isRoofDeck) {
-          diffuseColor.rgb = mix(wallBaseCol * 0.86, vec3(0.79, 0.77, 0.73), 0.52);
+          // Light warm concrete / oat terrace deck (#D8D0C3 -> linear ~0.68, 0.62, 0.53)
+          diffuseColor.rgb = mix(wallBaseCol * 0.88, vec3(0.66, 0.61, 0.53), 0.62);
+        } else if (isRoofGarden) {
+          // Warm CityRT botanical olive-meadow rooftop lawn (#7A9D53)
+          float gMottle = archHash2(floor(vWorldPosArch.xz * 26.0));
+          diffuseColor.rgb = mix(vec3(0.165, 0.295, 0.082), vec3(0.235, 0.380, 0.120), gMottle);
+        } else if (isRoofShrub) {
+          // Smooth multi-puff rooftop miniature tree foliage with warm crown highlight & cool under-AO
+          float upShade = clamp(0.45 + 0.55 * vObjNormArch.y, 0.0, 1.0);
+          diffuseColor.rgb = mix(vec3(0.105, 0.215, 0.058), vec3(0.245, 0.395, 0.115), upShade);
+        } else if (isRoofHvac) {
+          // Brushed silver-slate mechanical unit (#9FA5AA -> linear ~0.35, 0.38, 0.41)
+          diffuseColor.rgb = vec3(0.36, 0.39, 0.42);
+        } else if (isHelipad) {
+          // Slate-asphalt helipad deck (#6B7075 -> linear ~0.15, 0.165, 0.18)
+          diffuseColor.rgb = vec3(0.155, 0.168, 0.182);
         } else if (isRoofPart) {
           diffuseColor.rgb = vRoofCol;
         }
 
-        // 1. Subtle grounding wash
-        float baseAO = mix(0.82, 1.0, smoothstep(0.0, 0.20, vUnitY));
+        // 1. Subtle ground ambient occlusion & warm paper plaster micro-texture
+        float baseAO = mix(0.86, 1.0, smoothstep(0.0, 0.18, vUnitY));
         diffuseColor.rgb *= baseAO;
 
-        // Subtle Xuan-paper fiber warmth (attenuated at distance)
         {
           float grainDist = max(fwidth(vWorldPosArch.x), fwidth(vWorldPosArch.z));
           float grainFade = 1.0 - smoothstep(0.035, 0.18, grainDist);
-          if (grainFade > 0.01) {
+          if (grainFade > 0.01 && !isHelipad) {
             float paperA = archHash2(floor(vWorldPosArch.xz * 4.5 + vec2(vWorldPosArch.y * 4.5, vInstSeed * 19.0)));
             float paperB = archHash2(floor(vWorldPosArch.xz * 18.0 + vec2(vWorldPosArch.y * 20.0, 3.7)));
-            float paperWash = 0.972 + (paperA - 0.5) * 0.042 + (paperB - 0.5) * 0.020;
-            diffuseColor.rgb *= mix(1.0, paperWash, grainFade * 0.80);
+            float paperWash = 0.974 + (paperA - 0.5) * 0.044 + (paperB - 0.5) * 0.020;
+            diffuseColor.rgb *= mix(1.0, paperWash, grainFade * 0.82);
           }
         }
 
-        // 2. Roof Tile Courses & Recessed Rooftop Stone-Paver Grid
+        // 2. Roofs, Terraces, Rooftop Gardens, Louvered HVAC Units & Analytical (H) Helipads
         if (isRoofPart) {
           float horizN = length(vObjNormArch.xz);
           if (horizN > 0.14) {
@@ -833,52 +1170,125 @@ export function createArchitecturalBuildingMaterial({
               float ribWave = sin(tileCoord * 6.2831853);
               float ribLine = smoothstep(0.45, 0.92, ribWave);
               float valleyInk = smoothstep(0.55, 0.95, -ribWave);
-              vec3 litTile = diffuseColor.rgb * 1.07 + vec3(0.018);
+              vec3 litTile = diffuseColor.rgb * 1.09 + vec3(0.016);
               vec3 ribAdjusted = mix(diffuseColor.rgb, litTile, ribLine * 0.55);
-              ribAdjusted = mix(ribAdjusted, pineInkCol, valleyInk * 0.34);
+              ribAdjusted = mix(ribAdjusted, sepiaInkCol, valleyInk * 0.34);
               diffuseColor.rgb = mix(diffuseColor.rgb, ribAdjusted, tileVis);
             }
             if (vFaceUV.z > 0.5) {
-              float nearOuter = 1.0 - smoothstep(0.0, 0.24, vFaceUV.y);
-              diffuseColor.rgb = mix(diffuseColor.rgb, pineInkCol, nearOuter * 0.12);
+              float nearOuter = 1.0 - smoothstep(0.0, 0.22, vFaceUV.y);
+              diffuseColor.rgb = mix(diffuseColor.rgb, sepiaInkCol, nearOuter * 0.14);
+            }
+          }
+        } else if (isRoofDeck || isRoofGarden) {
+          if (vFaceUV.z < 0.5) {
+            float perimU = min(vFaceUV.x, 1.0 - vFaceUV.x);
+            float perimV = min(vFaceUV.y, 1.0 - vFaceUV.y);
+            float perimWash = 1.0 - smoothstep(0.0, 0.18, min(perimU, perimV));
+            diffuseColor.rgb *= (1.0 - perimWash * 0.18);
+          }
+          if (isRoofDeck) {
+            vec2 paverCoord = vScaledPos.xz / 0.024;
+            float fwPaver = max(fwidth(paverCoord.x), fwidth(paverCoord.y));
+            float paverVis = 1.0 - smoothstep(0.16, 0.45, fwPaver);
+            if (paverVis > 0.01) {
+              vec2 pf = abs(fract(paverCoord) - 0.5);
+              float jLine = smoothstep(0.46 - fwPaver * 0.8, 0.495, max(pf.x, pf.y));
+              diffuseColor.rgb = mix(diffuseColor.rgb, sepiaInkCol, jLine * paverVis * 0.22);
             }
           } else {
-            diffuseColor.rgb *= 0.97;
+            // Subtle garden stone stepping path border
+            vec2 gCoord = vScaledPos.xz / 0.032;
+            float fwG = max(fwidth(gCoord.x), fwidth(gCoord.y));
+            float gVis = 1.0 - smoothstep(0.18, 0.48, fwG);
+            if (gVis > 0.01) {
+              float tuft = archHash2(floor(gCoord * 2.2));
+              diffuseColor.rgb *= (0.93 + 0.14 * tuft);
+            }
           }
-        } else if (isRoofDeck) {
-          float perimU = min(vFaceUV.x, 1.0 - vFaceUV.x);
-          float perimV = min(vFaceUV.y, 1.0 - vFaceUV.y);
-          float perimWash = 1.0 - smoothstep(0.0, 0.22, min(perimU, perimV));
-          diffuseColor.rgb *= (1.0 - perimWash * 0.18);
+        } else if (isRoofHvac && abs(vObjNormArch.y) < 0.4) {
+          // Dark louvered grille on HVAC side panels
+          float inGrille = step(0.14, vFaceUV.x) * (1.0 - step(0.86, vFaceUV.x)) *
+                           step(0.18, vFaceUV.y) * (1.0 - step(0.84, vFaceUV.y));
+          float louver = step(0.45, fract(vFaceUV.y * 5.0));
+          diffuseColor.rgb = mix(diffuseColor.rgb, sepiaInkCol * 1.8, inGrille * (0.45 + 0.35 * louver));
+        } else if (isHelipad && vObjNormArch.y > 0.7) {
+          // Analytical CityRT Helipad Circle + 'H' Marking (#F6F1E4 -> linear ~0.88, 0.84, 0.75)
+          vec2 hp = (vFaceUV.xy - 0.5) * 2.0;
+          float hr = length(hp);
+          float aaH = clamp(max(fwidth(hp.x), fwidth(hp.y)) * 1.15, 0.018, 0.14);
+          float ringMark = smoothstep(0.66 - aaH, 0.66 + aaH, hr) * (1.0 - smoothstep(0.76 - aaH, 0.76 + aaH, hr));
+          float legL = (1.0 - smoothstep(0.068 - aaH, 0.068 + aaH, abs(hp.x + 0.23))) * (1.0 - smoothstep(0.35 - aaH, 0.35 + aaH, abs(hp.y)));
+          float legR = (1.0 - smoothstep(0.068 - aaH, 0.068 + aaH, abs(hp.x - 0.23))) * (1.0 - smoothstep(0.35 - aaH, 0.35 + aaH, abs(hp.y)));
+          float barH = (1.0 - smoothstep(0.24 - aaH, 0.24 + aaH, abs(hp.x))) * (1.0 - smoothstep(0.062 - aaH, 0.062 + aaH, abs(hp.y)));
+          float hMark = clamp(max(ringMark, max(max(legL, legR), barH)), 0.0, 1.0);
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.88, 0.84, 0.75), hMark * 0.94);
+        }
 
-          vec2 paverCoord = vScaledPos.xz / 0.024;
-          float fwPaver = max(fwidth(paverCoord.x), fwidth(paverCoord.y));
-          float paverVis = 1.0 - smoothstep(0.16, 0.45, fwPaver);
-          if (paverVis > 0.01) {
-            vec2 pf = abs(fract(paverCoord) - 0.5);
-            float jLine = smoothstep(0.46 - fwPaver * 0.8, 0.495, max(pf.x, pf.y));
-            diffuseColor.rgb = mix(diffuseColor.rgb, pineInkCol, jLine * paverVis * 0.26);
+        // 3. Ground-Floor Commercial Lobby & CityRT Shopfront Awning Plinths (aPartMask == 0.36)
+        if (isShopPlinth && abs(vObjNormArch.y) < 0.38 && vBldgHWorld > 0.105) {
+          vec2 nXZ = length(vObjNormArch.xz) > 0.05 ? normalize(vObjNormArch.xz) : vec2(0.0, 1.0);
+          float faceCoordU = vScaledPos.x * (-nXZ.y) + vScaledPos.z * nXZ.x;
+          float fwV = max(1e-4, fwidth(vFaceUV.y));
+          float shopVis = 1.0 - smoothstep(0.32, 0.78, fwV);
+          if (shopVis > 0.01) {
+            bool isCurved = vFaceUV.z > 1.5;
+            float sideM = isCurved ? 1.0 : smoothstep(0.05, 0.08, vFaceUV.x) * (1.0 - smoothstep(0.92, 0.95, vFaceUV.x));
+            float bayCoord = faceCoordU / 0.055;
+            float bayId = floor(bayCoord);
+            float fBay = fract(bayCoord);
+            float bayPillar = 1.0 - smoothstep(0.0, 0.07, min(fBay, 1.0 - fBay));
+            float inGlassY = smoothstep(0.04, 0.08, vFaceUV.y) * (1.0 - smoothstep(0.72, 0.76, vFaceUV.y));
+            float inAwningY = smoothstep(0.75, 0.79, vFaceUV.y) * (1.0 - smoothstep(0.90, 0.94, vFaceUV.y));
+            float shopOpen = sideM * (1.0 - bayPillar * 0.85);
+
+            vec3 lobbyGlass = evalRibbonGlass(bayCoord, clamp(vFaceUV.y / 0.74, 0.0, 1.0), -1.0, vInstSeed, shopVis, uSkyReflectColor);
+            float awningRoll = archHash2(vec2(vInstSeed * 67.3, bayId * 0.35));
+            bool hasColorAwning = vInstSeed > 0.32;
+            vec3 awningCol = hasColorAwning
+              ? pickCityRtAwningColor(fract(vInstSeed * 3.7 + awningRoll * 0.35))
+              : vec3(0.24, 0.17, 0.12);
+
+            vec3 shopCol = diffuseColor.rgb;
+            shopCol = mix(shopCol, lobbyGlass, inGlassY * shopOpen * 0.94);
+            shopCol = mix(shopCol, awningCol, inAwningY * shopOpen * 0.90);
+            float frameInk = max(
+              (1.0 - smoothstep(0.0, 0.04, abs(vFaceUV.y - 0.75))) * sideM,
+              bayPillar * inGlassY * sideM * 0.55
+            );
+            shopCol = mix(shopCol, sepiaInkCol, clamp(frameInk, 0.0, 1.0) * 0.72);
+            diffuseColor.rgb = mix(diffuseColor.rgb, shopCol, shopVis);
+            glassReflectMask = max(glassReflectMask, inGlassY * shopOpen * shopVis);
+            glassSkyBase = lobbyGlass;
+
+            if (uNightFactor > 0.02) {
+              float shopLit = step(0.22, awningRoll) * smoothstep(0.08, 0.30, uNightFactor);
+              archEmissive += vec3(1.0, 0.86, 0.58) * (shopLit * inGlassY * shopOpen * shopVis * 0.82);
+            }
           }
         }
 
-        // 3. Futuristic Horizontal & Vertical Ribbon-Window Facades
-        float isVerticalWall = (1.0 - smoothstep(0.16, 0.42, abs(vObjNormArch.y))) * (1.0 - step(0.35, vPartMask));
+        // 4. Futuristic Horizontal, Vertical, Curved, Atrium & Balcony Ribbon-Window Facades
+        float isFacadeWall = (1.0 - smoothstep(0.45, 0.78, abs(vObjNormArch.y))) * (1.0 - step(0.345, vPartMask));
 
-        if (isVerticalWall > 0.01) {
+        if (isFacadeWall > 0.01) {
           if (vFaceUV.z < 0.5) {
-            float topWash = smoothstep(0.88, 1.0, vFaceUV.y);
-            float sideWash = 1.0 - smoothstep(0.0, 0.08, min(vFaceUV.x, 1.0 - vFaceUV.x));
-            diffuseColor.rgb *= (1.0 - topWash * 0.08 - sideWash * 0.03);
+            float topWash = smoothstep(0.90, 1.0, vFaceUV.y);
+            float sideWash = 1.0 - smoothstep(0.0, 0.06, min(vFaceUV.x, 1.0 - vFaceUV.x));
+            diffuseColor.rgb *= (1.0 - topWash * 0.06 - sideWash * 0.025);
           }
 
           bool isSmallHouse    = (vPartMask > 0.08 && vPartMask < 0.16);
-          bool isCurtainRibbon = (vPartMask > 0.18 && vPartMask < 0.25);
-          bool isDeepSlabRib   = (vPartMask > 0.25 && vPartMask < 0.292);
+          bool isBalconyMans   = (vPartMask >= 0.18 && vPartMask < 0.21);
+          bool isCurtainRibbon = (vPartMask >= 0.21 && vPartMask < 0.245);
+          bool isAtriumCrystal = (vPartMask >= 0.245 && vPartMask < 0.270);
+          bool isDeepSlabRib   = (vPartMask >= 0.270 && vPartMask < 0.292);
           bool isVertFinTower  = (vPartMask >= 0.292 && vPartMask < 0.312);
-          bool isSlotComplex   = (vPartMask >= 0.312 && vPartMask < 0.35);
+          bool isSlotComplex   = (vPartMask >= 0.312 && vPartMask < 0.345);
+          bool isSmoothCurve   = (vFaceUV.z > 1.5);
 
           if (isSmallHouse) {
-            // === DETACHED HOUSES & 3-BAY SHOPHOUSES: Asymmetric Futuristic Horizontal Ribbon Windows ===
+            // === DETACHED HOUSES & 3-BAY SHOPHOUSES: Asymmetric Horizontal Ribbon Windows ===
             float fwY = fwidth(vUnitY);
             float winDetailVis = 1.0 - smoothstep(0.16, 0.42, fwY);
             float fineVis = 1.0 - smoothstep(0.03, 0.12, fwY);
@@ -886,14 +1296,13 @@ export function createArchitecturalBuildingMaterial({
             float uNorm = vFaceUV.x;
             float sideId = xFacing ? (vObjNormArch.x > 0.0 ? 1.0 : 2.0) : (vObjNormArch.z > 0.0 ? 0.0 : 3.0);
 
-            // Asymmetric wide horizontal ribbon strip per floor (64%..84% width)
             float shift1 = (archHash2(vec2(vInstSeed * 29.0, sideId * 7.1)) - 0.5) * 0.12;
             float shift2 = (archHash2(vec2(vInstSeed * 43.0, sideId * 11.3 + 2.0)) - 0.5) * 0.12;
             float halfW1 = 0.34 + 0.06 * archHash2(vec2(vInstSeed * 17.0, sideId));
             float halfW2 = 0.36 + 0.06 * archHash2(vec2(vInstSeed * 31.0, sideId + 5.0));
 
-            float inF1Y = smoothstep(0.16, 0.18, vUnitY) * (1.0 - smoothstep(0.28, 0.30, vUnitY));
-            float inF2Y = smoothstep(0.42, 0.44, vUnitY) * (1.0 - smoothstep(0.55, 0.57, vUnitY));
+            float inF1Y = smoothstep(0.16, 0.18, vUnitY) * (1.0 - smoothstep(0.29, 0.31, vUnitY));
+            float inF2Y = smoothstep(0.42, 0.44, vUnitY) * (1.0 - smoothstep(0.56, 0.58, vUnitY));
             float inF1X = smoothstep(0.5 - halfW1 + shift1, 0.52 - halfW1 + shift1, uNorm) *
                           (1.0 - smoothstep(0.48 + halfW1 + shift1, 0.5 + halfW1 + shift1, uNorm));
             float inF2X = smoothstep(0.5 - halfW2 + shift2, 0.52 - halfW2 + shift2, uNorm) *
@@ -903,42 +1312,45 @@ export function createArchitecturalBuildingMaterial({
             float inRib2 = inF2Y * inF2X;
             float inRibbon = max(inRib1, inRib2);
 
-            // Timber Genkan door accent on front +Z ground floor for detached houses
             float inDoor = (sideId < 0.5 && vPartMask < 0.13)
               ? step(0.08, vUnitY) * (1.0 - step(0.27, vUnitY)) * (1.0 - step(0.065, abs(vObjPosArch.x)))
               : 0.0;
 
             if (inDoor > 0.5 && winDetailVis > 0.01) {
-              vec3 timberCol = vec3(0.28, 0.21, 0.16);
-              diffuseColor.rgb = mix(diffuseColor.rgb, timberCol, winDetailVis * 0.92);
+              diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.26, 0.14, 0.08), winDetailVis * 0.92);
             } else if (inRibbon > 0.01) {
               float vFrac = inRib2 >= inRib1
                 ? clamp((vUnitY - 0.42) / 0.15, 0.0, 1.0)
                 : clamp((vUnitY - 0.16) / 0.14, 0.0, 1.0);
               float fId = inRib2 >= inRib1 ? 2.0 : 1.0;
-              vec3 gCol = evalRibbonGlass(uNorm, vFrac, fId + sideId * 4.0, vInstSeed, fineVis, uSkyReflectColor);
-              // Hairline vertical glazing seam only up close
-              float seam = (1.0 - smoothstep(0.0, 0.028, abs(fract(uNorm * 3.0) - 0.5))) * fineVis;
-              gCol = mix(gCol, pineInkCol, seam * 0.35);
+              vec3 gCol = evalRibbonGlass(uNorm * 3.0, vFrac, fId + sideId * 4.0, vInstSeed, fineVis, uSkyReflectColor);
+              float seam = (1.0 - smoothstep(0.0, 0.030, abs(fract(uNorm * 3.0) - 0.5))) * fineVis;
+              gCol = mix(gCol, sepiaInkCol, seam * 0.42);
+              // Crisp dark-sepia frame border around house ribbon window
+              float bdrY = 1.0 - smoothstep(0.0, 0.09, min(vFrac, 1.0 - vFrac));
+              gCol = mix(gCol, sepiaInkCol, bdrY * 0.48);
               diffuseColor.rgb = mix(diffuseColor.rgb, gCol, inRibbon * winDetailVis * 0.96);
+              glassReflectMask = inRibbon * winDetailVis;
+              glassSkyBase = gCol;
 
               if (uNightFactor > 0.02) {
                 float wHash = archHash2(vec2(vInstSeed * 53.1 + sideId * 5.9, fId * 11.3));
                 float turnOn = smoothstep(0.12 + wHash * 0.45, 0.28 + wHash * 0.45, uNightFactor);
                 float isLit = step(0.36, wHash) * turnOn * inRibbon;
                 vec3 lanternWarm = mix(vec3(0.98, 0.78, 0.44), vec3(0.99, 0.89, 0.68), fract(wHash * 7.9));
-                archEmissive += lanternWarm * isLit * 0.72;
+                archEmissive += lanternWarm * isLit * 0.74;
               }
             }
           } else {
-            // Exact rotation-invariant tangent coordinate in physical world units (1 u = 100 m)
             vec2 nXZ = length(vObjNormArch.xz) > 0.05 ? normalize(vObjNormArch.xz) : vec2(0.0, 1.0);
-            float faceCoordU = vScaledPos.x * (-nXZ.y) + vScaledPos.z * nXZ.x;
+            float faceCoordU = isSmoothCurve
+              ? vFaceUV.x * (0.5 * (vInstScale.x + vInstScale.z))
+              : (vScaledPos.x * (-nXZ.y) + vScaledPos.z * nXZ.x);
             float localYAboveGround = max(0.0, vScaledPos.y - 0.010);
 
             if (isVertFinTower) {
-              // === FUTURISTIC VERTICAL-FIN / CONTINUOUS VERTICAL RIBBON-GLASS TOWER (0.30) ===
-              float finPitch = 0.026; // ~2.6m vertical fin rhythm
+              // === FUTURISTIC VERTICAL-FIN / CONTINUOUS VERTICAL AQUA-RIBBON TOWER (0.30) ===
+              float finPitch = 0.026;
               float finCoord = faceCoordU / finPitch + 0.5;
               float fwF = max(1e-4, fwidth(finCoord));
               float finVis = 1.0 - smoothstep(0.45, 0.98, fwF);
@@ -947,9 +1359,7 @@ export function createArchitecturalBuildingMaterial({
               float finId = floor(finCoord);
               float aaF = clamp(fwF * 0.85, 0.015, 0.18);
 
-              // Continuous vertical glass slot (62% glass, 38% crisp pale vertical fin) from plinth to crown
-              float inSlot = smoothstep(0.19 - aaF, 0.19 + aaF, fFin) * (1.0 - smoothstep(0.81 - aaF, 0.81 + aaF, fFin));
-              // Clean outer margin frame so corners stay solid
+              float inSlot = smoothstep(0.17 - aaF, 0.17 + aaF, fFin) * (1.0 - smoothstep(0.83 - aaF, 0.83 + aaF, fFin));
               float sideMargin = smoothstep(0.02, 0.05, vFaceUV.x) * (1.0 - smoothstep(0.95, 0.98, vFaceUV.x));
               float endMargin = smoothstep(0.01, 0.03, vFaceUV.y) * (1.0 - smoothstep(0.97, 0.99, vFaceUV.y));
               float slotOpen = inSlot * sideMargin * endMargin;
@@ -959,31 +1369,76 @@ export function createArchitecturalBuildingMaterial({
               float floorId = floor(storyCoord);
 
               if (finVis > 0.01) {
-                vec3 gCol = evalRibbonGlass(fFin, vFaceUV.y, floorId * 0.5 + finId, vInstSeed, fineVis, uSkyReflectColor);
-                // Subtle internal floor-slab shadow deep behind continuous vertical glass (never cuts outside fin!)
-                float floorTint = (1.0 - smoothstep(0.0, 0.10, fStory)) * 0.28 * fineVis;
-                gCol *= (1.0 - floorTint);
-                // Slim ink edge right along the fin recess
-                float finEdge = smoothstep(0.14 - aaF, 0.17, fFin) * (1.0 - smoothstep(0.83, 0.86 + aaF, fFin)) - inSlot;
-                vec3 finStone = mix(wallBaseCol * 1.02, vec3(0.90, 0.91, 0.92), 0.25);
+                vec3 gCol = evalRibbonGlass(finId, fStory, floorId * 0.5 + finId, vInstSeed, fineVis, uSkyReflectColor);
+                float floorSlabLine = (1.0 - smoothstep(0.0, 0.09, fStory)) * 0.34 * fineVis;
+                gCol = mix(gCol, sepiaInkCol, floorSlabLine * 0.55);
+                float finEdge = smoothstep(0.12 - aaF, 0.16, fFin) * (1.0 - smoothstep(0.84, 0.88 + aaF, fFin)) - inSlot;
+                vec3 finStone = wallBaseCol * 1.03;
                 vec3 composed = mix(finStone, gCol, slotOpen * 0.97);
-                composed = mix(composed, pineInkCol, clamp(finEdge, 0.0, 1.0) * sideMargin * endMargin * 0.62);
-                diffuseColor.rgb = mix(diffuseColor.rgb * 0.96, composed, finVis);
+                composed = mix(composed, sepiaInkCol, clamp(finEdge, 0.0, 1.0) * sideMargin * endMargin * 0.70);
+                diffuseColor.rgb = mix(diffuseColor.rgb, composed, finVis);
+                glassReflectMask = slotOpen * finVis;
+                glassSkyBase = gCol;
               } else {
-                diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.24, 0.30, 0.36), 0.28);
+                diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.24, 0.42, 0.48), 0.42);
               }
 
               if (uNightFactor > 0.02) {
-                float paneMask = finVis > 0.02 ? slotOpen * smoothstep(0.16, 0.24, fStory) * (1.0 - smoothstep(0.82, 0.90, fStory)) : 0.44;
+                float paneMask = finVis > 0.02 ? slotOpen * smoothstep(0.14, 0.22, fStory) * (1.0 - smoothstep(0.84, 0.92, fStory)) : 0.44;
                 float rRand = archHash2(vec2(finId + vInstSeed * 37.3, floorId + vInstSeed * 71.1));
                 float turnOn = smoothstep(0.12 + rRand * 0.44, 0.28 + rRand * 0.44, uNightFactor);
                 float isLit = step(0.42, rRand) * turnOn;
-                vec3 glowCol = mix(vec3(0.94, 0.97, 1.0), vec3(0.99, 0.88, 0.68), step(0.55, fract(rRand * 5.7)));
-                archEmissive += glowCol * (isLit * paneMask * 0.80);
+                vec3 glowCol = mix(vec3(0.94, 0.97, 1.0), vec3(1.0, 0.86, 0.62), step(0.50, fract(rRand * 5.7)));
+                archEmissive += glowCol * (isLit * paneMask * 0.82);
+              }
+            } else if (isBalconyMans) {
+              // === CITYRT JAPANESE RECESSED-BALCONY MANSION (0.20) ===
+              float storyH = 0.033;
+              float storyCoord = localYAboveGround / storyH;
+              float fwS = max(1e-4, fwidth(storyCoord));
+              float detailVis = 1.0 - smoothstep(0.45, 0.98, fwS);
+              float fineVis = 1.0 - smoothstep(0.08, 0.26, fwS);
+              float fStory = fract(storyCoord);
+              float floorId = floor(storyCoord);
+              float aaS = clamp(fwS * 0.85, 0.015, 0.16);
+
+              // Each floor: [0.00..0.20] cream slab lip, [0.20..0.54] frosted celadon glass balcony rail,
+              // [0.54..0.94] deep shadowed recessed balcony ceiling & sliding window!
+              float inRailY = smoothstep(0.20 - aaS, 0.20 + aaS, fStory) * (1.0 - smoothstep(0.54 - aaS, 0.54 + aaS, fStory));
+              float inRecessY = smoothstep(0.54 - aaS, 0.54 + aaS, fStory) * (1.0 - smoothstep(0.94 - aaS, 0.94 + aaS, fStory));
+              float inBayX = smoothstep(0.03, 0.05, vFaceUV.x) * (1.0 - smoothstep(0.95, 0.97, vFaceUV.x));
+
+              float unitCoord = faceCoordU / 0.056;
+              float unitId = floor(unitCoord);
+              float fUnit = fract(unitCoord);
+              float partWall = (1.0 - smoothstep(0.0, max(0.045, fwidth(unitCoord) * 0.9), min(fUnit, 1.0 - fUnit))) * fineVis;
+
+              if (detailVis > 0.01) {
+                vec3 railGlass = mix(vec3(0.32, 0.52, 0.55), vec3(0.48, 0.66, 0.68), smoothstep(0.20, 0.52, fStory));
+                vec3 recessGlass = evalRibbonGlass(unitCoord * 2.0, clamp((fStory - 0.54) / 0.40, 0.0, 1.0), floorId, vInstSeed, fineVis, uSkyReflectColor) * 0.62;
+                vec3 bCol = wallBaseCol;
+                bCol = mix(bCol, railGlass, inRailY * inBayX * (1.0 - partWall * 0.85) * 0.95);
+                bCol = mix(bCol, recessGlass, inRecessY * inBayX * (1.0 - partWall * 0.90) * 0.96);
+                // Crisp ink lines on balcony slab, handrail bar, and partition fins
+                float railTopInk = (1.0 - smoothstep(0.0, max(0.028, fwS * 1.1), abs(fStory - 0.54))) * inBayX;
+                float slabBotInk = (1.0 - smoothstep(0.0, max(0.028, fwS * 1.1), abs(fStory - 0.20))) * inBayX;
+                bCol = mix(bCol, sepiaInkCol, clamp(max(max(railTopInk * 0.72, slabBotInk * 0.55), partWall * (inRailY + inRecessY) * inBayX * 0.55), 0.0, 1.0));
+                diffuseColor.rgb = mix(diffuseColor.rgb, bCol, detailVis);
+                glassReflectMask = (inRailY * 0.85 + inRecessY * 0.55) * inBayX * detailVis;
+                glassSkyBase = railGlass;
+              } else {
+                diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.30, 0.44, 0.48), 0.32);
+              }
+
+              if (uNightFactor > 0.02) {
+                float uRand = archHash2(vec2(unitId + vInstSeed * 41.0, floorId * 13.7));
+                float turnOn = smoothstep(0.10 + uRand * 0.45, 0.28 + uRand * 0.45, uNightFactor);
+                float isLit = step(0.38, uRand) * turnOn * (inRecessY + inRailY * 0.45) * inBayX;
+                archEmissive += vec3(1.0, 0.83, 0.50) * (isLit * 0.78);
               }
             } else {
-              // === HORIZONTAL RIBBON-WINDOW FAMILIES: 0.22 / 0.28 / 0.32 / 0.00 ===
-              float storyH = isCurtainRibbon ? 0.036 : (isDeepSlabRib ? 0.034 : (isSlotComplex ? 0.038 : 0.037));
+              // === HORIZONTAL RIBBON & CRYSTAL ATRIUM FAMILIES: 0.22 / 0.26 / 0.28 / 0.32 / 0.00 ===
+              float storyH = isAtriumCrystal ? 0.040 : (isCurtainRibbon ? 0.036 : (isDeepSlabRib ? 0.034 : (isSlotComplex ? 0.038 : 0.037)));
               float storyCoord = localYAboveGround / storyH;
               float fwS = max(1e-4, fwidth(storyCoord));
               float detailVis = 1.0 - smoothstep(0.45, 0.98, fwS);
@@ -992,14 +1447,12 @@ export function createArchitecturalBuildingMaterial({
               float floorId = floor(storyCoord);
               float aaS = clamp(fwS * 0.85, 0.014, 0.16);
 
-              float paneBot = isCurtainRibbon ? 0.22 : (isDeepSlabRib ? 0.30 : (isSlotComplex ? 0.28 : 0.30));
-              float paneTop = isCurtainRibbon ? 0.88 : (isDeepSlabRib ? 0.88 : (isSlotComplex ? 0.82 : 0.80));
+              float paneBot = isAtriumCrystal ? 0.14 : (isCurtainRibbon ? 0.22 : (isDeepSlabRib ? 0.28 : (isSlotComplex ? 0.28 : 0.30)));
+              float paneTop = isAtriumCrystal ? 0.92 : (isCurtainRibbon ? 0.88 : (isDeepSlabRib ? 0.88 : (isSlotComplex ? 0.83 : 0.80)));
 
-              // Clean uninterrupted horizontal ribbon across face (88%-92% width on modern towers!)
-              float uMin = isCurtainRibbon ? 0.025 : (isDeepSlabRib ? 0.035 : (isSlotComplex ? 0.04 : 0.06));
+              float uMin = isSmoothCurve ? 0.0 : (isAtriumCrystal ? 0.025 : (isCurtainRibbon ? 0.030 : (isDeepSlabRib ? 0.035 : (isSlotComplex ? 0.04 : 0.06))));
               float uMax = 1.0 - uMin;
-              if (isSlotComplex) {
-                // Staggered alternating wide panoramic slots per floor
+              if (isSlotComplex && !isSmoothCurve) {
                 float alt = mod(floorId, 2.0);
                 float shift = (alt < 0.5 ? -0.04 : 0.04) + (archHash2(vec2(floorId, vInstSeed * 23.0)) - 0.5) * 0.05;
                 uMin = clamp(0.04 + shift, 0.02, 0.16);
@@ -1007,80 +1460,106 @@ export function createArchitecturalBuildingMaterial({
               }
 
               float inWinY = smoothstep(paneBot - aaS, paneBot + aaS, fStory) * (1.0 - smoothstep(paneTop - aaS, paneTop + aaS, fStory));
-              float inWinX = smoothstep(uMin, uMin + 0.018, vFaceUV.x) * (1.0 - smoothstep(uMax - 0.018, uMax, vFaceUV.x));
+              float inWinX = isSmoothCurve
+                ? 1.0
+                : smoothstep(uMin, uMin + 0.018, vFaceUV.x) * (1.0 - smoothstep(uMax - 0.018, uMax, vFaceUV.x));
               float winOpen = inWinY * inWinX;
 
               if (detailVis > 0.01) {
-                float vFrac = clamp((fStory - paneBot) / max(0.01, paneTop - paneBot), 0.0, 1.0);
-                vec3 gCol = evalRibbonGlass(faceCoordU * 14.0, vFrac, floorId, vInstSeed, fineVis, uSkyReflectColor);
-
-                // Ultra-thin near-field vertical glazing seams only up close (no bulky mullions!)
-                float seamPitch = isCurtainRibbon ? 0.042 : (isDeepSlabRib ? 0.048 : 0.052);
+                float seamPitch = isAtriumCrystal ? 0.038 : (isCurtainRibbon ? 0.042 : (isDeepSlabRib ? 0.048 : 0.052));
                 float seamCoord = faceCoordU / seamPitch;
+                float vFrac = clamp((fStory - paneBot) / max(0.01, paneTop - paneBot), 0.0, 1.0);
+                vec3 gCol = evalRibbonGlass(seamCoord, vFrac, floorId, vInstSeed, fineVis, uSkyReflectColor);
+
+                // Crisp dark-sepia vertical window mullions (subtle at mid-range, sharp up close)
                 float fwSeam = max(1e-4, fwidth(seamCoord));
-                float seamLine = (1.0 - smoothstep(0.0, max(0.025, fwSeam * 0.9), abs(fract(seamCoord) - 0.5))) * fineVis;
-                gCol = mix(gCol, pineInkCol, seamLine * 0.32);
+                float mullionVis = 1.0 - smoothstep(0.14, 0.38, fwSeam);
+                float seamLine = (1.0 - smoothstep(0.0, max(0.032, fwSeam * 0.95), abs(fract(seamCoord) - 0.5))) * mullionVis;
+                gCol = mix(gCol, sepiaInkCol, seamLine * (isAtriumCrystal ? 0.55 : 0.44));
 
-                // Crisp slim horizontal edge ink along window sill & lintel
-                float lintelInk = (1.0 - smoothstep(0.0, max(0.026, fwS * 1.1), abs(fStory - paneTop))) * inWinX;
-                float sillInk   = (1.0 - smoothstep(0.0, max(0.026, fwS * 1.1), abs(fStory - paneBot))) * inWinX;
+                // Crisp dark-sepia horizontal lintel & sill ink framing every ribbon band
+                float lintelInk = (1.0 - smoothstep(0.0, max(0.028, fwS * 1.15), abs(fStory - paneTop))) * inWinX;
+                float sillInk   = (1.0 - smoothstep(0.0, max(0.028, fwS * 1.15), abs(fStory - paneBot))) * inWinX;
 
-                // Subtle horizontal slab shade on spandrels for deep-slab panoramic residences
                 vec3 spandrelCol = wallBaseCol;
-                if (isDeepSlabRib) {
-                  float slabLip = smoothstep(0.0, 0.24, fStory);
-                  spandrelCol = mix(wallBaseCol * 0.92, wallBaseCol * 1.03, slabLip);
+                if (isDeepSlabRib || isSmoothCurve) {
+                  float slabLip = smoothstep(0.0, 0.22, fStory);
+                  spandrelCol = mix(wallBaseCol * 0.90, wallBaseCol * 1.04, slabLip);
                 }
 
                 vec3 composed = mix(spandrelCol, gCol, winOpen * 0.97);
-                composed = mix(composed, pineInkCol, max(lintelInk * 0.68, sillInk * 0.45));
-                diffuseColor.rgb = mix(diffuseColor.rgb * 0.96, composed, detailVis);
+                composed = mix(composed, sepiaInkCol, max(lintelInk * 0.76, sillInk * 0.58));
+                diffuseColor.rgb = mix(diffuseColor.rgb, composed, detailVis);
+                glassReflectMask = winOpen * detailVis;
+                glassSkyBase = gCol;
               } else {
-                diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.24, 0.30, 0.36), isCurtainRibbon ? 0.26 : 0.18);
+                diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.25, 0.45, 0.50), (isCurtainRibbon || isAtriumCrystal) ? 0.46 : 0.30);
               }
 
               if (uNightFactor > 0.02) {
                 float paneMask = detailVis > 0.02 ? winOpen : 0.48;
-                float zoneId = floor(faceCoordU / 0.09);
+                float zoneId = floor(faceCoordU / 0.085);
                 float floorRand = archHash2(vec2(floorId, vInstSeed * 91.7));
                 float zoneRand  = archHash2(vec2(zoneId, floorId + vInstSeed * 37.3));
-                float litProb = (floorRand < 0.24) ? 0.88 : (floorRand < 0.56 && zoneRand < 0.48) ? 0.72 : 0.0;
+                float litProb = (floorRand < 0.26) ? 0.90 : (floorRand < 0.58 && zoneRand < 0.50) ? 0.74 : 0.0;
                 float turnOn = smoothstep(0.10 + floorRand * 0.42, 0.26 + floorRand * 0.42, uNightFactor);
-                vec3 lanternCol = isCurtainRibbon
-                  ? mix(vec3(0.99, 0.90, 0.72), vec3(0.91, 0.96, 1.0), step(0.62, zoneRand))
-                  : mix(vec3(0.99, 0.80, 0.46), vec3(0.99, 0.90, 0.70), fract(zoneRand * 7.1));
-                archEmissive += lanternCol * (litProb * turnOn * paneMask * 0.78);
+                vec3 lanternCol = (isCurtainRibbon || isAtriumCrystal)
+                  ? mix(vec3(1.0, 0.88, 0.66), vec3(0.88, 0.96, 1.0), step(0.60, zoneRand))
+                  : mix(vec3(1.0, 0.80, 0.46), vec3(1.0, 0.90, 0.70), fract(zoneRand * 7.1));
+                archEmissive += lanternCol * (litProb * turnOn * paneMask * 0.80);
               }
             }
           }
         }
 
-        // 4. Gongbi "Iron-Wire" Structural Edge Outlines (工笔铁线描)
+        // Daytime sky-reflection bounce on architectural glass so shaded facades never turn dead black!
+        if (glassReflectMask > 0.01 && uNightFactor < 0.98) {
+          archEmissive += glassSkyBase * (glassReflectMask * (1.0 - uNightFactor) * 0.16);
+        }
+
+        // 5. CityRT Hand-Inked Structural Outlines (#2A2320)
         {
           float inkAlpha = 0.0;
           if (vFaceUV.z < 0.5) {
+            // Sharp-edged architectural quad: outline all 4 edges
             float fwU = max(1e-4, fwidth(vFaceUV.x));
             float fwV = max(1e-4, fwidth(vFaceUV.y));
             float pxSpanU = 1.0 / fwU;
             float pxSpanV = 1.0 / fwV;
             float dPxU = min(vFaceUV.x, 1.0 - vFaceUV.x) / fwU;
             float dPxV = min(vFaceUV.y, 1.0 - vFaceUV.y) / fwV;
-            float strokeU = (1.0 - smoothstep(0.32, 1.32, dPxU)) * smoothstep(3.2, 8.5, pxSpanU);
-            float strokeV = (1.0 - smoothstep(0.32, 1.32, dPxV)) * smoothstep(2.6, 7.5, pxSpanV);
+            float strokeU = (1.0 - smoothstep(0.42, 1.52, dPxU)) * smoothstep(3.0, 8.0, pxSpanU);
+            float strokeV = (1.0 - smoothstep(0.42, 1.52, dPxV)) * smoothstep(2.4, 7.0, pxSpanV);
             inkAlpha = max(strokeU, strokeV);
-          } else {
+          } else if (vFaceUV.z < 1.5) {
+            // Centroid-fanned polygon cap/roof slope: outline outer perimeter edge only
             float fwE = max(1e-4, fwidth(vFaceUV.y));
             float pxAlt = 1.0 / fwE;
             float dPxE = vFaceUV.y / fwE;
-            inkAlpha = (1.0 - smoothstep(0.30, 1.30, dPxE)) * smoothstep(2.2, 6.5, pxAlt);
+            inkAlpha = (1.0 - smoothstep(0.40, 1.48, dPxE)) * smoothstep(2.2, 6.2, pxAlt);
+          } else {
+            // Smooth curved/rounded-corner vertical wall (mode = 2.0):
+            // Outline top & bottom horizontal terrace ledges + grazing curved silhouette!
+            float fwV = max(1e-4, fwidth(vFaceUV.y));
+            float pxSpanV = 1.0 / fwV;
+            float dPxV = min(vFaceUV.y, 1.0 - vFaceUV.y) / fwV;
+            float strokeV = (1.0 - smoothstep(0.42, 1.52, dPxV)) * smoothstep(2.4, 7.0, pxSpanV);
+            vec3 viewDirW = normalize(cameraPosition - vWorldPosArch);
+            float ndv = abs(dot(viewDirW, normalize(vWorldNormArch)));
+            float fwNdv = max(0.015, fwidth(ndv));
+            float silInk = (1.0 - smoothstep(0.14, 0.14 + fwNdv * 1.9, ndv)) * smoothstep(4.0, 10.0, pxSpanV);
+            inkAlpha = max(strokeV, silInk * 0.90);
           }
 
-          float normCrease = clamp(length(fwidth(vObjNormArch)) * 0.38, 0.0, 0.32);
-          float totalInk = clamp(max(inkAlpha * 0.72, normCrease), 0.0, 0.78);
-          diffuseColor.rgb = mix(diffuseColor.rgb, pineInkCol, totalInk);
+          float normCrease = (vFaceUV.z > 1.5)
+            ? 0.0
+            : clamp(length(fwidth(vObjNormArch)) * 0.44, 0.0, 0.42);
+          float totalInk = clamp(max(inkAlpha * 0.86, normCrease), 0.0, 0.90);
+          diffuseColor.rgb = mix(diffuseColor.rgb, sepiaInkCol, totalInk);
+          postOutlineInk = totalInk;
         }
 
-        // 5. Subtle Rooftop Aviation Obstruction Beacons on tall hub landmarks (> 48m) at night
+        // 6. Subtle Rooftop Aviation Obstruction Beacons on tall hub landmarks (> 48m) at night
         if (uNightFactor > 0.22 && vBldgHWorld > 0.48 && vUnitY > 0.955) {
           float cornerDist = max(abs(vObjPosArch.x), abs(vObjPosArch.z));
           if (cornerDist > 0.38 && abs(abs(vObjPosArch.x) - abs(vObjPosArch.z)) < 0.08) {
@@ -1091,11 +1570,22 @@ export function createArchitecturalBuildingMaterial({
       )
       .replace(
         '#include <opaque_fragment>',
-        `outgoingLight += archEmissive;
+        `// CityRT Cool Violet-Slate Shadow Wash (#3B3550) on cast-shadowed & shaded faces
+        if (uNightFactor < 0.85) {
+          float directLum = dot(reflectedLight.directDiffuse, vec3(0.3333));
+          float baseLum = max(0.035, dot(diffuseColor.rgb, vec3(0.3333)));
+          float sunLitFrac = clamp(directLum / (baseLum * 0.46), 0.0, 1.0);
+          float shadowAmt = (1.0 - sunLitFrac) * (1.0 - uNightFactor);
+          vec3 coolShadowTint = outgoingLight * vec3(0.70, 0.72, 0.94) + vec3(0.004, 0.003, 0.012);
+          outgoingLight = mix(outgoingLight, coolShadowTint, shadowAmt * 0.80);
+        }
+        outgoingLight += archEmissive;
+        // Preserve crisp dark-sepia ink outlines across bright sunlit edges & roof ridges
+        outgoingLight = mix(outgoingLight, vec3(0.022, 0.016, 0.013), postOutlineInk * (0.78 - uNightFactor * 0.40));
         #include <opaque_fragment>`
       );
   };
-  mat.customProgramCacheKey = () => `arch-gongbi-ribbon-v6-${vertexColors ? 1 : 0}-${useAttrUnitY ? 1 : 0}`;
+  mat.customProgramCacheKey = () => `arch-cityrt-ribbon-v9-${vertexColors ? 1 : 0}-${useAttrUnitY ? 1 : 0}`;
   return mat;
 }
 
@@ -1135,7 +1625,7 @@ export function createLodBuildingBoxGeometry() {
 }
 
 /**
- * Lightweight Mid/Far LOD Gongbi building material (zero fwidth() derivative math).
+ * Lightweight Mid/Far LOD CityRT building material (zero fwidth() derivative math).
  */
 export function createLodBuildingMaterial(envUniforms = null) {
   const env = envUniforms || createBuildingEnvUniforms();
@@ -1159,8 +1649,8 @@ export function createLodBuildingMaterial(envUniforms = null) {
         `#include <begin_vertex>
         vPartMask = aPartMask;
         vRoofCol = aRoofColor;
-        float topWash = 1.0 - 0.10 * smoothstep(0.82, 1.0, position.y);
-        vBaseAO = mix(0.80, 1.0, smoothstep(0.0, 0.26, position.y)) * topWash;
+        float topWash = 1.0 - 0.08 * smoothstep(0.82, 1.0, position.y);
+        vBaseAO = mix(0.82, 1.0, smoothstep(0.0, 0.24, position.y)) * topWash;
         vec4 wpLod = vec4(transformed, 1.0);
         #ifdef USE_INSTANCING
           wpLod = instanceMatrix * wpLod;
@@ -1184,7 +1674,8 @@ export function createLodBuildingMaterial(envUniforms = null) {
       .replace(
         '#include <color_fragment>',
         `#include <color_fragment>
-        diffuseColor.rgb = mix(diffuseColor.rgb * 0.96, vRoofCol, clamp(vPartMask, 0.0, 1.0)) * vBaseAO;
+        vec3 wallTint = mix(diffuseColor.rgb, vec3(0.26, 0.45, 0.50), 0.18);
+        diffuseColor.rgb = mix(wallTint, vRoofCol, clamp(vPartMask, 0.0, 1.0)) * vBaseAO;
         vec3 lodNightGlow = vec3(0.0);
         if (uNightFactor > 0.02 && vPartMask < 0.5) {
           float fy = floor(vLodWorldPos.y * 23.0);
@@ -1201,13 +1692,13 @@ export function createLodBuildingMaterial(envUniforms = null) {
         #include <opaque_fragment>`
       );
   };
-  mat.customProgramCacheKey = () => 'arch-lod-gongbi-v3';
+  mat.customProgramCacheKey = () => 'arch-lod-cityrt-v4';
   return mat;
 }
 
 /**
  * Builds two lightweight merged 3D BufferGeometries ({ frameGeo, glassGeo }) for ALL
- * railway stations in a Crystal Palace / modern European glass-and-steel train-shed style.
+ * railway stations in a warm hand-inked architectural glass-and-steel train-shed style.
  */
 export function buildMultiTrackStationComplexGeometry(
   stationComplexes,
@@ -1224,9 +1715,9 @@ export function buildMultiTrackStationComplexGeometry(
   const gPos = [];
   const gNorm = [];
 
-  const steelDark = new THREE.Color(0x36434f);
-  const steelMid = new THREE.Color(0x526475);
-  const steelLight = new THREE.Color(0x7c8f9f);
+  const steelDark = new THREE.Color(0x2e2a28);
+  const steelMid = new THREE.Color(0x4b5660);
+  const steelLight = new THREE.Color(0x7d929e);
   const frameTint = new THREE.Color();
 
   const pushTriTo = (posOut, normOut, colOut, a, b, c, ox, oy, oz, col) => {

@@ -1354,13 +1354,13 @@ export function build3DRoadOverpassesAndPiers({
   const pierChains = [];
   const piers = [];
 
-  // Unified road asphalt & warm concrete curb/parapet palette matching ground streets (`0x5e6164` / `0xb5afa2`)
-  const cAsphaltAve = new THREE.Color(0x5e6164);
-  const cAsphaltHwy = new THREE.Color(0x5e6164);
-  const cAsphaltLoc = new THREE.Color(0x5e6164);
-  const cCurb = new THREE.Color(0xb8b2a5);
-  const cGirder = new THREE.Color(0xb4aea2);
-  const cParapet = new THREE.Color(0xc2bcb0);
+  // Unified CityRT warm charcoal-taupe road asphalt & warm stone curb/parapet palette (`0x5c5753` / `0xd9d1c3`)
+  const cAsphaltAve = new THREE.Color(0x5c5753);
+  const cAsphaltHwy = new THREE.Color(0x5c5753);
+  const cAsphaltLoc = new THREE.Color(0x5c5753);
+  const cCurb = new THREE.Color(0xd9d1c3);
+  const cGirder = new THREE.Color(0xd0c7b8);
+  const cParapet = new THREE.Color(0xdfd8ca);
 
   const emitBridgeSubQuad = (
     ax, az, ay, bx, bz, by, nx, nz,
