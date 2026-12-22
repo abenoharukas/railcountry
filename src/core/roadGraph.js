@@ -706,7 +706,8 @@ export class PlanarRoadGraph {
   /**
    * Stitch degree-1 dead-end vertices onto nearby streets within maxDistM (strictly respecting non-overlap!).
    */
-  stitchDeadEnds(maxDistM = 52, canConnectBridge = null) {
+  stitchDeadEnds(maxDistM = 52, canConnectBridge = null, opts = {}) {
+    const allowOrthogonal = Boolean(opts.allowOrthogonal);
     let stitched = 0;
     const nCount = this.nodes.length;
     for (let uid = 0; uid < nCount; uid++) {
@@ -743,8 +744,12 @@ export class PlanarRoadGraph {
         const proj = pointToSegProjection(u.x, u.z, a.x, a.z, b.x, b.z);
         if (proj.dist < 6.5 || proj.dist > maxDistM) continue;
 
-        const nearA = Math.hypot(proj.x - a.x, proj.z - a.z) <= 8.2;
-        const nearB = Math.hypot(proj.x - b.x, proj.z - b.z) <= 8.2;
+        const distToA = Math.hypot(proj.x - a.x, proj.z - a.z);
+        const distToB = Math.hypot(proj.x - b.x, proj.z - b.z);
+        const nearA = distToA <= 8.5;
+        const nearB = !nearA && distToB <= 8.5;
+        if (!nearA && !nearB && (distToA < 16.5 || distToB < 16.5)) continue;
+
         const tx = nearA ? a.x : nearB ? b.x : proj.x;
         const tz = nearA ? a.z : nearB ? b.z : proj.z;
         const tDist = Math.hypot(tx - u.x, tz - u.z);
@@ -753,23 +758,40 @@ export class PlanarRoadGraph {
         const vx = (tx - u.x) / tDist;
         const vz = (tz - u.z) / tDist;
         const dot = dirX * vx + dirZ * vz;
-        const minDot = e0.kind === 'rural_road' ? 0.15 : 0.78;
-        if (dot < minDot) continue;
+        if (allowOrthogonal) {
+          if (!(dot >= 0.78 || Math.abs(dot) <= 0.28)) continue;
+        } else {
+          const minDot = e0.kind === 'rural_road' ? 0.15 : 0.78;
+          if (dot < minDot) continue;
+        }
 
-        if (nearA) {
-          const rayAng = rayAngleBetween(u.x - a.x, u.z - a.z, b.x - a.x, b.z - a.z);
-          if (rayAng < this.minIncidentAngleRad) continue;
-        } else if (nearB) {
-          const rayAng = rayAngleBetween(u.x - b.x, u.z - b.z, a.x - b.x, a.z - b.z);
-          if (rayAng < this.minIncidentAngleRad) continue;
+        const minJoinAng = Math.max(0.72, this.minIncidentAngleRad);
+        // Also check angle at source node `u` against `e0` (`p -> u`) so we don't fold back < 72 deg
+        if (rayAngleBetween(p.x - u.x, p.z - u.z, tx - u.x, tz - u.z) < 1.25) continue;
+
+        if (nearA || nearB) {
+          const hitNd = nearA ? a : b;
+          const hitId = nearA ? e.u : e.v;
+          if (hitNd.adj.size >= 4) continue;
+          let allArmsClear = true;
+          for (const adjEid of hitNd.adj) {
+            const ae = this.edges[adjEid];
+            if (!ae || !ae.active) continue;
+            const otherNd = this.nodes[ae.u === hitId ? ae.v : ae.u];
+            if (rayAngleBetween(u.x - hitNd.x, u.z - hitNd.z, otherNd.x - hitNd.x, otherNd.z - hitNd.z) < minJoinAng) {
+              allArmsClear = false;
+              break;
+            }
+          }
+          if (!allArmsClear) continue;
         } else {
           const targetCrossAng = unsignedAngleBetween(vx, vz, b.x - a.x, b.z - a.z);
-          if (targetCrossAng < this.minIncidentAngleRad) continue;
+          if (targetCrossAng < 0.80) continue;
         }
 
         if (canConnectBridge && !canConnectBridge(u.x, u.z, tx, tz)) continue;
 
-        const score = tDist / (0.45 + 0.55 * Math.max(0, dot));
+        const score = tDist / (0.35 + 0.65 * Math.max(0, dot));
         if (score < bestScore) {
           bestScore = score;
           bestTarget = { x: tx, z: tz };
@@ -795,7 +817,7 @@ export class PlanarRoadGraph {
   /**
    * Trim dangling degree-1 dead-end stubs shorter than maxStubLenM back to their parent ring/junction.
    */
-  pruneDanglingStubs(maxStubLenM = 76, passes = 5) {
+  pruneDanglingStubs(maxStubLenM = 76, passes = 5, shouldKeepLeafFn = null) {
     let pruned = 0;
     for (let pass = 0; pass < passes; pass++) {
       let changed = false;
@@ -806,13 +828,16 @@ export class PlanarRoadGraph {
         const degV = this.nodes[e.v].adj.size;
         if (degU !== 1 && degV !== 1) continue;
 
-        const effMaxStub = e.kind === 'rail_flank' ? Math.min(maxStubLenM, 68) : maxStubLenM;
+        const effMaxStub = (e.kind === 'district_connector' || e.kind === 'highway_spur')
+          ? Math.max(maxStubLenM, 950)
+          : maxStubLenM;
         const leaf = degU === 1 ? e.u : e.v;
+        if (shouldKeepLeafFn && shouldKeepLeafFn(this.nodes[leaf], e)) continue;
         let chainLen = 0;
         let cur = leaf;
         let prevEdge = -1;
         let steps = 0;
-        while (steps < 8) {
+        while (steps < 24) {
           const nd = this.nodes[cur];
           if (steps > 0 && (nd.adj.size !== 2 || nd.isPlazaLoop)) break;
           let nextE = null;

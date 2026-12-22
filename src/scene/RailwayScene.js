@@ -3481,8 +3481,8 @@ export class RailwayScene {
       }
     }
 
-    this._trackDetailSystem.isClearOfTracksFn = (ux, uz, radU, yBot, yTop) =>
-      this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop) &&
+    this._trackDetailSystem.isClearOfTracksFn = (ux, uz, radU, yBot, yTop, skipLineId = null) =>
+      this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop, skipLineId) &&
       this._roadClearIndex.isColumnClearOfRoads(ux, uz, radU, yBot, yTop);
     this._updatePortalCutoutTexture();
     this._profilesReadyForLines = lines;
@@ -4384,7 +4384,9 @@ export class RailwayScene {
             x0: roadStakes[si].x,
             z0: roadStakes[si].z,
             x1: roadStakes[si + 1].x,
-            z1: roadStakes[si + 1].z
+            z1: roadStakes[si + 1].z,
+            keepEnd0: si > 0 && segIsBridge[si - 1] === 1,
+            keepEnd1: si + 1 < segIsBridge.length && segIsBridge[si + 1] === 1
           });
         }
       }
@@ -4425,6 +4427,8 @@ export class RailwayScene {
         x1: s.x1,
         z1: s.z1,
         tier,
+        keepEnd0: Boolean(s.keepEnd0),
+        keepEnd1: Boolean(s.keepEnd1),
         minX: Math.min(s.x0, s.x1),
         maxX: Math.max(s.x0, s.x1),
         minZ: Math.min(s.z0, s.z1),
@@ -7202,7 +7206,7 @@ export class RailwayScene {
     };
   }
 
-  _populateIntercityCatenaryAndSignals(line, passingZones, lineTrussRanges, flags) {
+  _populateIntercityCatenaryAndSignals(line, passingZones, lineTrussRanges, flags, deckBoundsFn = null, lineDeckYLift = 0.0195) {
     const stakes = line.stakes;
     const totalM = stakes[stakes.length - 1].distM;
     if (totalM < 250) return;
@@ -7210,12 +7214,21 @@ export class RailwayScene {
     const tc = line.trackSpec.trackCount;
     const zones = passingZones || [];
     const sidings = line.passingSidings || [];
+    const evalDeckLR = distHere => {
+      if (!deckBoundsFn) {
+        const defW = tc === 4 ? 0.118 : tc === 2 ? 0.068 : 0.044;
+        return { leftW: defW, rightW: defW };
+      }
+      const b = deckBoundsFn({ distM: distHere });
+      return typeof b === 'number' ? { leftW: b, rightW: b } : { leftW: b.leftW, rightW: b.rightW };
+    };
 
     // 1. Overhead Catenary Lattice Portals (トラス門型架線柱) & Single-Track Cantilever Masts (片持ち架線柱) every 50m
     for (let d = 24; d <= totalM - 24; d += 50) {
       const fc = this._sampleTrackFrame(stakes, d, 0, 'auto', lineTrussRanges);
       if (!fc || fc.mode === 'tunnel' || fc.mode === 'truss_open') continue;
       if (this._isInsideStationShed(fc.wx, fc.wz, 6.5)) continue;
+      const dLR = evalDeckLR(d);
 
       if (tc === 4) {
         let env = 1.5;
@@ -7241,6 +7254,10 @@ export class RailwayScene {
           activeLanes,
           physSpacing: REAL_TRACK_SPACING,
           railYOffset: 0.0221,
+          deckYOffset: lineDeckYLift,
+          deckLeftW: dLR.leftW,
+          deckRightW: dLR.rightW,
+          lineId: line.id,
           extraMastClearU: 0.0215
         });
       } else if (tc === 2) {
@@ -7258,8 +7275,8 @@ export class RailwayScene {
           if (hitDz < 58) {
             // Clear of central platform canopy roofs & enclosed overpass footbridges
             continue;
-          } else if (hitDz <= PASSING_PLAT_HALF_M + 6) {
-            // Straddle cleanly behind outer edges of both side platforms
+          } else if (hitDz <= PASSING_PLAT_HALF_M - 2) {
+            // Straddle cleanly on the widened 4-track passing viaduct behind outer edges of both side platforms
             this._trackDetailSystem.addCatenarySupport3D({
               fc,
               minLane: -2.62,
@@ -7267,10 +7284,14 @@ export class RailwayScene {
               activeLanes: [-1.5, -0.5, 0.5, 1.5],
               physSpacing: REAL_TRACK_SPACING,
               railYOffset: 0.0221,
+              deckYOffset: lineDeckYLift,
+              deckLeftW: dLR.leftW,
+              deckRightW: dLR.rightW,
+              lineId: line.id,
               extraMastClearU: 0.018
             });
           } else {
-            // Progressively widening 2->4 track throat lattice gantry (matches A-Train 9 Screenshot 2!)
+            // Progressively widening 2->4 track throat lattice gantry
             const u = Math.min(1, Math.max(0, (hitDz - PASSING_PLAT_HALF_M) / (PASSING_TURNOUT_HALF_M - PASSING_PLAT_HALF_M)));
             const env = 1.5 - 1.0 * (u * u * (3 - 2 * u));
             const activeLanes = env > 0.82 ? [-env, -0.5, 0.5, +env] : [-0.5, 0.5];
@@ -7281,6 +7302,10 @@ export class RailwayScene {
               activeLanes,
               physSpacing: REAL_TRACK_SPACING,
               railYOffset: 0.0221,
+              deckYOffset: lineDeckYLift,
+              deckLeftW: dLR.leftW,
+              deckRightW: dLR.rightW,
+              lineId: line.id,
               extraMastClearU: 0.022
             });
           }
@@ -7292,6 +7317,10 @@ export class RailwayScene {
             activeLanes: [-0.5, +0.5],
             physSpacing: REAL_TRACK_SPACING,
             railYOffset: 0.0221,
+            deckYOffset: lineDeckYLift,
+            deckLeftW: dLR.leftW,
+            deckRightW: dLR.rightW,
+            lineId: line.id,
             extraMastClearU: 0.0215
           });
         }
@@ -7312,7 +7341,7 @@ export class RailwayScene {
           for (let si = 0; si < sidings.length; si++) {
             const sM = Number.isFinite(sidings[si].distM) ? sidings[si].distM : sidings[si].distKm * 1000;
             const diff = Math.abs(d - sM);
-            if (diff <= SIDING_HALF_LEN_M + 28) {
+            if (diff <= SIDING_HALF_LEN_M + 12) {
               const t = (d - (sM - SIDING_HALF_LEN_M)) / (SIDING_HALF_LEN_M * 2);
               const laneSid = 1.15 * Math.min(1, Math.sin(Math.max(0, Math.min(1, t)) * Math.PI) * 1.65);
               minL = 0;
@@ -7330,6 +7359,10 @@ export class RailwayScene {
           activeLanes,
           physSpacing: REAL_TRACK_SPACING,
           railYOffset: 0.0221,
+          deckYOffset: lineDeckYLift,
+          deckLeftW: dLR.leftW,
+          deckRightW: dLR.rightW,
+          lineId: line.id,
           extraMastClearU: 0.022,
           poleSide: 1
         });
@@ -7342,12 +7375,17 @@ export class RailwayScene {
       const fc = this._sampleTrackFrame(stakes, dSig, 0, 'auto', lineTrussRanges);
       if (!fc || fc.mode === 'tunnel' || fc.mode === 'truss_open') return;
       if (this._isInsideStationShed(fc.wx, fc.wz, 5.5)) return;
+      const dLR = evalDeckLR(dSig);
       this._trackDetailSystem.addWaysideSignal3D({
         fc,
         trackLane,
         signalSideOffsetU: -0.0252,
         physSpacing: REAL_TRACK_SPACING,
         railYOffset: 0.0221,
+        deckYOffset: lineDeckYLift,
+        deckLeftW: dLR.leftW,
+        deckRightW: dLR.rightW,
+        lineId: line.id,
         travelDir,
         aspect
       });
@@ -7813,6 +7851,7 @@ export class RailwayScene {
                 deckYOffset: 0.0195
               });
               if (tPath) {
+                tPath.lineId = line.id;
                 lineTrackPaths.push(tPath);
                 this._trackDetailSystem.addTrackPath3D(tPath);
               }
@@ -7864,7 +7903,9 @@ export class RailwayScene {
         line,
         passingZones,
         lineTrussRanges,
-        { hasSingleStationLoops, taperQuadOuterA, taperQuadOuterB }
+        { hasSingleStationLoops, taperQuadOuterA, taperQuadOuterB },
+        deckBoundsFn,
+        lineDeckYLift
       );
 
       const midStake = stakes[Math.floor(stakes.length * 0.5)];
@@ -9280,6 +9321,7 @@ export class RailwayScene {
         deckYOffset: 0.0172
       });
       if (tPath) {
+        tPath.lineId = uLine.id;
         uTrackPaths.push(tPath);
         this._trackDetailSystem.addTrackPath3D(tPath);
       }
@@ -9310,6 +9352,7 @@ export class RailwayScene {
             }
           );
           if (xPath) {
+            xPath.lineId = uLine.id;
             uTrackPaths.push(xPath);
             this._trackDetailSystem.addTrackPath3D(xPath);
           }
@@ -9322,7 +9365,8 @@ export class RailwayScene {
               laneEnd: l1,
               physSpacing,
               railYOffset: 0.0219,
-              isUrban: true
+              isUrban: true,
+              lineId: uLine.id
             });
           }
         }
@@ -9338,10 +9382,12 @@ export class RailwayScene {
     }
 
     const uPlatSpans = [];
+    const uBaseDeckHalfW = (isLoop || uLine.trackCount >= 2) ? 0.058 : 0.040;
+    const halfPlatW = 0.0155;
+    const outerTrackU = (uLine.trackCount >= 2 ? 0.5 : 0.0) * physSpacing;
+    const platOuterEdgeW = outerTrackU + 0.0215 + halfPlatW * 2;
     if (!isTram && Array.isArray(uLine.stops)) {
       const sides = uLine.trackCount >= 2 ? [-1, 1] : [1];
-      const halfPlatW = 0.0155;
-      const outerTrackU = (uLine.trackCount >= 2 ? 0.5 : 0.0) * physSpacing;
 
       for (let si = 0; si < uLine.stops.length; si++) {
         const st = uLine.stops[si];
@@ -9356,8 +9402,8 @@ export class RailwayScene {
         const p1 = isLoop ? st.distM + 32 : Math.min(uTotalM - 4, st.distM + 32);
         if (p1 - p0 < 28 || p0 < 0 || p1 > uTotalM) continue;
 
-        uPlatSpans.push({ p0: p0 - 4, p1: p1 + 4, idx: si });
-
+        let builtLeft = false;
+        let builtRight = false;
         for (const side of sides) {
           const latOff = side * (outerTrackU + 0.0215 + halfPlatW);
           const platSamples = [];
@@ -9389,7 +9435,14 @@ export class RailwayScene {
             worldScale: WORLD_SCALE,
             trackSide: -side
           });
-          if (pGeo) urbanPlatGeos.push(pGeo);
+          if (pGeo) {
+            urbanPlatGeos.push(pGeo);
+            if (side < 0) builtLeft = true;
+            else builtRight = true;
+          }
+        }
+        if (builtLeft || builtRight) {
+          uPlatSpans.push({ p0, p1, idx: si, builtLeft, builtRight });
         }
       }
     }
@@ -9408,7 +9461,9 @@ export class RailwayScene {
       const fc = uSampleCenterFn(d);
       if (!fc || fc.mode === 'tunnel' || fc.mode === 'truss_open') continue;
       if (this._isInsideStationShed(fc.wx, fc.wz, 6.0)) continue;
-      const inPlat = uPlatSpans.some(sp => d >= sp.p0 && d <= sp.p1);
+      const hitSp = uPlatSpans.find(sp => d >= sp.p0 + 2.5 && d <= sp.p1 - 2.5);
+      const inPlatL = Boolean(hitSp?.builtLeft);
+      const inPlatR = Boolean(hitSp?.builtRight);
       this._trackDetailSystem.addCatenarySupport3D({
         fc,
         minLane: minL,
@@ -9416,8 +9471,12 @@ export class RailwayScene {
         activeLanes: lanes,
         physSpacing,
         railYOffset: 0.0219,
-        extraMastClearU: inPlat ? 0.052 : (isTram ? 0.0180 : 0.0215),
-        poleSide: inPlat ? -1 : 1,
+        deckYOffset: 0.0172,
+        deckLeftW: inPlatL ? platOuterEdgeW : uBaseDeckHalfW,
+        deckRightW: inPlatR ? platOuterEdgeW : uBaseDeckHalfW,
+        lineId: uLine.id,
+        extraMastClearU: (inPlatL || inPlatR) ? 0.048 : (isTram ? 0.0180 : 0.0215),
+        poleSide: inPlatR && !inPlatL ? 1 : (inPlatL ? -1 : 1),
         isTram
       });
     }
@@ -9434,6 +9493,10 @@ export class RailwayScene {
               signalSideOffsetU: -0.0235,
               physSpacing,
               railYOffset: 0.0219,
+              deckYOffset: 0.0172,
+              deckLeftW: uBaseDeckHalfW,
+              deckRightW: uBaseDeckHalfW,
+              lineId: uLine.id,
               travelDir: +1,
               aspect: sp.idx % 3 === 1 ? 'amber' : 'green'
             });
@@ -9450,6 +9513,10 @@ export class RailwayScene {
                 signalSideOffsetU: -0.0235,
                 physSpacing,
                 railYOffset: 0.0219,
+                deckYOffset: 0.0172,
+                deckLeftW: uBaseDeckHalfW,
+                deckRightW: uBaseDeckHalfW,
+                lineId: uLine.id,
                 travelDir: -1,
                 aspect: 'green'
               });

@@ -1512,35 +1512,49 @@ export class UrbanWorldGenerator {
     const hwyCellM = 180;
     const hwyHash = new Map();
     const allHwySegs = [];
-    for (const hwy of highways) {
-      const pts = hwy.points;
-      for (let i = 0; i < pts.length - 1; i++) {
-        const a = pts[i];
-        const b = pts[i + 1];
-        const segIdx = allHwySegs.length;
-        const minX = Math.min(a.x, b.x);
-        const maxX = Math.max(a.x, b.x);
-        const minZ = Math.min(a.z, b.z);
-        const maxZ = Math.max(a.z, b.z);
-        allHwySegs.push({ x0: a.x, z0: a.z, x1: b.x, z1: b.z, minX, maxX, minZ, maxZ, isBridge: Boolean(a.isBridge && b.isBridge) });
+    const rebuildHwySpatialIndex = () => {
+      hwyHash.clear();
+      allHwySegs.length = 0;
+      for (const hwy of highways) {
+        const pts = hwy.points;
+        if (!pts || pts.length < 2) continue;
+        for (let i = 0; i < pts.length - 1; i++) {
+          const a = pts[i];
+          const b = pts[i + 1];
+          const segIdx = allHwySegs.length;
+          const minX = Math.min(a.x, b.x);
+          const maxX = Math.max(a.x, b.x);
+          const minZ = Math.min(a.z, b.z);
+          const maxZ = Math.max(a.z, b.z);
+          const isBridge = Boolean(a.isBridge && b.isBridge);
+          const prevBridge = i > 0 && Boolean(pts[i - 1].isBridge && a.isBridge);
+          const nextBridge = i + 2 < pts.length && Boolean(b.isBridge && pts[i + 2].isBridge);
+          allHwySegs.push({
+            x0: a.x, z0: a.z, x1: b.x, z1: b.z, minX, maxX, minZ, maxZ,
+            isBridge,
+            keepEnd0: !isBridge && prevBridge,
+            keepEnd1: !isBridge && nextBridge
+          });
 
-        const c0 = Math.floor((minX - 32) / hwyCellM);
-        const c1 = Math.floor((maxX + 32) / hwyCellM);
-        const r0 = Math.floor((minZ - 32) / hwyCellM);
-        const r1 = Math.floor((maxZ + 32) / hwyCellM);
-        for (let cx = c0; cx <= c1; cx++) {
-          for (let cz = r0; cz <= r1; cz++) {
-            const k = packGridKey(cx, cz);
-            let bkt = hwyHash.get(k);
-            if (!bkt) {
-              bkt = [];
-              hwyHash.set(k, bkt);
+          const c0 = Math.floor((minX - 32) / hwyCellM);
+          const c1 = Math.floor((maxX + 32) / hwyCellM);
+          const r0 = Math.floor((minZ - 32) / hwyCellM);
+          const r1 = Math.floor((maxZ + 32) / hwyCellM);
+          for (let cx = c0; cx <= c1; cx++) {
+            for (let cz = r0; cz <= r1; cz++) {
+              const k = packGridKey(cx, cz);
+              let bkt = hwyHash.get(k);
+              if (!bkt) {
+                bkt = [];
+                hwyHash.set(k, bkt);
+              }
+              bkt.push(segIdx);
             }
-            bkt.push(segIdx);
           }
         }
       }
-    }
+    };
+    rebuildHwySpatialIndex();
 
     const isPointClearOfHighways = (px, pz, padM) => {
       const c0 = Math.floor((px - padM - 16) / hwyCellM);
@@ -1752,9 +1766,9 @@ export class UrbanWorldGenerator {
             const rs = allRailSegs[bkt[bi]];
             const isOwnRail = Boolean(ownRailLineId && rs.lineId === ownRailLineId);
             const ang = unsignedCrossingAngle(dx, dz, rs.x1 - rs.x0, rs.z1 - rs.z0);
-            if (rs.isBridge && !isOwnRail) {
+            if (rs.isBridge) {
               if (ang < 0.28) {
-                const pierLineClear = Math.min(rs.halfW * 0.72, 7.2) + streetHalf * 0.5;
+                const pierLineClear = Math.min(rs.halfW * 0.68, 6.2) + streetHalf * 0.6;
                 if (segToSegDist(x0, z0, x1, z1, rs.x0, rs.z0, rs.x1, rs.z1) < pierLineClear) return false;
               }
               continue;
@@ -2165,7 +2179,7 @@ export class UrbanWorldGenerator {
           }
         }
 
-        // Periodic 90° arterial cross-connectors (~480m spacing) + portal turnarounds where ground corridors enter bridges/tunnels
+        // Periodic 90° arterial cross-connectors (~480m spacing) on ground corridors
         let crossAcc = 0;
         for (let i = 1; i < stakes.length - 1; i++) {
           const s = stakes[i];
@@ -2525,7 +2539,7 @@ export class UrbanWorldGenerator {
             const z1 = nd.z + axZ * u1 + pxZ * vOff;
             const mx = (x0 + x1) * 0.5;
             const mz = (z0 + z1) * 0.5;
-            if (!belongsToDistrictNode(nd, mx, mz)) continue;
+            if (!belongsToDistrictNode(nd, mx, mz) || !belongsToDistrictNode(nd, x0, z0) || !belongsToDistrictNode(nd, x1, z1)) continue;
             roadGraph.addSegment(x0, z0, x1, z1, {
               isArterial: true,
               kind: 'block_chord',
@@ -2577,7 +2591,7 @@ export class UrbanWorldGenerator {
             const z1 = nd.z + axZ * uOff + pxZ * v1;
             const mx = (x0 + x1) * 0.5;
             const mz = (z0 + z1) * 0.5;
-            if (!belongsToDistrictNode(nd, mx, mz)) continue;
+            if (!belongsToDistrictNode(nd, mx, mz) || !belongsToDistrictNode(nd, x0, z0) || !belongsToDistrictNode(nd, x1, z1)) continue;
             roadGraph.addSegment(x0, z0, x1, z1, {
               isArterial: true,
               kind: 'spoke',
@@ -2662,51 +2676,391 @@ export class UrbanWorldGenerator {
       }
     }
 
-    // 8e. Connect Intercity Highway Outer Anchors into City Arterial Skeleton
-    const nodeById = new Map(allTodNodes.map((n) => [n.id, n]));
-    for (let hi = 0; hi < highways.length; hi++) {
-      const hwy = highways[hi];
-      const pts = hwy.points;
-      if (!pts || pts.length < 2) continue;
-      const endpoints = [
-        { pt: pts[0], stId: hwy.from },
-        { pt: pts[pts.length - 1], stId: hwy.to }
-      ];
-      for (const ep of endpoints) {
-        const stNd = nodeById.get(ep.stId);
-        if (!stNd || !stNd.plazaPoly) continue;
-        const dx = stNd.x - ep.pt.x;
-        const dz = stNd.z - ep.pt.z;
-        const dl = Math.hypot(dx, dz) || 1;
-        const exitPt = rayExitOnConvexPlaza(stNd.x, stNd.z, -dx / dl, -dz / dl, stNd.plazaPoly);
-        roadGraph.addSegment(ep.pt.x, ep.pt.z, exitPt.x, exitPt.z, {
-          isArterial: true,
-          kind: 'highway_spur',
-          stationId: stNd.id,
-          stopAtFirstHit: true,
-          snapEndRadiusM: 14.0,
-          allowLateralSnap: false,
-          minLenM: 10.0,
-          isSubSegAllowed: (ax, az, bx, bz) => {
-            const mx = (ax + bx) * 0.5, mz = (az + bz) * 0.5;
-            if (isInsideAnyPlaza(mx, mz, 1.5)) return false;
-            if (!isBuildable(mx, mz, 320)) return false;
-            return isSegClearOfInfra(ax, az, bx, bz, 5.6, { allowRailCrossAngle: 0.62, allowHighwaySnap: true });
-          }
-        });
-      }
-    }
-
     const canArterialBridge = (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, true, 320);
     roadGraph.connectPlazaLoopsToSurroundingStreets(115, canArterialBridge);
-    roadGraph.stitchDeadEnds(38, canArterialBridge);
-    roadGraph.pruneDanglingStubs(88, 3);
+    roadGraph.stitchDeadEnds(78, canArterialBridge, { allowOrthogonal: true });
+    roadGraph.stitchDeadEnds(78, canArterialBridge, { allowOrthogonal: true });
+    roadGraph.pruneDanglingStubs(155, 7);
     roadGraph.bridgeAndCleanComponents({
       maxBridgeDistM: 320,
       minComponentEdges: 4,
       canConnectBridge: canArterialBridge
     });
     roadGraph.ensureArterialContinuity(420);
+
+    // 8e. Connect Intercity Highway Outer Anchors into Finalized City Arterial Skeleton (AFTER pruneDanglingStubs
+    //     so highway_spur connectors are NEVER deleted as degree-1 stubs, and trim/snap any blocked highway anchor
+    //     cleanly onto the city's arterial boulevards so zero tier-3 highway dead-ends exist in city centers!)
+    const nodeById = new Map(allTodNodes.map((n) => [n.id, n]));
+    let activeHwyCtx = null;
+    const canHwySpur = (ax, az, bx, bz) => {
+      if (highways && highways.length) {
+        const _ptSegD = (px, pz, x1, z1, x2, z2) => {
+          const dx = x2 - x1, dz = z2 - z1;
+          const l2 = dx * dx + dz * dz;
+          if (l2 <= 1e-8) return Math.hypot(px - x1, pz - z1);
+          const t = Math.max(0, Math.min(1, ((px - x1) * dx + (pz - z1) * dz) / l2));
+          return Math.hypot(px - (x1 + t * dx), pz - (z1 + t * dz));
+        };
+        const _orient = (p1x, p1z, p2x, p2z, p3x, p3z) => (p2x - p1x) * (p3z - p1z) - (p2z - p1z) * (p3x - p1x);
+        const _segSegD = (x1, z1, x2, z2, x3, z3, x4, z4) => {
+          const o1 = _orient(x1, z1, x2, z2, x3, z3);
+          const o2 = _orient(x1, z1, x2, z2, x4, z4);
+          const o3 = _orient(x3, z3, x4, z4, x1, z1);
+          const o4 = _orient(x3, z3, x4, z4, x2, z2);
+          if (((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))) return 0;
+          return Math.min(
+            _ptSegD(x1, z1, x3, z3, x4, z4),
+            _ptSegD(x2, z2, x3, z3, x4, z4),
+            _ptSegD(x3, z3, x1, z1, x2, z2),
+            _ptSegD(x4, z4, x1, z1, x2, z2)
+          );
+        };
+        const _cosMax = Math.cos(0.56);
+        for (let _hi = 0; _hi < highways.length; _hi++) {
+          const _h = highways[_hi];
+          const _pts = _h && _h.points;
+          if (!_pts || _pts.length < 2) continue;
+          const _k0 = (activeHwyCtx && activeHwyCtx.hi === _hi) ? activeHwyCtx.k0 : 0;
+          const _k1 = (activeHwyCtx && activeHwyCtx.hi === _hi) ? activeHwyCtx.k1 : (_pts.length - 1);
+          for (let _k = _k0; _k < _k1; _k++) {
+            const _p0 = _pts[_k], _p1 = _pts[_k + 1];
+            const _dA0 = Math.hypot(ax - _p0.x, az - _p0.z);
+            const _dA1 = Math.hypot(ax - _p1.x, az - _p1.z);
+            const _dB0 = Math.hypot(bx - _p0.x, bz - _p0.z);
+            const _dB1 = Math.hypot(bx - _p1.x, bz - _p1.z);
+            if (_dA0 < 1.2 || _dA1 < 1.2) {
+              const _oth = _dA0 < _dA1 ? _p1 : _p0;
+              const _ux = _oth.x - ax, _uz = _oth.z - az;
+              const _vx = bx - ax, _vz = bz - az;
+              const _uL = Math.hypot(_ux, _uz), _vL = Math.hypot(_vx, _vz);
+              if (_uL > 1e-3 && _vL > 1e-3) {
+                const _dot = _ux * _vx + _uz * _vz;
+                if (_dot / (_uL * _vL) > _cosMax) return false;
+                if (_dot > 0 && _ptSegD(bx, bz, _p0.x, _p0.z, _p1.x, _p1.z) < 13.0) return false;
+              }
+            } else if (_dB0 < 1.2 || _dB1 < 1.2) {
+              const _oth = _dB0 < _dB1 ? _p1 : _p0;
+              const _ux = _oth.x - bx, _uz = _oth.z - bz;
+              const _vx = ax - bx, _vz = az - bz;
+              const _uL = Math.hypot(_ux, _uz), _vL = Math.hypot(_vx, _vz);
+              if (_uL > 1e-3 && _vL > 1e-3) {
+                const _dot = _ux * _vx + _uz * _vz;
+                if (_dot / (_uL * _vL) > _cosMax) return false;
+                if (_dot > 0 && _ptSegD(ax, az, _p0.x, _p0.z, _p1.x, _p1.z) < 13.0) return false;
+              }
+            } else if (!(_p0.isBridge && _p1.isBridge)) {
+              if (_segSegD(ax, az, bx, bz, _p0.x, _p0.z, _p1.x, _p1.z) < 11.5) return false;
+            }
+          }
+        }
+      }
+
+      const mx = (ax + bx) * 0.5, mz = (az + bz) * 0.5;
+      if (isInsideAnyPlaza(mx, mz, 1.5)) return false;
+      if (!isBuildable(mx, mz, 320)) return false;
+      return isSegClearOfInfra(ax, az, bx, bz, 5.6, { allowRailCrossAngle: 0.62, allowHighwaySnap: true });
+    };
+    const isNodeSnapAngleSafe = (targetNd, adjPt) => {
+      if (!targetNd || !targetNd.adj || targetNd.adj.size < 1 || !adjPt) return false;
+      const ux = adjPt.x - targetNd.x, uz = adjPt.z - targetNd.z;
+      const uL = Math.hypot(ux, uz);
+      if (uL <= 1e-3) return targetNd.adj.size >= 2;
+      const cosLim = Math.cos(0.52);
+      for (const eid of targetNd.adj) {
+        const e = roadGraph.edges[eid];
+        if (!e || e.active === false) continue;
+        const otherId = e.u === targetNd.id ? e.v : e.u;
+        const ond = roadGraph.nodes[otherId];
+        if (!ond) continue;
+        const vx = ond.x - targetNd.x, vz = ond.z - targetNd.z;
+        const vL = Math.hypot(vx, vz);
+        if (vL > 1e-3 && (ux * vx + uz * vz) / (uL * vL) <= cosLim) return true;
+      }
+      return false;
+    };
+    const isSpurEndAngleSafe = (edgeStartIdx, endNd) => {
+      if (!endNd || !endNd.adj || endNd.adj.size < 2) return false;
+      let spurEdge = null;
+      for (const eid of endNd.adj) {
+        const e = roadGraph.edges[eid];
+        if (e && e.active !== false && eid >= edgeStartIdx) { spurEdge = e; break; }
+      }
+      if (!spurEdge) return true;
+      const prevId = spurEdge.u === endNd.id ? spurEdge.v : spurEdge.u;
+      const prevNd = roadGraph.nodes[prevId];
+      if (!prevNd) return false;
+      const sx = prevNd.x - endNd.x, sz = prevNd.z - endNd.z;
+      const sL = Math.hypot(sx, sz);
+      if (sL <= 1e-3) return false;
+      const cosLim = Math.cos(0.50);
+      for (const eid of endNd.adj) {
+        if (eid >= edgeStartIdx) continue;
+        const e = roadGraph.edges[eid];
+        if (!e || e.active === false) continue;
+        const otherId = e.u === endNd.id ? e.v : e.u;
+        const ond = roadGraph.nodes[otherId];
+        if (!ond) continue;
+        const ex = ond.x - endNd.x, ez = ond.z - endNd.z;
+        const eL = Math.hypot(ex, ez);
+        if (eL > 1e-3 && (sx * ex + sz * ez) / (sL * eL) > cosLim) return false;
+      }
+      return true;
+    };
+    for (let hi = 0; hi < highways.length; hi++) {
+      const hwy = highways[hi];
+      const pts = hwy.points;
+      if (!pts || pts.length < 2) continue;
+
+      // 0. Strip any terminal highway sub-segments that plough straight through a station plaza or station box
+      //    (e.g. a highway anchor aimed at a hub slicing across a nearby ward/tram station_loop!)
+      const segHitsPlazaOrStation = (pA, pB) => {
+        if (pA.isBridge && pB.isBridge) return false;
+        const span = Math.hypot(pB.x - pA.x, pB.z - pA.z);
+        const samples = Math.max(4, Math.ceil(span / 18));
+        for (let s = 0; s <= samples; s++) {
+          const t = s / samples;
+          const sx = pA.x + (pB.x - pA.x) * t;
+          const sz = pA.z + (pB.z - pA.z) * t;
+          if (isInsideAnyPlaza(sx, sz, -4.0) || !isPointClearOfStationBoxes(sx, sz, 7.5)) return true;
+        }
+        return false;
+      };
+      if (hwy.from) {
+        let trimStart = 0;
+        let acc = 0;
+        for (let s = 0; s < Math.min(pts.length - 2, 10) && acc < 620; s++) {
+          acc += Math.hypot(pts[s + 1].x - pts[s].x, pts[s + 1].z - pts[s].z);
+          if (segHitsPlazaOrStation(pts[s], pts[s + 1])) trimStart = s + 1;
+        }
+        if (trimStart > 0) pts.splice(0, trimStart);
+      }
+      if (hwy.to && pts.length >= 2) {
+        let trimEnd = 0;
+        let acc = 0;
+        for (let s = 0; s < Math.min(pts.length - 2, 10) && acc < 620; s++) {
+          const idxA = pts.length - 1 - s;
+          acc += Math.hypot(pts[idxA].x - pts[idxA - 1].x, pts[idxA].z - pts[idxA - 1].z);
+          if (segHitsPlazaOrStation(pts[idxA], pts[idxA - 1])) trimEnd = s + 1;
+        }
+        if (trimEnd > 0) pts.splice(pts.length - trimEnd, trimEnd);
+      }
+      if (pts.length < 2) continue;
+
+      for (const isStart of [true, false]) {
+        if ((isStart && hwy.keepEnd0) || (!isStart && hwy.keepEnd1)) continue;
+        const epPt = isStart ? pts[0] : pts[pts.length - 1];
+        const adjHwyPt = isStart ? pts[1] : pts[pts.length - 2];
+        activeHwyCtx = { hi, k0: 0, k1: pts.length - 1 };
+        let stId = isStart ? hwy.from : hwy.to;
+        if (!stId) {
+          let onOtherHwy = false;
+          for (let ohi = 0; ohi < highways.length && !onOtherHwy; ohi++) {
+            if (ohi === hi) continue;
+            const opts = highways[ohi].points || [];
+            for (let oi = 0; oi < opts.length; oi++) {
+              if (Math.hypot(opts[oi].x - epPt.x, opts[oi].z - epPt.z) <= 4.0) {
+                onOtherHwy = true;
+                break;
+              }
+            }
+          }
+          if (onOtherHwy) continue;
+        }
+        let bestD = Infinity;
+        for (let ni = 0; ni < allTodNodes.length; ni++) {
+          const candSt = allTodNodes[ni];
+          const d = Math.hypot(candSt.x - epPt.x, candSt.z - epPt.z);
+          if (d < bestD) { bestD = d; if (d < 950) stId = candSt.id; }
+        }
+        if (!stId) continue;
+        const stNd = nodeById.get(stId);
+        let connected = false;
+
+        // 1. If the highway already sits right on an active arterial node/edge with a safe continuation angle, snap directly!
+        const alreadyNear = roadGraph.findNearestNode(epPt.x, epPt.z, 11.0);
+        if (alreadyNear && alreadyNear.adj.size >= 1 && isNodeSnapAngleSafe(alreadyNear, adjHwyPt)) {
+          epPt.x = alreadyNear.x;
+          epPt.z = alreadyNear.z;
+          connected = true;
+        }
+
+        // 2. Connect straight inward to station_loop exit portal (stopping at first hit arterial boulevard)
+        if (!connected && stNd && stNd.plazaPoly) {
+          const dx = stNd.x - epPt.x;
+          const dz = stNd.z - epPt.z;
+          const dl = Math.hypot(dx, dz) || 1;
+          const exitPt = rayExitOnConvexPlaza(stNd.x, stNd.z, -dx / dl, -dz / dl, stNd.plazaPoly);
+          const edgeStartIdx = roadGraph.edges.length;
+          const res = roadGraph.addSegment(epPt.x, epPt.z, exitPt.x, exitPt.z, {
+            isArterial: true,
+            kind: 'highway_spur',
+            stationId: stNd.id,
+            stopAtFirstHit: true,
+            snapEndRadiusM: 18.0,
+            allowLateralSnap: true,
+            minLenM: 8.0,
+            isSubSegAllowed: canHwySpur
+          });
+          const endNd = res.endNodeId != null ? roadGraph.nodes[res.endNodeId] : null;
+          if (res.added && endNd && endNd.adj.size >= 2 && isSpurEndAngleSafe(edgeStartIdx, endNd)) {
+            const startNd = roadGraph.findNearestNode(epPt.x, epPt.z, 9.0);
+            if (startNd) {
+              epPt.x = startNd.x;
+              epPt.z = startNd.z;
+            }
+            connected = true;
+          } else if (res.added) {
+            for (let ei = edgeStartIdx; ei < roadGraph.edges.length; ei++) roadGraph.deactivateEdge(ei);
+          }
+        }
+
+        // 3. Fallback A: If the highway already crossed an active city arterial edge within 480m, trim tail cleanly back to that crossing!
+        if (!connected) {
+          let accM = 0;
+          const maxSteps = Math.min(pts.length - 1, 16);
+          for (let step = 0; step < maxSteps && accM < 480; step++) {
+            const iA = isStart ? step : pts.length - 1 - step;
+            const iB = isStart ? step + 1 : pts.length - 2 - step;
+            const pA = pts[iA], pB = pts[iB];
+            accM += Math.hypot(pB.x - pA.x, pB.z - pA.z);
+            const nearEdges = roadGraph.queryActiveEdgesInBox(
+              Math.min(pA.x, pB.x), Math.min(pA.z, pB.z),
+              Math.max(pA.x, pB.x), Math.max(pA.z, pB.z), 10
+            );
+            let bestT = Infinity;
+            let bestHit = null;
+            for (let k = 0; k < nearEdges.length; k++) {
+              const e = nearEdges[k];
+              const na = roadGraph.nodes[e.u], nb = roadGraph.nodes[e.v];
+              const hit = segIntersect(pA.x, pA.z, pB.x, pB.z, na.x, na.z, nb.x, nb.z);
+              if (hit && hit.t < bestT) {
+                bestT = hit.t;
+                bestHit = { x: hit.x, z: hit.z, edgeId: e.id };
+              }
+            }
+            if (bestHit) {
+              const splitNid = roadGraph.splitEdgeAt(bestHit.edgeId, bestHit.x, bestHit.z);
+              const splitNd = roadGraph.nodes[splitNid];
+              const newEp = { x: splitNd.x, z: splitNd.z, y: pA.y, isBridge: false };
+              if (isStart) pts.splice(0, step + 1, newEp);
+              else pts.splice(pts.length - 1 - step, step + 1, newEp);
+              connected = true;
+              break;
+            }
+          }
+        }
+
+        // 4. Fallback B: Connect to nearest valid arterial node within 280m
+        if (!connected) {
+          const nearEdges = roadGraph.queryActiveEdgesInBox(epPt.x - 280, epPt.z - 280, epPt.x + 280, epPt.z + 280, 12);
+          const candNodes = [];
+          const seenN = new Set();
+          for (let k = 0; k < nearEdges.length; k++) {
+            for (const nid of [nearEdges[k].u, nearEdges[k].v]) {
+              if (seenN.has(nid)) continue;
+              seenN.add(nid);
+              const cnd = roadGraph.nodes[nid];
+              const d = Math.hypot(cnd.x - epPt.x, cnd.z - epPt.z);
+              if (d >= 8.0 && d <= 280.0) candNodes.push({ x: cnd.x, z: cnd.z, d });
+            }
+          }
+          candNodes.sort((a, b) => a.d - b.d);
+          for (let ci = 0; ci < Math.min(16, candNodes.length); ci++) {
+            const cn = candNodes[ci];
+            const edgeStartIdx = roadGraph.edges.length;
+            const res = roadGraph.addSegment(epPt.x, epPt.z, cn.x, cn.z, {
+              isArterial: true,
+              kind: 'highway_spur',
+              stationId: stId,
+              stopAtFirstHit: true,
+              snapEndRadiusM: 12.0,
+              allowLateralSnap: true,
+              minLenM: 8.0,
+              isSubSegAllowed: canHwySpur
+            });
+            const endNd = res.endNodeId != null ? roadGraph.nodes[res.endNodeId] : null;
+            if (res.added && endNd && endNd.adj.size >= 2 && isSpurEndAngleSafe(edgeStartIdx, endNd)) {
+              const startNd = roadGraph.findNearestNode(epPt.x, epPt.z, 9.0);
+              if (startNd) {
+                epPt.x = startNd.x;
+                epPt.z = startNd.z;
+              }
+              connected = true;
+              break;
+            } else if (res.added) {
+              for (let ei = edgeStartIdx; ei < roadGraph.edges.length; ei++) roadGraph.deactivateEdge(ei);
+            }
+          }
+        }
+
+        // 5. Final Retreat-and-Connect Guarantee: walk back along the highway up to 2400m until a vertex connects cleanly
+        //    onto a nearby arterial node (so an endpoint boxed in by coastal water/cliffs NEVER remains a downtown dead-end!)
+        if (!connected && pts.length >= 3) {
+          let accBack = 0;
+          const maxRetreat = Math.min(pts.length - 2, 12);
+          for (let rStep = 1; rStep <= maxRetreat && accBack < 2400 && !connected; rStep++) {
+            const idxCand = isStart ? rStep : pts.length - 1 - rStep;
+            const prevIdx = isStart ? rStep - 1 : pts.length - rStep;
+            const nextRetainedIdx = isStart ? idxCand + 1 : idxCand - 1;
+            activeHwyCtx = isStart
+              ? { hi, k0: idxCand, k1: pts.length - 1 }
+              : { hi, k0: 0, k1: idxCand };
+            accBack += Math.hypot(pts[idxCand].x - pts[prevIdx].x, pts[idxCand].z - pts[prevIdx].z);
+            const rp = pts[idxCand];
+            if (rp.isBridge) continue;
+            const nearEdges = roadGraph.queryActiveEdgesInBox(rp.x - 340, rp.z - 340, rp.x + 340, rp.z + 340, 12);
+            const cands = [];
+            const seenN = new Set();
+            for (let k = 0; k < nearEdges.length; k++) {
+              for (const nid of [nearEdges[k].u, nearEdges[k].v]) {
+                if (seenN.has(nid)) continue;
+                seenN.add(nid);
+                const cnd = roadGraph.nodes[nid];
+                const d = Math.hypot(cnd.x - rp.x, cnd.z - rp.z);
+                if (d <= 340) cands.push({ id: nid, nd: cnd, x: cnd.x, z: cnd.z, d });
+              }
+            }
+            cands.sort((a, b) => a.d - b.d);
+            for (let ci = 0; ci < Math.min(14, cands.length); ci++) {
+              const cn = cands[ci];
+              if (cn.d < 10.0) {
+                if (!isNodeSnapAngleSafe(cn.nd, pts[nextRetainedIdx])) continue;
+                const newEp = { x: cn.x, z: cn.z, y: rp.y, isBridge: false };
+                if (isStart) pts.splice(0, rStep + 1, newEp);
+                else pts.splice(pts.length - 1 - rStep, rStep + 1, newEp);
+                connected = true;
+                break;
+              }
+              const edgeStartIdx = roadGraph.edges.length;
+              const res = roadGraph.addSegment(rp.x, rp.z, cn.x, cn.z, {
+                isArterial: true,
+                kind: 'highway_spur',
+                stationId: stId,
+                stopAtFirstHit: true,
+                snapEndRadiusM: 14.0,
+                allowLateralSnap: true,
+                minLenM: 8.0,
+                isSubSegAllowed: canHwySpur
+              });
+              const endNd = res.endNodeId != null ? roadGraph.nodes[res.endNodeId] : null;
+              if (res.added && endNd && endNd.adj.size >= 2 && isSpurEndAngleSafe(edgeStartIdx, endNd)) {
+                const startNd = roadGraph.findNearestNode(rp.x, rp.z, 9.0);
+                const newEp = { x: startNd ? startNd.x : rp.x, z: startNd ? startNd.z : rp.z, y: rp.y, isBridge: false };
+                if (isStart) pts.splice(0, rStep + 1, newEp);
+                else pts.splice(pts.length - 1 - rStep, rStep + 1, newEp);
+                connected = true;
+                break;
+              } else if (res.added) {
+                for (let ei = edgeStartIdx; ei < roadGraph.edges.length; ei++) roadGraph.deactivateEdge(ei);
+              }
+            }
+          }
+        }
+        activeHwyCtx = null;
+      }
+    }
+    rebuildHwySpatialIndex();
 
     // Promote all surviving macro skeleton bridges/connectors to arterial so 100% of the macro skeleton renders globally
     // (Note: NO roadGraph.filletSharpBends here — `roadNetworkMesh.js` renders exact smooth concentric circular
@@ -3231,7 +3585,7 @@ export class UrbanWorldGenerator {
               const mx = (x0 + x1) * 0.5;
               const mz = (z0 + z1) * 0.5;
               if (mx < minX - haloM || mx > maxX + haloM || mz < minZ - haloM || mz > maxZ + haloM) continue;
-              if (!belongsToDistrict(nd, mx, mz)) continue;
+              if (!belongsToDistrict(nd, mx, mz) || !belongsToDistrict(nd, x0, z0) || !belongsToDistrict(nd, x1, z1)) continue;
               localGraph.addSegment(x0, z0, x1, z1, {
                 isArterial: false,
                 kind: 'local_block',
@@ -3265,7 +3619,7 @@ export class UrbanWorldGenerator {
               const mx = (x0 + x1) * 0.5;
               const mz = (z0 + z1) * 0.5;
               if (mx < minX - haloM || mx > maxX + haloM || mz < minZ - haloM || mz > maxZ + haloM) continue;
-              if (!belongsToDistrict(nd, mx, mz)) continue;
+              if (!belongsToDistrict(nd, mx, mz) || !belongsToDistrict(nd, x0, z0) || !belongsToDistrict(nd, x1, z1)) continue;
               localGraph.addSegment(x0, z0, x1, z1, {
                 isArterial: false,
                 kind: 'local_cross',
@@ -3330,8 +3684,13 @@ export class UrbanWorldGenerator {
       }
 
       const canLocalBridge = (ax, az, bx, bz) => isValidDistrictSeg(ax, az, bx, bz, false, 240);
-      localGraph.stitchDeadEnds(28, canLocalBridge);
-      localGraph.pruneDanglingStubs(58, 2);
+      localGraph.stitchDeadEnds(74, canLocalBridge, { allowOrthogonal: true });
+      localGraph.stitchDeadEnds(74, canLocalBridge, { allowOrthogonal: true });
+      localGraph.pruneDanglingStubs(
+        148,
+        7,
+        (leafNd) => leafNd.x < minX - 80 || leafNd.x > maxX + 80 || leafNd.z < minZ - 80 || leafNd.z > maxZ + 80
+      );
 
       // Extract local streets, then run SSOT `planarizeRoadSegments` across [nearAvenues + groundHighways + haloLocalStreets]
       // so building OBB placement checks 100% the EXACT finalized 3D road segments, bellmouths, and circular bends!
@@ -3375,14 +3734,17 @@ export class UrbanWorldGenerator {
         const h = allHwySegs[idx];
         if (h.isBridge) continue;
         if (h.maxX < minX - haloM || h.minX > maxX + haloM || h.maxZ < minZ - haloM || h.minZ > maxZ + haloM) continue;
-        combinedForPlanar.push({ x0: h.x0, z0: h.z0, x1: h.x1, z1: h.z1, tier: 3.0 });
+        combinedForPlanar.push({
+          x0: h.x0, z0: h.z0, x1: h.x1, z1: h.z1, tier: 3.0,
+          keepEnd0: Boolean(h.keepEnd0), keepEnd1: Boolean(h.keepEnd1)
+        });
       }
       for (let i = 0; i < haloLocalStreets.length; i++) {
         const ls = haloLocalStreets[i];
         combinedForPlanar.push({ x0: ls.x0, z0: ls.z0, x1: ls.x1, z1: ls.z1, tier: 1.0 });
       }
 
-      const planar = planarizeRoadSegments(combinedForPlanar);
+      const planar = planarizeRoadSegments(combinedForPlanar, { minX, minZ, maxX, maxZ });
       const pNodes = planar.nodes;
       const pEdges = planar.edges;
       const allChunkRoads = [];
@@ -4653,19 +5015,22 @@ export class UrbanWorldGenerator {
 
     const closestOnExistingHighways = (px, pz, existing) => {
       let best = null;
-      let bestD2 = 54.0 * 54.0;
+      let bestD2 = 52.0 * 52.0;
       for (let hi = 0; hi < existing.length; hi++) {
         const pts = existing[hi].points;
-        for (let i = 0; i < pts.length; i++) {
+        if (!pts || pts.length < 4) continue;
+        for (let i = 1; i < pts.length - 1; i++) {
           const p = pts[i];
+          if (p.isBridge) continue;
           const d2 = (px - p.x) * (px - p.x) + (pz - p.z) * (pz - p.z);
           if (d2 <= bestD2) {
             bestD2 = d2;
             best = p;
           }
         }
-        for (let i = 0; i < pts.length - 1; i++) {
+        for (let i = 1; i < pts.length - 2; i++) {
           const a = pts[i], b = pts[i + 1];
+          if (a.isBridge || b.isBridge) continue;
           const d2 = pointToSegDistSq(px, pz, a.x, a.z, b.x, b.z);
           if (d2 <= bestD2) {
             bestD2 = d2;
@@ -4698,47 +5063,48 @@ export class UrbanWorldGenerator {
       decimated.push(rawPts[rawPts.length - 1]);
       if (decimated.length < 2) continue;
 
-      // Trim shared prefix/suffix trunks that ride within 26m of an already-built highway -> clean Y/T highway interchange!
-      let iStart = 0;
-      let startSnap = null;
-      while (iStart < decimated.length - 1) {
-        const hit = closestOnExistingHighways(decimated[iStart].x, decimated[iStart].z, highways);
-        if (!hit) break;
-        startSnap = hit;
-        iStart++;
-      }
-      let iEnd = decimated.length - 1;
-      let endSnap = null;
-      while (iEnd > iStart) {
-        const hit = closestOnExistingHighways(decimated[iEnd].x, decimated[iEnd].z, highways);
-        if (!hit) break;
-        endSnap = hit;
-        iEnd--;
-      }
+      // Partition ALL non-overlapping free runs across the entire route (not just prefix/suffix!),
+      // so two highways NEVER ride side-by-side through a shared middle mountain pass or coastal strait!
+      const hits = decimated.map(p => closestOnExistingHighways(p.x, p.z, highways));
+      let idx = 0;
+      while (idx < decimated.length) {
+        while (idx < decimated.length && hits[idx] !== null) idx++;
+        if (idx >= decimated.length) break;
+        const runStart = idx;
+        while (idx < decimated.length && hits[idx] === null) idx++;
+        const runEnd = idx - 1;
 
-      const pts = [];
-      if (startSnap) pts.push({ ...startSnap });
-      for (let i = iStart; i <= iEnd; i++) {
-        const cur = decimated[i];
-        if (pts.length > 0 && Math.hypot(cur.x - pts[pts.length - 1].x, cur.z - pts[pts.length - 1].z) < 12.0) continue;
-        pts.push(cur);
-      }
-      if (endSnap) {
-        if (pts.length > 0 && Math.hypot(endSnap.x - pts[pts.length - 1].x, endSnap.z - pts[pts.length - 1].z) < 12.0) {
-          pts[pts.length - 1] = { ...endSnap };
-        } else {
-          pts.push({ ...endSnap });
+        const startSnap = runStart > 0 ? hits[runStart - 1] : null;
+        const endSnap = runEnd < decimated.length - 1 ? hits[runEnd + 1] : null;
+        const pts = [];
+        if (startSnap) pts.push({ ...startSnap });
+        for (let i = runStart; i <= runEnd; i++) {
+          const cur = decimated[i];
+          if (pts.length > 0 && Math.hypot(cur.x - pts[pts.length - 1].x, cur.z - pts[pts.length - 1].z) < 12.0) continue;
+          pts.push(cur);
         }
-      }
+        if (endSnap) {
+          if (pts.length > 0 && Math.hypot(endSnap.x - pts[pts.length - 1].x, endSnap.z - pts[pts.length - 1].z) < 12.0) {
+            pts[pts.length - 1] = { ...endSnap };
+          } else {
+            pts.push({ ...endSnap });
+          }
+        }
 
-      if (pts.length >= 2) {
-        highways.push({
-          from: startSnap ? null : stA.id,
-          to: endSnap ? null : stB.id,
-          points: pts
-        });
+        let runLenM = 0;
         for (let i = 0; i < pts.length - 1; i++) {
-          markGlobalSeg(pts[i].x, pts[i].z, pts[i + 1].x, pts[i + 1].z, 16, 2);
+          runLenM += Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].z - pts[i].z);
+        }
+        const isTerminalRun = runStart === 0 || runEnd === decimated.length - 1;
+        if (pts.length >= 2 && (isTerminalRun || runLenM >= 140)) {
+          highways.push({
+            from: startSnap ? null : stA.id,
+            to: endSnap ? null : stB.id,
+            points: pts
+          });
+          for (let i = 0; i < pts.length - 1; i++) {
+            markGlobalSeg(pts[i].x, pts[i].z, pts[i + 1].x, pts[i + 1].z, 16, 2);
+          }
         }
       }
     }

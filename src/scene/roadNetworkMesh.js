@@ -88,12 +88,17 @@ function segProperIntersection(ax, az, bx, bz, cx, cz, dx, dz) {
  * short jogs next to intersections/bends, resolves non-incident corridor overlaps, and
  * guarantees 0 unsplit crossings.
  */
-export function planarizeRoadSegments(rawSegments) {
+export function planarizeRoadSegments(rawSegments, clipBox = null) {
   let work = [];
+  let domainMinX = Infinity, domainMaxX = -Infinity, domainMinZ = Infinity, domainMaxZ = -Infinity;
   for (let i = 0; i < rawSegments.length; i++) {
     const s = rawSegments[i];
     const len = Math.hypot(s.x1 - s.x0, s.z1 - s.z0);
     if (len < 1.0) continue;
+    if (s.x0 < domainMinX) domainMinX = s.x0; if (s.x1 < domainMinX) domainMinX = s.x1;
+    if (s.x0 > domainMaxX) domainMaxX = s.x0; if (s.x1 > domainMaxX) domainMaxX = s.x1;
+    if (s.z0 < domainMinZ) domainMinZ = s.z0; if (s.z1 < domainMinZ) domainMinZ = s.z1;
+    if (s.z0 > domainMaxZ) domainMaxZ = s.z0; if (s.z1 > domainMaxZ) domainMaxZ = s.z1;
     const tier = s.tier ?? (s.isHighway ? 3 : s.isArterial ? 2 : 1);
     const wSpec = tierHalfWidthsM(tier);
     work.push({
@@ -102,7 +107,9 @@ export function planarizeRoadSegments(rawSegments) {
       x1: s.x1,
       z1: s.z1,
       tier: wSpec.tier,
-      totalHalfW: wSpec.total
+      totalHalfW: wSpec.total,
+      keepEnd0: Boolean(s.keepEnd0),
+      keepEnd1: Boolean(s.keepEnd1)
     });
   }
   if (work.length === 0) return { nodes: [], edges: [], edgeEndArm: new Map() };
@@ -294,7 +301,7 @@ export function planarizeRoadSegments(rawSegments) {
       }
       if (bestId >= 0) return bestId;
       const id = nodes.length;
-      nodes.push({ id, x, z, arms: [], active: true });
+      nodes.push({ id, x, z, arms: [], active: true, keepLeaf: false });
       const key = pack(cx, cz);
       let bkt = nodeBuckets.get(key);
       if (!bkt) {
@@ -347,12 +354,15 @@ export function planarizeRoadSegments(rawSegments) {
       s.splits.sort((a, b) => a - b);
       let prevT = 0;
       let prevNode = getOrCreateNode(s.x0, s.z0);
+      if (s.keepEnd0) nodes[prevNode].keepLeaf = true;
       for (let k = 1; k < s.splits.length; k++) {
-        const t = k === s.splits.length - 1 ? 1.0 : s.splits[k];
-        if (t - prevT < 1e-4 && k < s.splits.length - 1) continue;
+        const isLast = k === s.splits.length - 1;
+        const t = isLast ? 1.0 : s.splits[k];
+        if (t - prevT < 1e-4 && !isLast) continue;
         const px = s.x0 + (s.x1 - s.x0) * t;
         const pz = s.z0 + (s.z1 - s.z0) * t;
         const curNode = getOrCreateNode(px, pz);
+        if (isLast && s.keepEnd1) nodes[curNode].keepLeaf = true;
         if (curNode !== prevNode) {
           addEdge(prevNode, curNode, s.tier);
           prevNode = curNode;
@@ -485,7 +495,9 @@ export function planarizeRoadSegments(rawSegments) {
       x1: nv.x,
       z1: nv.z,
       tier: e.tier,
-      totalHalfW: e.totalHalfW
+      totalHalfW: e.totalHalfW,
+      keepEnd0: Boolean(nu.keepLeaf),
+      keepEnd1: Boolean(nv.keepLeaf)
     });
   }
   snapEndpointsToInteriors(postSegs, 1.4);
@@ -606,17 +618,60 @@ export function planarizeRoadSegments(rawSegments) {
     }
     if (droppedNonIncident) {
       rebuildAdjacency();
+    }
+  }
+
+  // Cascading interior dead-end stub & short floating fragment cleanup so Pass 3/4 edge drops
+  // NEVER leave dangling downtown dead-end stubs or 1..N-edge floating road islands!
+  const pruneInteriorDanglingChains = (maxChainM = 1250.0, maxPasses = 32) => {
+    const bMinX = clipBox ? clipBox.minX - 115 : domainMinX + 95;
+    const bMaxX = clipBox ? clipBox.maxX + 115 : domainMaxX - 95;
+    const bMinZ = clipBox ? clipBox.minZ - 115 : domainMinZ + 95;
+    const bMaxZ = clipBox ? clipBox.maxZ + 115 : domainMaxZ - 95;
+    const isDomainBorderNode = nd =>
+      nd.x < bMinX || nd.x > bMaxX || nd.z < bMinZ || nd.z > bMaxZ;
+    let anyPruned = false;
+    for (let pass = 0; pass < maxPasses; pass++) {
+      let passChanged = false;
       for (let i = 0; i < edges.length; i++) {
         const e = edges[i];
         if (!e.active) continue;
         const nu = nodes[e.u], nv = nodes[e.v];
-        if (((nu.arms.length === 1 && nv.arms.length >= 2) || (nv.arms.length === 1 && nu.arms.length >= 2)) && e.len < 18.0) {
+        const u1 = nu.arms.length === 1 && !nu.keepLeaf && !isDomainBorderNode(nu);
+        const v1 = nv.arms.length === 1 && !nv.keepLeaf && !isDomainBorderNode(nv);
+        if (!u1 && !v1) continue;
+        const leaf = u1 ? nu : nv;
+        let chainLen = 0;
+        let cur = leaf;
+        let prevEi = -1;
+        let steps = 0;
+        const effChainLim = Math.max(maxChainM, 1250.0);
+        const maxIslandM = Math.max(1350.0, effChainLim + 100.0);
+        while (steps < 64) {
+          if (steps > 0 && cur.arms.length !== 2) break;
+          const nextEi = cur.arms.find(ei => ei !== prevEi && edges[ei].active);
+          if (nextEi === undefined) break;
+          const ne = edges[nextEi];
+          chainLen += ne.len;
+          prevEi = nextEi;
+          cur = nodes[ne.u === cur.id ? ne.v : ne.u];
+          steps++;
+          if (chainLen > maxIslandM) break;
+        }
+        const isAttachedStub = cur.arms.length >= 3 && chainLen <= effChainLim;
+        const isIsolatedIsland = cur.arms.length === 1 && !isDomainBorderNode(cur) && chainLen <= maxIslandM;
+        if (isAttachedStub || isIsolatedIsland) {
           e.active = false;
+          passChanged = true;
+          anyPruned = true;
         }
       }
+      if (!passChanged) break;
       rebuildAdjacency();
     }
-  }
+    return anyPruned;
+  };
+  pruneInteriorDanglingChains(1250.0, 32);
 
   const edgeEndArm = new Map();
   const setupNodeArmsAndTrimBudgets = () => {
@@ -779,7 +834,7 @@ export function planarizeRoadSegments(rawSegments) {
       const nu = nodes[e.u], nv = nodes[e.v];
       const degU = nu.arms.length, degV = nv.arms.length;
 
-      if (((degU === 1 && degV >= 2) || (degV === 1 && degU >= 2)) && e.len < armU.minMiterTrim + armV.minMiterTrim + 2.2) {
+      if (((degU === 1 && degV >= 2) || (degV === 1 && nu.arms.length >= 2)) && e.len < armU.minMiterTrim + armV.minMiterTrim + 2.2) {
         e.active = false;
         nu.arms = nu.arms.filter(ei => ei !== i);
         nv.arms = nv.arms.filter(ei => ei !== i);
@@ -787,9 +842,10 @@ export function planarizeRoadSegments(rawSegments) {
         continue;
       }
 
-      if (e.len < armU.minMiterTrim + armV.minMiterTrim - 0.12) {
-        const nbrU = new Set(nu.arms.map(ei => (edges[ei].u === e.u ? edges[ei].v : edges[ei].u)));
-        const hasCommon = nv.arms.some(ei => ei !== i && nbrU.has(edges[ei].u === e.v ? edges[ei].v : edges[ei].u));
+      const minTrimSum = armU.minMiterTrim + armV.minMiterTrim;
+      const nbrU = new Set(nu.arms.map(ei => (edges[ei].u === e.u ? edges[ei].v : edges[ei].u)));
+      const hasCommon = nv.arms.some(ei => ei !== i && nbrU.has(edges[ei].u === e.v ? edges[ei].v : edges[ei].u));
+      if (e.len < minTrimSum + (hasCommon ? 0.65 : -0.12)) {
         if (hasCommon && degU >= 3 && degV >= 3) {
           e.active = false;
           nu.arms = nu.arms.filter(ei => ei !== i);
@@ -797,7 +853,7 @@ export function planarizeRoadSegments(rawSegments) {
           modified = true;
           continue;
         }
-        if (degU >= 2 && degV >= 2 && (degU === 2 || degV === 2)) {
+        if (degU >= 2 && degV >= 2 && (degU === 2 || degV === 2) && (hasCommon || e.len < 15.0)) {
           const keep = degV > degU ? nv : nu;
           const drop = keep === nu ? nv : nu;
           if (degU === 2 && degV === 2) {
@@ -841,6 +897,9 @@ export function planarizeRoadSegments(rawSegments) {
       }
     }
     if (!modified) break;
+    setupNodeArmsAndTrimBudgets();
+  }
+  if (pruneInteriorDanglingChains(1250.0, 20)) {
     setupNodeArmsAndTrimBudgets();
   }
 
@@ -907,7 +966,7 @@ export function buildUnifiedPlanarRoadGeometries({
   evalRoadYFn,
   isCutOutFn = null
 }) {
-  const { nodes, edges, edgeEndArm } = planarizeRoadSegments(segments);
+  const { nodes, edges, edgeEndArm } = planarizeRoadSegments(segments, clipBox);
   const sidewalkAcc = new MeshAccum();
   const arterialAcc = new MeshAccum();
   const localAcc = new MeshAccum();

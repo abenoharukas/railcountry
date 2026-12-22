@@ -6,6 +6,7 @@ import { TrainSimulator } from '../src/core/trains.js';
 import { UrbanWorldGenerator } from '../src/core/urban.js';
 import { buildUnifiedPlanarRoadGeometries } from '../src/scene/roadNetworkMesh.js';
 import { buildMultiTrackStationComplexGeometry } from '../src/scene/archGeometries.js';
+import { TrackDetailChunkSystem } from '../src/scene/trackDetails.js';
 
 const CASES = [
   { seed: 202618, policy: 'auto', preset: 'bay_mountain' },
@@ -337,13 +338,15 @@ function runAuditCase(cfg) {
     }
   }
 
-  // Collect ground highway segments (matching RailwayScene: skip water/elevated bridge spans)
+  // Collect ground highway segments (matching RailwayScene: skip water/elevated bridge spans, tag bridge abutments)
   const hwyGroundSegs = [];
   for (const hwy of (urbanData.highways || [])) {
     const pts = hwy.points || [];
     for (let i = 0; i < pts.length - 1; i++) {
       if (pts[i].isBridge && pts[i + 1].isBridge) continue;
-      hwyGroundSegs.push({ x0: pts[i].x, z0: pts[i].z, x1: pts[i + 1].x, z1: pts[i + 1].z, tier: 3.0 });
+      const keepEnd0 = i > 0 && Boolean(pts[i - 1].isBridge && pts[i].isBridge);
+      const keepEnd1 = i + 2 < pts.length && Boolean(pts[i + 1].isBridge && pts[i + 2].isBridge);
+      hwyGroundSegs.push({ x0: pts[i].x, z0: pts[i].z, x1: pts[i + 1].x, z1: pts[i + 1].z, tier: 3.0, keepEnd0, keepEnd1 });
     }
   }
 
@@ -709,6 +712,82 @@ function runAuditCase(cfg) {
     if (bldgOnRoadCount > 0) {
       failures.push(`[BLDG_ON_ROAD] chunk(${cx},${cz}) near ${hSt.name}: ${bldgOnRoadCount} buildings encroaching on roads @ ${sampleBldgRoad}`);
     }
+
+    // Check 19: Verify ZERO city-center / station-area dead-end roads across ALL road tiers (`tier = 1, 2, 3`, `deg === 1` within 280m of any station or tram stop)
+    const allStopsForDeadEnd = [...stations, ...(urbanRailData.wardStations || [])];
+    let stationDeadEnds = 0;
+    let sampleDeadEnd = '';
+    for (const nd of gNodes) {
+      if (!nd.active || nd.keepLeaf || nd.arms.length !== 1) continue;
+      if (nd.x < minXM + 140 || nd.x > maxXM - 140 || nd.z < minZM + 140 || nd.z > maxZM - 140) continue;
+      const onlyE = built.graph.edges[nd.arms[0]];
+      if (!onlyE || !onlyE.active) continue;
+      for (let si = 0; si < allStopsForDeadEnd.length; si++) {
+        const st = allStopsForDeadEnd[si];
+        const dSt = Math.hypot(nd.x - st.x, nd.z - st.z);
+        if (dSt < 280) {
+          stationDeadEnds++;
+          if (!sampleDeadEnd) {
+            sampleDeadEnd = `${st.name} (d=${dSt.toFixed(0)}m) @ (${nd.x.toFixed(1)},${nd.z.toFixed(1)}) tier=${onlyE.tier}`;
+          }
+          break;
+        }
+      }
+    }
+    // Also audit a multi-chunk ±950m hub-centered window whenever hSt sits within 500m of a 5000m chunk border!
+    if (
+      hSt.x - minXM < 500 || maxXM - hSt.x < 500 ||
+      hSt.z - minZM < 500 || maxZM - hSt.z < 500
+    ) {
+      const wMinX = hSt.x - 950, wMaxX = hSt.x + 950, wMinZ = hSt.z - 950, wMaxZ = hSt.z + 950;
+      const multiSegs = [];
+      for (const av of (urbanData.avenues || [])) {
+        if (Math.max(av.x0, av.x1) < wMinX - 200 || Math.min(av.x0, av.x1) > wMaxX + 200 ||
+            Math.max(av.z0, av.z1) < wMinZ - 200 || Math.min(av.z0, av.z1) > wMaxZ + 200) continue;
+        multiSegs.push({ x0: av.x0, z0: av.z0, x1: av.x1, z1: av.z1, tier: 2.0 });
+      }
+      for (const hw of hwyGroundSegs) {
+        if (Math.max(hw.x0, hw.x1) < wMinX - 200 || Math.min(hw.x0, hw.x1) > wMaxX + 200 ||
+            Math.max(hw.z0, hw.z1) < wMinZ - 200 || Math.min(hw.z0, hw.z1) > wMaxZ + 200) continue;
+        multiSegs.push(hw);
+      }
+      for (let mcx = Math.floor((wMinX - 200) / CHUNK_M); mcx <= Math.floor((wMaxX + 200) / CHUNK_M); mcx++) {
+        for (let mcz = Math.floor((wMinZ - 200) / CHUNK_M); mcz <= Math.floor((wMaxZ + 200) / CHUNK_M); mcz++) {
+          const mrs = urbanData.ensureChunkRoads(mcx, mcz, CHUNK_M);
+          for (const ls of (mrs.localStreets || [])) {
+            if (Math.max(ls.x0, ls.x1) < wMinX - 200 || Math.min(ls.x0, ls.x1) > wMaxX + 200 ||
+                Math.max(ls.z0, ls.z1) < wMinZ - 200 || Math.min(ls.z0, ls.z1) > wMaxZ + 200) continue;
+            multiSegs.push({ x0: ls.x0, z0: ls.z0, x1: ls.x1, z1: ls.z1, tier: 1.0 });
+          }
+        }
+      }
+      const hubWin = buildUnifiedPlanarRoadGeometries({
+        segments: multiSegs,
+        clipBox: { minX: wMinX, minZ: wMinZ, maxX: wMaxX, maxZ: wMaxZ },
+        worldScale: 0.01,
+        evalRoadYFn: () => 0.1
+      });
+      for (const nd of hubWin.graph.nodes) {
+        if (!nd.active || nd.keepLeaf || nd.arms.length !== 1) continue;
+        if (nd.x < wMinX + 180 || nd.x > wMaxX - 180 || nd.z < wMinZ + 180 || nd.z > wMaxZ - 180) continue;
+        const onlyE = hubWin.graph.edges[nd.arms[0]];
+        if (!onlyE || !onlyE.active) continue;
+        for (let si = 0; si < allStopsForDeadEnd.length; si++) {
+          const st = allStopsForDeadEnd[si];
+          const dSt = Math.hypot(nd.x - st.x, nd.z - st.z);
+          if (dSt < 280) {
+            stationDeadEnds++;
+            if (!sampleDeadEnd) {
+              sampleDeadEnd = `${st.name} (d=${dSt.toFixed(0)}m) @ (${nd.x.toFixed(1)},${nd.z.toFixed(1)}) tier=${onlyE.tier}`;
+            }
+            break;
+          }
+        }
+      }
+    }
+    if (stationDeadEnds > 0) {
+      failures.push(`[STATION_AREA_DEAD_END_ROAD] chunk(${cx},${cz}) near ${hSt.name}: ${stationDeadEnds} dead-end roads near stations (${sampleDeadEnd})`);
+    }
   }
 
   // 11. [RAIL_ROAD_LEVEL_CROSSING] All non-tunnel rails must be elevated viaducts (>= 3.5m above ground) where roads can exist
@@ -851,6 +930,7 @@ function runAuditCase(cfg) {
       const s0 = sts[i], s1 = sts[i + 1];
       if (s0.struct === 'tunnel' && s1.struct === 'tunnel') continue;
       railSegs3D.push({
+        lineId: c.id,
         name: c.name,
         x0: s0.x * WORLD_S, z0: s0.z * WORLD_S, y0: s0.designY * ELEV_S + 0.022,
         x1: s1.x * WORLD_S, z1: s1.z * WORLD_S, y1: s1.designY * ELEV_S + 0.022,
@@ -1137,6 +1217,82 @@ function runAuditCase(cfg) {
   const badTrain = sim.trains.find(t => !/^(特急|急行|普通|貨物|環状|電鉄|海電|都電)\d/.test(t.trainNo));
   if (badTrain) {
     failures.push(`[NON_DENSHA_TRAIN_NAMING] invalid trainNo=${badTrain.trainNo} (${badTrain.cls?.typeName})`);
+  }
+
+  // 20. [FLOATING_CATENARY_POLE] Verify 100% of viaduct catenary poles & signals land on viaduct deck or cantilevered concrete corbels
+  const tdsAudit = new TrackDetailChunkSystem({ worldScale: WORLD_S });
+  tdsAudit.recordAudit = true;
+  tdsAudit.isClearOfTracksFn = (ux, uz, radU, yBot, yTop, skipLineId = null) => {
+    const bkt = railGridU.get(packRU(Math.floor(ux / RCELL_U), Math.floor(uz / RCELL_U)));
+    if (bkt) {
+      for (let bi = 0; bi < bkt.length; bi++) {
+        const s = bkt[bi];
+        if (skipLineId && s.lineId === skipLineId) continue;
+        const vx = s.x1 - s.x0, vz = s.z1 - s.z0;
+        const l2 = vx * vx + vz * vz;
+        const t = l2 > 1e-12 ? Math.max(0, Math.min(1, ((ux - s.x0) * vx + (uz - s.z0) * vz) / l2)) : 0;
+        const dx = ux - (s.x0 + vx * t), dz = uz - (s.z0 + vz * t);
+        const pad = radU + s.hwU;
+        if (dx * dx + dz * dz < pad * pad) {
+          const ry = s.y0 + (s.y1 - s.y0) * t;
+          if (yTop >= ry + 0.0020 && yBot <= ry + 0.0455) return false;
+        }
+      }
+    }
+    return trackQuery.isClearOfRoads(ux, uz, radU, yBot);
+  };
+  for (const l of lines) {
+    const tc = l.trackSpec?.trackCount || 2;
+    const deckW = tc === 4 ? 0.118 : tc === 2 ? 0.068 : 0.044;
+    const lanes = tc === 4 ? [-1.5, -0.5, 0.5, 1.5] : tc === 2 ? [-0.5, 0.5] : [0];
+    for (let si = 1; si < l.stakes.length - 1; si += 3) {
+      const s = l.stakes[si];
+      if (s.struct !== 'bridge') continue;
+      const tl = Math.hypot(s.tx, s.tz) || 1;
+      const tx = s.tx / tl, tz = s.tz / tl;
+      tdsAudit.addCatenarySupport3D({
+        fc: { ux: s.x * WORLD_S, uy: s.designY * ELEV_S, uz: s.z * WORLD_S, tx, tz, nx: -tz, nz: tx, mode: 'slab' },
+        minLane: lanes[0], maxLane: lanes[lanes.length - 1], activeLanes: lanes,
+        physSpacing: 0.046, railYOffset: 0.0221, deckYOffset: 0.0195,
+        deckLeftW: deckW, deckRightW: deckW, lineId: l.id
+      });
+    }
+  }
+  for (const ul of urbanRailData.urbanLines) {
+    const isTram = ul.spec?.code === 'urban_tram';
+    const isCoastal = ul.spec?.code === 'coastal_rail';
+    const physSpacing = isTram ? 0.034 : isCoastal ? 0.042 : 0.040;
+    const lanes = (ul.trackCount || 2) >= 2 ? [-0.5, 0.5] : [0];
+    const deckW = (ul.isLoop || (ul.trackCount || 2) >= 2) ? 0.058 : 0.040;
+    for (let si = 1; si < ul.stakes.length - 1; si += 2) {
+      const s = ul.stakes[si];
+      if (s.struct !== 'bridge') continue;
+      const tl = Math.hypot(s.tx, s.tz) || 1;
+      const tx = s.tx / tl, tz = s.tz / tl;
+      tdsAudit.addCatenarySupport3D({
+        fc: { ux: s.x * WORLD_S, uy: s.designY * ELEV_S, uz: s.z * WORLD_S, tx, tz, nx: -tz, nz: tx, mode: 'slab' },
+        minLane: lanes[0], maxLane: lanes[lanes.length - 1], activeLanes: lanes,
+        physSpacing, railYOffset: 0.0219, deckYOffset: 0.0172,
+        deckLeftW: deckW, deckRightW: deckW, lineId: ul.id, isTram
+      });
+    }
+  }
+  let floatingCatenary = 0;
+  let sampleFloatingCat = '';
+  for (let mi = 0; mi < tdsAudit.auditSupports.length; mi++) {
+    const m = tdsAudit.auditSupports[mi];
+    if (m.mode !== 'slab') continue;
+    const outerOverhang = (Math.abs(m.w) + m.halfW) - (m.deckSideW ?? 0);
+    if ((outerOverhang > 0.0005 && !m.hasCorbel) || m.yBot > m.yDeckTop - 0.002) {
+      floatingCatenary++;
+      if (!sampleFloatingCat) {
+        sampleFloatingCat = `${m.kind}(${m.lineId}) @ (${(m.ux / WORLD_S).toFixed(0)},${(m.uz / WORLD_S).toFixed(0)}) w=${(m.w / WORLD_S).toFixed(2)}m deckW=${((m.deckSideW ?? 0) / WORLD_S).toFixed(2)}m corbel=${m.hasCorbel}`;
+      }
+    }
+  }
+  tdsAudit.clear();
+  if (floatingCatenary > 0) {
+    failures.push(`[FLOATING_CATENARY_POLE] ${floatingCatenary} catenary masts/signals floating outside viaduct deck (${sampleFloatingCat})`);
   }
 
   console.log(`\n=== Case seed=${cfg.seed} policy=${cfg.policy} preset=${cfg.preset}: ${failures.length} issues ===`);

@@ -929,6 +929,8 @@ export class TrackDetailChunkSystem {
     this.worldScale = worldScale;
     this.chunks = new Map();
     this.isClearOfTracksFn = null;
+    this.recordAudit = false;
+    this.auditSupports = [];
 
     // Shared 1-compile materials across all 8x8 km detail chunks
     this.railMaterial = new THREE.MeshStandardMaterial({
@@ -952,6 +954,29 @@ export class TrackDetailChunkSystem {
 
   clear() {
     this.chunks.clear();
+    this.auditSupports.length = 0;
+  }
+
+  _emitViaductCorbelIfNeeded(ch, fc, wInViaductFrame, halfSpanU, deckLeftW, deckRightW, yDeckTop, dHalfU = 0.0046) {
+    if (fc.mode !== 'slab') return false;
+    const sideW = wInViaductFrame < 0 ? deckLeftW : deckRightW;
+    if (!Number.isFinite(sideW)) return false;
+    const outerAbs = Math.abs(wInViaductFrame) + halfSpanU;
+    if (outerAbs <= sideW + 0.0002) return false;
+    const colCorbel = new THREE.Color(0xd2d9e0);
+    const sign = wInViaductFrame < 0 ? -1 : 1;
+    const innerAnchor = sign * Math.max(0.004, sideW - 0.009);
+    const outerTip = wInViaductFrame + sign * (halfSpanU + 0.0028);
+    const w0 = Math.min(innerAnchor, outerTip);
+    const w1 = Math.max(innerAnchor, outerTip);
+    pushLocalBox(
+      ch.infraPos, ch.infraNorm, ch.infraCol,
+      fc.ux, fc.uz, fc.tx, fc.tz, fc.nx, fc.nz,
+      -dHalfU, +dHalfU, w0, w1,
+      yDeckTop - 0.0145, yDeckTop + 0.0004,
+      colCorbel, false
+    );
+    return true;
   }
 
   _getChunk(ux, uy, uz) {
@@ -1003,6 +1028,7 @@ export class TrackDetailChunkSystem {
     const isUrban = Boolean(path.isUrban);
     const isTram = Boolean(path.isTram);
     const electrify = path.electrified !== false;
+    const lineId = path.lineId || null;
     const railYOff = path.railYOffset ?? (isUrban ? 0.0219 : 0.0221);
     const gaugeOff = isTram ? 0.0060 : isUrban ? 0.0069 : 0.00735;
     const railHalfW = isTram ? 0.00072 : 0.00084;
@@ -1093,7 +1119,7 @@ export class TrackDetailChunkSystem {
           const cy1 = y1 + contactH;
           if (
             this.isClearOfTracksFn &&
-            !this.isClearOfTracksFn((x0 + x1) * 0.5, (z0 + z1) * 0.5, 0.004, Math.min(cy0, cy1) - 0.002, Math.max(cy0, cy1) + 0.010)
+            !this.isClearOfTracksFn((x0 + x1) * 0.5, (z0 + z1) * 0.5, 0.004, Math.min(cy0, cy1) - 0.002, Math.max(cy0, cy1) + 0.010, lineId)
           ) {
             continue;
           }
@@ -1133,7 +1159,8 @@ export class TrackDetailChunkSystem {
     laneEnd,
     physSpacing,
     railYOffset = 0.0221,
-    isUrban = false
+    isUrban = false,
+    lineId = null
   }) {
     const spanM = Math.abs(dEnd - dStart);
     if (spanM < 18 || Math.abs(laneEnd - laneStart) < 0.35) return;
@@ -1202,9 +1229,9 @@ export class TrackDetailChunkSystem {
     const mUx = fToe.ux + fToe.nx * motorCenterW;
     const mUz = fToe.uz + fToe.nz * motorCenterW;
     const motorClear = !this.isClearOfTracksFn || (
-      this.isClearOfTracksFn(mUx, mUz, 0.0102, yBase - 0.002, yBase + 0.0065) &&
-      this.isClearOfTracksFn(mUx - fToe.tx * 0.005, mUz - fToe.tz * 0.005, 0.0090, yBase - 0.002, yBase + 0.0065) &&
-      this.isClearOfTracksFn(mUx + fToe.tx * 0.005, mUz + fToe.tz * 0.005, 0.0090, yBase - 0.002, yBase + 0.0065)
+      this.isClearOfTracksFn(mUx, mUz, 0.0102, yBase - 0.002, yBase + 0.0065, lineId) &&
+      this.isClearOfTracksFn(mUx - fToe.tx * 0.005, mUz - fToe.tz * 0.005, 0.0090, yBase - 0.002, yBase + 0.0065, lineId) &&
+      this.isClearOfTracksFn(mUx + fToe.tx * 0.005, mUz + fToe.tz * 0.005, 0.0090, yBase - 0.002, yBase + 0.0065, lineId)
     );
     if (motorClear) {
       pushLocalBox(
@@ -1269,6 +1296,10 @@ export class TrackDetailChunkSystem {
     activeLanes,
     physSpacing,
     railYOffset = 0.0221,
+    deckYOffset = null,
+    deckLeftW = null,
+    deckRightW = null,
+    lineId = null,
     extraMastClearU = 0.0215,
     poleSide = 1,
     isTram = false
@@ -1281,7 +1312,11 @@ export class TrackDetailChunkSystem {
     const colInsulator = new THREE.Color(0xe6ecf2);
 
     const yRail = fc.uy + railYOffset;
-    const yMastBot = fc.mode === 'slab' ? yRail - 0.006 : Math.min(yRail - 0.008, (fc.terrY ?? yRail) - 0.006);
+    const effDeckYOff = deckYOffset ?? (railYOffset <= 0.0220 ? 0.0172 : 0.0195);
+    const yDeckTop = fc.uy + effDeckYOff;
+    const yMastBot = fc.mode === 'slab'
+      ? yDeckTop - 0.010
+      : Math.min(yRail - 0.008, (fc.terrY ?? yRail) - 0.006);
     const contactH = isTram ? 0.0465 : 0.0500;
 
     const isSingleCantilever = Math.abs(maxLane - minLane) < 0.18 && (!activeLanes || activeLanes.length <= 1);
@@ -1289,23 +1324,31 @@ export class TrackDetailChunkSystem {
     if (isSingleCantilever) {
       // === Japanese Single-Track Cantilever Mast (片持ち架線柱) ===
       const laneW = minLane * physSpacing;
-      const baseOff = Math.max(extraMastClearU, isTram ? 0.0195 : 0.0245);
+      const minClearOff = Math.max(extraMastClearU, isTram ? 0.0195 : 0.0245);
       const yMastTop = yRail + (isTram ? 0.055 : 0.066);
       const mastR = isTram ? 0.0014 : 0.0018;
+      const sideOffFor = s => {
+        const sideDeckW = s < 0 ? deckLeftW : deckRightW;
+        if (fc.mode === 'slab' && Number.isFinite(sideDeckW)) {
+          const edgeW = sideDeckW - mastR - 0.0018 - s * laneW;
+          if (edgeW >= minClearOff) return edgeW;
+        }
+        return minClearOff;
+      };
       let chosenSide = poleSide;
-      let wMast = laneW + chosenSide * baseOff;
+      let wMast = laneW + chosenSide * sideOffFor(chosenSide);
       if (this.isClearOfTracksFn) {
         const yArmLo = yRail + contactH - 0.0055;
         const yArmHi = yRail + (isTram ? 0.053 : 0.061);
         const tryPos = (s, extra) => {
-          const wm = laneW + s * (baseOff + extra);
-          if (!this.isClearOfTracksFn(fc.ux + fc.nx * wm, fc.uz + fc.nz * wm, mastR + 0.0042, yMastBot, yMastTop)) {
+          const wm = laneW + s * (sideOffFor(s) + extra);
+          if (!this.isClearOfTracksFn(fc.ux + fc.nx * wm, fc.uz + fc.nz * wm, mastR + 0.0042, yMastBot, yMastTop, lineId)) {
             return null;
           }
           const wt = laneW - s * 0.0045;
           for (const t of [0.25, 0.5, 0.75, 1.0]) {
             const wa = wm + (wt - wm) * t;
-            if (!this.isClearOfTracksFn(fc.ux + fc.nx * wa, fc.uz + fc.nz * wa, 0.0045, yArmLo, yArmHi)) {
+            if (!this.isClearOfTracksFn(fc.ux + fc.nx * wa, fc.uz + fc.nz * wa, 0.0045, yArmLo, yArmHi, lineId)) {
               return null;
             }
           }
@@ -1315,6 +1358,14 @@ export class TrackDetailChunkSystem {
         if (cand === null) return;
         wMast = cand;
         chosenSide = wMast >= laneW ? 1 : -1;
+      }
+
+      const hasCorbel = this._emitViaductCorbelIfNeeded(ch, fc, wMast, mastR, deckLeftW, deckRightW, yDeckTop);
+      if (this.recordAudit) {
+        this.auditSupports.push({
+          kind: 'cantilever', mode: fc.mode, ux: fc.ux, uz: fc.uz, w: wMast, halfW: mastR,
+          deckSideW: wMast < 0 ? deckLeftW : deckRightW, hasCorbel, yBot: yMastBot, yDeckTop, lineId
+        });
       }
 
       // Vertical tapered steel/concrete mast
@@ -1337,15 +1388,21 @@ export class TrackDetailChunkSystem {
       pushStrut3D(ch.infraPos, ch.infraNorm, ch.infraCol, pMsg, pTip, fc.tx, fc.tz, 0.00065, 0.00065, colInsulator);
     } else {
       // === A-Train 9 Multi-Track Open-Web Steel Lattice Portal Gantry (トラス固定ビーム架線柱) ===
+      const mastHalf = 0.0021;
       const clearOff = Math.max(extraMastClearU, isTram ? 0.0195 : 0.0245);
-      const baseWL = minLane * physSpacing - clearOff;
-      const baseWR = maxLane * physSpacing + clearOff;
+      const minGaugeWL = minLane * physSpacing - clearOff;
+      const minGaugeWR = maxLane * physSpacing + clearOff;
+      const baseWL = (fc.mode === 'slab' && Number.isFinite(deckLeftW))
+        ? Math.min(minGaugeWL, -(deckLeftW - mastHalf - 0.0018))
+        : minGaugeWL;
+      const baseWR = (fc.mode === 'slab' && Number.isFinite(deckRightW))
+        ? Math.max(minGaugeWR, +(deckRightW - mastHalf - 0.0018))
+        : minGaugeWR;
       let wL = baseWL;
       let wR = baseWR;
       let yBeamLo = yRail + 0.0578;
       let yBeamHi = yRail + 0.0642;
       let yMastTop = yBeamHi + 0.0032;
-      const mastHalf = 0.0021;
 
       if (this.isClearOfTracksFn) {
         let placed = false;
@@ -1357,7 +1414,7 @@ export class TrackDetailChunkSystem {
           let candWL = null;
           for (let step = 0; step <= 3; step++) {
             const cL = baseWL - step * 0.024;
-            if (this.isClearOfTracksFn(fc.ux + fc.nx * cL, fc.uz + fc.nz * cL, mastHalf + 0.0042, yMastBot, candMastTop)) {
+            if (this.isClearOfTracksFn(fc.ux + fc.nx * cL, fc.uz + fc.nz * cL, mastHalf + 0.0042, yMastBot, candMastTop, lineId)) {
               candWL = cL;
               break;
             }
@@ -1367,7 +1424,7 @@ export class TrackDetailChunkSystem {
           let candWR = null;
           for (let step = 0; step <= 3; step++) {
             const cR = baseWR + step * 0.024;
-            if (this.isClearOfTracksFn(fc.ux + fc.nx * cR, fc.uz + fc.nz * cR, mastHalf + 0.0042, yMastBot, candMastTop)) {
+            if (this.isClearOfTracksFn(fc.ux + fc.nx * cR, fc.uz + fc.nz * cR, mastHalf + 0.0042, yMastBot, candMastTop, lineId)) {
               candWR = cR;
               break;
             }
@@ -1379,7 +1436,7 @@ export class TrackDetailChunkSystem {
           let beamClear = true;
           for (let bs = 0; bs <= beamSamples; bs++) {
             const wb = candWL + ((candWR - candWL) * bs) / beamSamples;
-            if (!this.isClearOfTracksFn(fc.ux + fc.nx * wb, fc.uz + fc.nz * wb, 0.0075, candBeamLo - 0.011, candBeamHi + 0.004)) {
+            if (!this.isClearOfTracksFn(fc.ux + fc.nx * wb, fc.uz + fc.nz * wb, 0.0075, candBeamLo - 0.011, candBeamHi + 0.004, lineId)) {
               beamClear = false;
               break;
             }
@@ -1397,8 +1454,15 @@ export class TrackDetailChunkSystem {
         if (!placed) return;
       }
 
-      // Left & Right Vertical Steel H-Masts
+      // Left & Right Vertical Steel H-Masts (solidly landed on viaduct parapet or cantilevered concrete corbel)
       for (const wM of [wL, wR]) {
+        const hasCorbel = this._emitViaductCorbelIfNeeded(ch, fc, wM, mastHalf, deckLeftW, deckRightW, yDeckTop);
+        if (this.recordAudit) {
+          this.auditSupports.push({
+            kind: 'portal_mast', mode: fc.mode, ux: fc.ux, uz: fc.uz, w: wM, halfW: mastHalf,
+            deckSideW: wM < 0 ? deckLeftW : deckRightW, hasCorbel, yBot: yMastBot, yDeckTop, lineId
+          });
+        }
         pushLocalBox(
           ch.infraPos, ch.infraNorm, ch.infraCol,
           fc.ux, fc.uz, fc.tx, fc.tz, fc.nx, fc.nz,
@@ -1444,7 +1508,7 @@ export class TrackDetailChunkSystem {
         const yDropBot = yRail + contactH + 0.0004;
         if (
           this.isClearOfTracksFn &&
-          !this.isClearOfTracksFn(fc.ux + fc.nx * lw, fc.uz + fc.nz * lw, 0.005, yDropBot - 0.010, yBeamLo)
+          !this.isClearOfTracksFn(fc.ux + fc.nx * lw, fc.uz + fc.nz * lw, 0.005, yDropBot - 0.010, yBeamLo, lineId)
         ) {
           continue;
         }
@@ -1473,6 +1537,10 @@ export class TrackDetailChunkSystem {
     signalSideOffsetU,
     physSpacing,
     railYOffset = 0.0221,
+    deckYOffset = null,
+    deckLeftW = null,
+    deckRightW = null,
+    lineId = null,
     travelDir = 1,
     aspect = 'green'
   }) {
@@ -1487,7 +1555,11 @@ export class TrackDetailChunkSystem {
     const trackW = trackLane * physSpacing * travelDir;
     let sigW = trackW + signalSideOffsetU; // Left shoulder in travel direction (-N in local forward frame)
     const yRail = fc.uy + railYOffset;
-    const yBot = fc.mode === 'slab' ? yRail - 0.004 : Math.min(yRail - 0.006, (fc.terrY ?? yRail) - 0.004);
+    const effDeckYOff = deckYOffset ?? (railYOffset <= 0.0220 ? 0.0172 : 0.0195);
+    const yDeckTop = fc.uy + effDeckYOff;
+    const yBot = fc.mode === 'slab'
+      ? yDeckTop - 0.009
+      : Math.min(yRail - 0.006, (fc.terrY ?? yRail) - 0.004);
     if (this.isClearOfTracksFn) {
       let clearSig = false;
       for (let step = 0; step <= 4; step++) {
@@ -1495,8 +1567,8 @@ export class TrackDetailChunkSystem {
         const sx = fc.ux + fnx * candW;
         const sz = fc.uz + fnz * candW;
         if (
-          this.isClearOfTracksFn(sx, sz, 0.0118, yBot, yRail + 0.049) &&
-          this.isClearOfTracksFn(sx - ftx * 0.004, sz - ftz * 0.004, 0.0118, yBot, yRail + 0.049)
+          this.isClearOfTracksFn(sx, sz, 0.0118, yBot, yRail + 0.049, lineId) &&
+          this.isClearOfTracksFn(sx - ftx * 0.004, sz - ftz * 0.004, 0.0118, yBot, yRail + 0.049, lineId)
         ) {
           sigW = candW;
           clearSig = true;
@@ -1504,6 +1576,15 @@ export class TrackDetailChunkSystem {
         }
       }
       if (!clearSig) return;
+    }
+
+    const wViaduct = sigW * travelDir;
+    const hasCorbel = this._emitViaductCorbelIfNeeded(ch, fc, wViaduct, 0.0034, deckLeftW, deckRightW, yDeckTop);
+    if (this.recordAudit) {
+      this.auditSupports.push({
+        kind: 'signal', mode: fc.mode, ux: fc.ux, uz: fc.uz, w: wViaduct, halfW: 0.0034,
+        deckSideW: wViaduct < 0 ? deckLeftW : deckRightW, hasCorbel, yBot, yDeckTop, lineId
+      });
     }
 
     const colPost = new THREE.Color(0x9aa3ac);
