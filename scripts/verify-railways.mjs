@@ -1053,11 +1053,64 @@ function runAuditCase(cfg) {
     frameGeo.dispose();
     glassGeo.dispose();
   }
+  // 16. [STATION_FLOATING_IN_AIR] Audit EVERY station complex individually in 3D:
+  //     (a) Every rendered station MUST be solidly grounded into the terrain (`minY <= localTerrY + 0.008`),
+  //     (b) ZERO vertical steel columns (`triMaxY - triMinY > 0.030`) may dangle in mid-air (`triMinY > localTerrY + 0.008`)!
+  let floatingStations = 0;
+  let danglingColumns = 0;
+  let sampleFloating = '';
+  for (let sci = 0; sci < allComplexes.length; sci++) {
+    const sc = allComplexes[sci];
+    const { frameGeo: stFGeo, glassGeo: stGGeo } = buildMultiTrackStationComplexGeometry(
+      [sc], sampleTerrU, WORLD_S, SHED_H_S, ELEV_S, trackQuery
+    );
+    const fArr = stFGeo.attributes.position.array;
+    if (fArr.length > 0) {
+      let minRelToGround = Infinity;
+      for (let ti = 0; ti < fArr.length; ti += 9) {
+        const x0 = fArr[ti], y0 = fArr[ti + 1], z0 = fArr[ti + 2];
+        const x1 = fArr[ti + 3], y1 = fArr[ti + 4], z1 = fArr[ti + 5];
+        const x2 = fArr[ti + 6], y2 = fArr[ti + 7], z2 = fArr[ti + 8];
+        const triMinY = Math.min(y0, y1, y2);
+        const triMaxY = Math.max(y0, y1, y2);
+        const cx = (x0 + x1 + x2) / 3;
+        const cz = (z0 + z1 + z2) / 3;
+        const gY = sampleTerrU(cx, cz);
+        const relBot = triMinY - gY;
+        if (relBot < minRelToGround) minRelToGround = relBot;
+
+        // Check any vertical column face (> 2.4m tall, narrow horizontal span < 1.5m): MUST root into ground!
+        const hSpan = Math.max(
+          Math.hypot(x1 - x0, z1 - z0),
+          Math.hypot(x2 - x1, z2 - z1),
+          Math.hypot(x0 - x2, z0 - z2)
+        );
+        if (triMaxY - triMinY > 0.031 && hSpan < 0.016 && relBot > 0.008) {
+          danglingColumns++;
+          if (!sampleFloating) {
+            sampleFloating = `dangling column @ (${(cx / WORLD_S).toFixed(0)},${(cz / WORLD_S).toFixed(0)}) floating ${(relBot / ELEV_S).toFixed(2)}m above ground`;
+          }
+        }
+      }
+      if (minRelToGround > 0.008) {
+        floatingStations++;
+        if (!sampleFloating) {
+          sampleFloating = `station ${sc.stationId} @ (${sc.x.toFixed(0)},${sc.z.toFixed(0)}) floating ${(minRelToGround / ELEV_S).toFixed(2)}m above ground`;
+        }
+      }
+    }
+    stFGeo.dispose();
+    stGGeo.dispose();
+  }
+
   if (headroomBlocked > 0) {
     failures.push(`[TRAIN_HEADROOM_BLOCKED] ${headroomBlocked} station steel/glass triangles inside train envelope (${sampleBlocked})`);
   }
   if (stationOnRoad > 0) {
     failures.push(`[STATION_ON_ROAD] ${stationOnRoad} station steel/glass triangles encroaching on ground roads (${sampleStationRoad})`);
+  }
+  if (floatingStations > 0 || danglingColumns > 0) {
+    failures.push(`[STATION_FLOATING_IN_AIR] floatingStations=${floatingStations}, danglingColumns=${danglingColumns} (${sampleFloating})`);
   }
 
   console.log(`\n=== Case seed=${cfg.seed} policy=${cfg.policy} preset=${cfg.preset}: ${failures.length} issues ===`);
