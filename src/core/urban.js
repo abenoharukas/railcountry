@@ -798,7 +798,44 @@ export class UrbanWorldGenerator {
       const trackCorridors = [];
       let matchedLineCount = 0;
 
-      const sampleTrackCorridor = (stakes, isLoop, hitI, hitT, lenBwdM, lenFwdM, stubTailM = 0) => {
+      // Detect whether a primary intercity station actually builds a one-sided physical `stubStakes`
+      // dead-end track in RailwayScene (`hasPos !== hasNeg` in `_computeThroatStats`).
+      let mainStubDir = null;
+      if (isMain) {
+        let hasPos = false;
+        let hasNeg = false;
+        let stRef = null;
+        for (const rl of railwayLines) {
+          if (rl.fromStation?.id === id) {
+            stRef = rl.fromStation;
+            if ((rl.throatSignA ?? 1) >= 0) hasPos = true;
+            else hasNeg = true;
+          }
+          if (rl.toStation?.id === id) {
+            stRef = rl.toStation;
+            if ((rl.throatSignB ?? -1) >= 0) hasPos = true;
+            else hasNeg = true;
+          }
+        }
+        if (stRef && hasPos !== hasNeg) {
+          const stubSign = hasPos ? -1 : 1;
+          mainStubDir = {
+            dx: (stRef.axisDirX ?? 0) * stubSign,
+            dz: (stRef.axisDirZ ?? 1) * stubSign
+          };
+        }
+      }
+
+      const sampleTrackCorridor = (
+        stakes,
+        isLoop,
+        hitI,
+        hitT,
+        lenBwdM,
+        lenFwdM,
+        stubTailM = 0,
+        shiftTerminalOntoTrack = false
+      ) => {
         const s0 = stakes[hitI];
         const s1 = stakes[Math.min(stakes.length - 1, hitI + 1)];
         if (!s0 || !s1) return null;
@@ -807,47 +844,63 @@ export class UrbanWorldGenerator {
         const y0M = s0.designY ?? s0.terrainY ?? y;
         const y1M = s1.designY ?? s1.terrainY ?? y;
         const hy = y0M + (y1M - y0M) * hitT;
+
+        const maxSearchM = lenBwdM + lenFwdM;
+        const availBwd = isLoop ? lenBwdM : walkPolylineFromSeg(stakes, false, hitI, hitT, maxSearchM, -1).moved;
+        const availFwd = isLoop ? lenFwdM : walkPolylineFromSeg(stakes, false, hitI, hitT, maxSearchM, +1).moved;
+
+        let effBwd = isLoop ? lenBwdM : Math.min(lenBwdM, availBwd);
+        let effFwd = isLoop ? lenFwdM : Math.min(lenFwdM, availFwd);
+        // On urban/tram/coastal/branch terminal stops (where no stubStakes exist past the endpoint),
+        // shift the full platform length onto the real laid incoming track so 100% of every arch carries tracks!
+        if (!isLoop && shiftTerminalOntoTrack) {
+          if (effFwd < lenFwdM) effBwd = Math.min(availBwd, effBwd + (lenFwdM - effFwd));
+          if (effBwd < lenBwdM) effFwd = Math.min(availFwd, effFwd + (lenBwdM - effBwd));
+        }
+
         const bwdPts = [];
-        let maxBwdMoved = 0;
-        for (const frac of [1.0, 0.85, 0.70, 0.55, 0.40, 0.25, 0.12]) {
-          const step = lenBwdM * frac;
-          if (step < 3.5) continue;
-          const p = walkPolylineFromSeg(stakes, isLoop, hitI, hitT, step, -1);
-          if (p.moved > maxBwdMoved) maxBwdMoved = p.moved;
-          if (p.moved >= 3.5) bwdPts.push({ x: p.x, z: p.z, yM: p.yM });
+        if (effBwd > 0.25) {
+          for (const frac of [1.0, 0.85, 0.70, 0.55, 0.40, 0.25, 0.12]) {
+            const step = effBwd * frac;
+            if (frac < 1.0 && step < 2.5) continue;
+            const p = walkPolylineFromSeg(stakes, isLoop, hitI, hitT, step, -1);
+            if (p.moved >= 0.25) bwdPts.push({ x: p.x, z: p.z, yM: p.yM });
+          }
         }
         const fwdPts = [];
-        let maxFwdMoved = 0;
-        for (const frac of [0.12, 0.25, 0.40, 0.55, 0.70, 0.85, 1.0]) {
-          const step = lenFwdM * frac;
-          if (step < 3.5) continue;
-          const p = walkPolylineFromSeg(stakes, isLoop, hitI, hitT, step, +1);
-          if (p.moved > maxFwdMoved) maxFwdMoved = p.moved;
-          if (p.moved >= 3.5) fwdPts.push({ x: p.x, z: p.z, yM: p.yM });
+        if (effFwd > 0.25) {
+          for (const frac of [0.12, 0.25, 0.40, 0.55, 0.70, 0.85, 1.0]) {
+            const step = effFwd * frac;
+            if (frac < 1.0 && step < 2.5) continue;
+            const p = walkPolylineFromSeg(stakes, isLoop, hitI, hitT, step, +1);
+            if (p.moved >= 0.25) fwdPts.push({ x: p.x, z: p.z, yM: p.yM });
+          }
         }
-        // Extend straight over terminal dead-end platform stub if track ends right at this main station
+
+        // Extend straight over terminal dead-end platform stub ONLY when physical intercity `stubStakes` exist
         if (!isLoop && stubTailM > 8) {
           let dx = s1.x - s0.x;
           let dz = s1.z - s0.z;
           const dl = Math.hypot(dx, dz) || 1;
           dx /= dl;
           dz /= dl;
-          if (maxBwdMoved < 8 && maxFwdMoved >= 12) {
+          if (availBwd < 8 && availFwd >= 12) {
             bwdPts.length = 0;
             for (const frac of [1.0, 0.5]) {
               bwdPts.push({ x: hx - dx * (stubTailM * frac), z: hz - dz * (stubTailM * frac), yM: hy });
             }
-          } else if (maxFwdMoved < 8 && maxBwdMoved >= 12) {
+          } else if (availFwd < 8 && availBwd >= 12) {
             fwdPts.length = 0;
             for (const frac of [0.5, 1.0]) {
               fwdPts.push({ x: hx + dx * (stubTailM * frac), z: hz + dz * (stubTailM * frac), yM: hy });
             }
           }
         }
+
         const rawPts = [...bwdPts, { x: hx, z: hz, yM: hy }, ...fwdPts];
         const clean = [];
         for (const pt of rawPts) {
-          if (clean.length === 0 || Math.hypot(pt.x - clean[clean.length - 1].x, pt.z - clean[clean.length - 1].z) > 1.8) {
+          if (clean.length === 0 || Math.hypot(pt.x - clean[clean.length - 1].x, pt.z - clean[clean.length - 1].z) > 1.4) {
             clean.push(pt);
           }
         }
@@ -964,7 +1017,8 @@ export class UrbanWorldGenerator {
             hit.bestT,
             cHalfLenM,
             cHalfLenM,
-            isMain ? cHalfLenM * 0.80 : 0
+            mainStubDir ? cHalfLenM * 0.80 : 0,
+            false
           );
           if (cPts) {
             trackCorridors.push({
@@ -1039,7 +1093,7 @@ export class UrbanWorldGenerator {
           };
           rawArms.push(bwdArm);
         }
-        // Terminal stop on a trunk/branch line: add compact buffer headhouse wing across center
+        // Terminal stop on a trunk/branch line: keep OBB street footprint identical while sc.corridors hugs real tracks
         if (!isMain && ((fwdArm && !bwdArm) || (!fwdArm && bwdArm))) {
           const only = fwdArm || bwdArm;
           rawArms.push({
@@ -1065,7 +1119,8 @@ export class UrbanWorldGenerator {
             hit.bestT,
             cHalfLenM,
             cHalfLenM,
-            !uLine.isLoop ? cHalfLenM * 0.45 : 0
+            0,
+            true
           );
           if (cPts) {
             trackCorridors.push({

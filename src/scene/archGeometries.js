@@ -1745,6 +1745,7 @@ export function buildMultiTrackStationComplexGeometry(
 
   const cParapetWall = new THREE.Color(0xebe3d6);
   const cParapetCap = new THREE.Color(0x88919a);
+  const cDeckSlab = new THREE.Color(0xc4ccd4);
   const cPlatSurface = new THREE.Color(0xcdd4dc);
   const cPlatEdge = new THREE.Color(0xb8c0c9);
   const cTactileYellow = new THREE.Color(0xeac038);
@@ -2176,8 +2177,8 @@ export function buildMultiTrackStationComplexGeometry(
       const ownHwU = Math.max(0.024, c.halfWU - 0.012);
       const ownGaugeU = Math.max(0.018, ownHwU - 0.012);
       const platSides = c.halfWU <= 0.058 ? [1] : [-1, 1];
-      const wPlatInner = ownGaugeU + 0.0036;
-      const wViaduct = Math.min(0.1460, Math.max(ownHwU + 0.0225, wPlatInner + 0.0310));
+      const wPlatInner = ownGaugeU + 0.0055;
+      const wViaduct = Math.min(0.1480, Math.max(ownHwU + 0.0235, wPlatInner + 0.0305));
       const wPlatOuter = wViaduct - 0.0028;
       const wArch = wViaduct - 0.0015;
       const latPostAbs = 0.5 * (wPlatInner + wPlatOuter);
@@ -2571,16 +2572,53 @@ export function buildMultiTrackStationComplexGeometry(
         }
       }
 
-      // 3c. Continuous Stone Cornice, Viaduct Parapet Railing Walls & Yellow-Tactile Concrete Platforms
+      // 3c. Full-Width Solid Bridge Deck Slab (`实心封顶道床桥面板`), Stone Cornice, Parapets & Concrete Platforms
       for (let k = 0; k < bayCount; k++) {
         const s0 = slices[k];
         const s1 = slices[k + 1];
         const mx = 0.5 * (s0.x + s1.x);
         const mz = 0.5 * (s0.z + s1.z);
         const midRailY = 0.5 * (s0.railTopY + s1.railTopY);
+        const ryMinBay = Math.min(s0.railTopY, s1.railTopY);
+
+        // Full-width solid structural bridge deck slab across [-wViaduct .. +wViaduct] so ZERO arch top is ever hollow!
+        let deckBayClear = true;
+        for (const tf of [0.0, 0.5, 1.0]) {
+          const bx = s0.x + (s1.x - s0.x) * tf;
+          const bz = s0.z + (s1.z - s0.z) * tf;
+          const ryT = s0.railTopY * (1 - tf) + s1.railTopY * tf;
+          const gHere = Math.max(0.003, sampleTerrainY(bx, bz));
+          if (
+            ryT - 0.0074 < gHere + 0.039 ||
+            !isClearTracksOnly(bx, bz, wViaduct + 0.005, ryT - 0.058, ryMinBay - 0.0105)
+          ) {
+            deckBayClear = false;
+            break;
+          }
+        }
+        if (deckBayClear) {
+          const dTop0L = slicePt(s0, -wViaduct, s0.railTopY - 0.0050);
+          const dTop0R = slicePt(s0, +wViaduct, s0.railTopY - 0.0050);
+          const dTop1R = slicePt(s1, +wViaduct, s1.railTopY - 0.0050);
+          const dTop1L = slicePt(s1, -wViaduct, s1.railTopY - 0.0050);
+
+          const dBot0L = slicePt(s0, -wViaduct, s0.railTopY - 0.0074);
+          const dBot0R = slicePt(s0, +wViaduct, s0.railTopY - 0.0074);
+          const dBot1R = slicePt(s1, +wViaduct, s1.railTopY - 0.0074);
+          const dBot1L = slicePt(s1, -wViaduct, s1.railTopY - 0.0074);
+
+          pushFrameQuad(dTop0L, dTop1L, dTop1R, dTop0R, 0, 1, 0, cDeckSlab);
+          pushFrameQuad(dBot0L, dBot0R, dBot1R, dBot1L, 0, -1, 0, cVaultSoffit);
+          if (k === 0) {
+            pushFrameQuad(dBot0L, dBot0R, dTop0R, dTop0L, -s0.ux, 0, -s0.uz, cCornice);
+          }
+          if (k === bayCount - 1) {
+            pushFrameQuad(dBot1R, dBot1L, dTop1L, dTop1R, s1.ux, 0, s1.uz, cCornice);
+          }
+        }
 
         // Stone cornice belt (`石材挑檐线脚`) along both outer faces of the arched viaduct
-        if (isClearTracksOnly(mx, mz, wViaduct + 0.005, midRailY - 0.0085, midRailY - 0.0042)) {
+        if (deckBayClear) {
           for (const side of [-1, 1]) {
             const wC0 = side < 0 ? -(wViaduct + 0.0020) : +(wArch - 0.0020);
             const wC1 = side < 0 ? -(wArch - 0.0020) : +(wViaduct + 0.0020);
@@ -2603,8 +2641,6 @@ export function buildMultiTrackStationComplexGeometry(
             pushFrameQuad(wOut, wOutB, tOutB, tOut, side * s0.rx, 0, side * s0.rz, cCornice);
           }
         }
-
-        const ryMinBay = Math.min(s0.railTopY, s1.railTopY);
         const isSideBayClearOfBranchTracks = (side, latOuterCheck) => {
           for (const tf of [0.0, 0.5, 1.0]) {
             const bx = s0.x + (s1.x - s0.x) * tf;
@@ -2636,9 +2672,9 @@ export function buildMultiTrackStationComplexGeometry(
           const wHi = Math.max(wIn, wOut);
 
           const yBot0 = s0.railTopY - 0.0040, yBot1 = s1.railTopY - 0.0040;
-          const yCap0 = Math.min(s0.railTopY + 0.0052, ryMinBay + 0.0062);
-          const yCap1 = Math.min(s1.railTopY + 0.0052, ryMinBay + 0.0062);
-          const yWall0 = yCap0 - 0.0013, yWall1 = yCap1 - 0.0013;
+          const yCap0 = Math.min(s0.railTopY + 0.0044, ryMinBay + 0.0050);
+          const yCap1 = Math.min(s1.railTopY + 0.0044, ryMinBay + 0.0050);
+          const yWall0 = yCap0 - 0.0012, yWall1 = yCap1 - 0.0012;
 
           pushFrameQuad(
             slicePt(s0, wOut, yBot0), slicePt(s1, wOut, yBot1),
@@ -2662,7 +2698,7 @@ export function buildMultiTrackStationComplexGeometry(
           );
         }
 
-        // Passenger platform slab + yellow safety tactile line (`黄色盲道线`, top <= railTopY + 0.0046 < railTopY + 0.008!)
+        // Passenger platform slab + yellow safety tactile line (`黄色盲道线`, top <= railTopY + 0.0038 < railTopY + 0.008!)
         for (let psi = 0; psi < platSides.length; psi++) {
           const side = platSides[psi];
           if (!isSideBayClearOfBranchTracks(side, wPlatOuter - 0.0020)) continue;
@@ -2672,8 +2708,8 @@ export function buildMultiTrackStationComplexGeometry(
           const wTacB = side * (wPlatInner + 0.0046);
           const wOut = side * wPlatOuter;
 
-          const yP0 = Math.min(s0.railTopY + 0.0045, ryMinBay + 0.0055);
-          const yP1 = Math.min(s1.railTopY + 0.0045, ryMinBay + 0.0055);
+          const yP0 = Math.min(s0.railTopY + 0.0038, ryMinBay + 0.0044);
+          const yP1 = Math.min(s1.railTopY + 0.0038, ryMinBay + 0.0044);
           const yPB0 = s0.railTopY - 0.0038, yPB1 = s1.railTopY - 0.0038;
 
           pushFrameQuad(
