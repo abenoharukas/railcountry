@@ -299,7 +299,7 @@ function emitPierToPierCrescentArchSpanFast(buf, P0, P1, cArch, cSoffit, isBoxCl
 
   const crescentProfile = v => {
     const u = 2.0 * v - 1.0;
-    return 0.56 * Math.sqrt(Math.max(0, 1.0 - u * u)) + 0.44 * Math.sin(Math.PI * v);
+    return 0.68 * Math.sqrt(Math.max(0, 1.0 - u * u)) + 0.32 * Math.sin(Math.PI * v);
   };
 
   const mScale = clearSpanU;
@@ -318,15 +318,15 @@ function emitPierToPierCrescentArchSpanFast(buf, P0, P1, cArch, cSoffit, isBoxCl
     return { cx, cz, tx, tz, nx: -tz, nz: tx };
   };
 
-  const maxDrop = Math.min(hMin * 0.64, clearSpanU * 0.42);
-  let ySpring0 = Math.max(P0.yBot + 0.011, P0.yTop - maxDrop);
-  let ySpring1 = Math.max(P1.yBot + 0.011, P1.yTop - maxDrop);
-  const crownWaist = Math.min(0.0076, hMin * 0.13);
+  const maxDrop = Math.min(hMin * 0.74, clearSpanU * 0.50);
+  let ySpring0 = Math.max(P0.yBot + 0.010, P0.yTop - maxDrop);
+  let ySpring1 = Math.max(P1.yBot + 0.010, P1.yTop - maxDrop);
+  const crownWaist = Math.min(0.0058, hMin * 0.10);
 
   if (roadIndex) {
     const maxRoadY = roadIndex.maxRoadYUnderSegment(sx, sz, ex, ez, 0.035);
     if (Number.isFinite(maxRoadY) && maxRoadY > -Infinity) {
-      const minSp = maxRoadY + 0.014;
+      const minSp = maxRoadY + 0.016;
       if (ySpring0 < minSp) ySpring0 = Math.min(P0.yTop - 0.010, minSp);
       if (ySpring1 < minSp) ySpring1 = Math.min(P1.yTop - 0.010, minSp);
     }
@@ -337,7 +337,7 @@ function emitPierToPierCrescentArchSpanFast(buf, P0, P1, cArch, cSoffit, isBoxCl
     const yCrown = 0.5 * (P0.yTop + P1.yTop) - crownWaist;
     const baseSp = sp0 * (1 - v) + sp1 * v;
     const rise = Math.max(0.004, yCrown - 0.5 * (sp0 + sp1));
-    return Math.min(yTopHere - 0.0032, baseSp + rise * crescentProfile(v));
+    return Math.min(yTopHere - 0.0028, baseSp + rise * crescentProfile(v));
   };
 
   const skipId = P0.lineId || P1.lineId || null;
@@ -349,7 +349,7 @@ function emitPierToPierCrescentArchSpanFast(buf, P0, P1, cArch, cSoffit, isBoxCl
       let ok = true;
       for (const tv of [0.10, 0.24, 0.38, 0.50, 0.62, 0.76, 0.90]) {
         const f = evalCurve(tv);
-        const wHere = (P0.w * (1 - tv) + P1.w * tv) * 0.37;
+        const wHere = (P0.w * (1 - tv) + P1.w * tv) * 0.44;
         if (!isBoxClearOfTracksFn(f.cx, f.cz, wHere + 0.016, evalArchY(tv, candSp0, candSp1) - 0.012, P0.yTop * (1 - tv) + P1.yTop * tv + 0.002, skipId)) {
           ok = false;
           break;
@@ -366,7 +366,7 @@ function emitPierToPierCrescentArchSpanFast(buf, P0, P1, cArch, cSoffit, isBoxCl
   }
 
   const dualPortalRibs = Boolean(P0.straddleRoad && P1.straddleRoad);
-  const N_SEGS = 8;
+  const N_SEGS = 9;
   const rings = new Array(N_SEGS + 1);
   for (let k = 0; k <= N_SEGS; k++) {
     const v = k / N_SEGS;
@@ -374,12 +374,12 @@ function emitPierToPierCrescentArchSpanFast(buf, P0, P1, cArch, cSoffit, isBoxCl
     rings[k] = {
       ...f,
       wFull: (P0.w || 0.10) * (1 - v) + (P1.w || 0.10) * v,
-      yTop: P0.yTop * (1 - v) + P1.yTop * v + 0.0016,
+      yTop: P0.yTop * (1 - v) + P1.yTop * v + 0.0018,
       yArch: evalArchY(v, ySpring0, ySpring1)
     };
   }
 
-  const ribBands = dualPortalRibs ? [[-0.48, -0.35], [+0.35, +0.48]] : [[-0.36, +0.36]];
+  const ribBands = dualPortalRibs ? [[-0.48, -0.35], [+0.35, +0.48]] : [[-0.44, +0.44]];
   for (let bi = 0; bi < ribBands.length; bi++) {
     const [fL, fR] = ribBands[bi];
     for (let k = 0; k < N_SEGS; k++) {
@@ -420,11 +420,11 @@ export function buildPierToPierArchedViaductMesh(
 ) {
   const buf = new FastTriBuffer(65536);
 
-  const cBase = new THREE.Color(0xcfd6dd);
-  const cShaft = new THREE.Color(0xe6ebf0);
-  const cArch = new THREE.Color(0xdbe1e7);
-  const cSoffit = new THREE.Color(0xc9d0d8);
-  const cCap = new THREE.Color(0xedf1f5);
+  const cBase = new THREE.Color(0xc4cbd3);
+  const cShaft = new THREE.Color(0xe3e8ed);
+  const cArch = new THREE.Color(0xd7dde4);
+  const cSoffit = new THREE.Color(0xacb5bf);
+  const cCap = new THREE.Color(0xeff3f7);
 
   for (let ci = 0; ci < pierChains.length; ci++) {
     const rawChain = pierChains[ci];
@@ -583,7 +583,8 @@ export class RoadClearanceIndex {
       if (h <= 0.024) continue;
 
       const insideShed = isInsideStationShedFn ? Boolean(isInsideStationShedFn(ux / worldScale, uz / worldScale)) : false;
-      const w = Math.min(0.30, (frame.baseW || baseW) * (insideShed ? 0.88 : 0.94));
+      if (insideShed && lineId !== '__road_overpass__' && lineId !== '__highway__') continue;
+      const w = Math.min(0.30, (frame.baseW || baseW) * 0.94);
       const halfSpan = w * 0.45;
       const halfD = d * 0.52;
 

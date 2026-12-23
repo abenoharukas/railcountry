@@ -597,15 +597,15 @@ export class RailwayScene {
     this._conifTreeGeo = buildConiferGeometry();
     this._wardShedFrameMat = new THREE.MeshStandardMaterial({
       vertexColors: true,
-      roughness: 0.36,
-      metalness: 0.58
+      roughness: 0.74,
+      metalness: 0.10
     });
     this._wardShedGlassMat = new THREE.MeshStandardMaterial({
-      color: 0x9bc8d4,
+      color: 0x628c9c,
       transparent: true,
-      opacity: 0.28,
-      roughness: 0.08,
-      metalness: 0.16,
+      opacity: 0.52,
+      roughness: 0.16,
+      metalness: 0.12,
       side: THREE.DoubleSide,
       depthWrite: false
     });
@@ -1656,12 +1656,12 @@ export class RailwayScene {
     // 4. Rolling stock LOD0/1/2 passenger windows & headlights
     setTransportNightGlow(nf);
 
-    // 5. Station glass sheds & platform canopies warm interior glow
+    // 5. Under-viaduct arched shopfront glazing & platform canopies warm interior glow
     if (this._wardShedGlassMat) {
-      this._wardShedGlassMat.color.setHex(0x9bc8d4).lerp(this._atmColorA.setHex(0xffe1ad), nf * 0.78);
+      this._wardShedGlassMat.color.setHex(0x628c9c).lerp(this._atmColorA.setHex(0xffe1ad), nf * 0.82);
       this._wardShedGlassMat.emissive.setHex(0xffc978);
-      this._wardShedGlassMat.emissiveIntensity = nf * 0.74;
-      this._wardShedGlassMat.opacity = 0.28 + nf * 0.24;
+      this._wardShedGlassMat.emissiveIntensity = nf * 0.84;
+      this._wardShedGlassMat.opacity = 0.52 + nf * 0.30;
     }
     if (this._canopyMaterials?.glassRoof) {
       this._canopyMaterials.glassRoof.emissive.setHex(0xffcf86);
@@ -2203,6 +2203,50 @@ export class RailwayScene {
       }
     }
     return maxY;
+  }
+
+  _sampleCorridorRailY(lineId, ux, uz, fallbackY) {
+    const CELL = 0.5;
+    const pad = 0.20;
+    const c0 = Math.floor((ux - pad) / CELL);
+    const c1 = Math.floor((ux + pad) / CELL);
+    const r0 = Math.floor((uz - pad) / CELL);
+    const r1 = Math.floor((uz + pad) / CELL);
+    let bestSameD = Infinity;
+    let bestSameY = NaN;
+    let bestNearD = Infinity;
+    let bestNearY = NaN;
+    for (let r = r0; r <= r1; r++) {
+      for (let c = c0; c <= c1; c++) {
+        const bkt = this._trackClearGrid.get(packChunkKey(c, r));
+        if (!bkt) continue;
+        for (let k = 0; k < bkt.length; k++) {
+          const seg = bkt[k];
+          if (seg.isTunnel) continue;
+          const vx = seg.bx - seg.ax;
+          const vz = seg.bz - seg.az;
+          const lenSq = vx * vx + vz * vz;
+          const t = lenSq > 1e-9
+            ? Math.max(0, Math.min(1, ((ux - seg.ax) * vx + (uz - seg.az) * vz) / lenSq))
+            : 0;
+          const d = Math.hypot(ux - (seg.ax + vx * t), uz - (seg.az + vz * t));
+          if (d > 0.18) continue;
+          const yHere = seg.yA + (seg.yB - seg.yA) * t;
+          if (lineId && seg.lineId === lineId) {
+            if (d < bestSameD) {
+              bestSameD = d;
+              bestSameY = yHere;
+            }
+          } else if (Math.abs(yHere - fallbackY) < 0.048 && d < bestNearD) {
+            bestNearD = d;
+            bestNearY = yHere;
+          }
+        }
+      }
+    }
+    if (Number.isFinite(bestSameY)) return bestSameY;
+    if (Number.isFinite(bestNearY)) return bestNearY;
+    return fallbackY;
   }
 
   _minSurfaceTrackRailYNear(ux, uz, radU, refY) {
@@ -4638,6 +4682,7 @@ export class RailwayScene {
     }
 
     const shedTrackQuery = {
+      sampleCorridorRailY: (lineId, ux, uz, fallbackY) => this._sampleCorridorRailY(lineId, ux, uz, fallbackY),
       maxRailYInRadius: (ux, uz, radU) => this._maxTrackRailYInRadius(ux, uz, radU),
       isBoxClearOfTracks: (ux, uz, radU, yBot, yTop) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop),
       isClearOfRoads: (ux, uz, radU, yBot, yTop) =>
@@ -5050,6 +5095,7 @@ export class RailwayScene {
 
     if (!isMacroOnly && ch.wardComplexes && ch.wardComplexes.length > 0 && !ch.wardShedGroup) {
       const shedTrackQuery = {
+        sampleCorridorRailY: (lineId, ux, uz, fallbackY) => this._sampleCorridorRailY(lineId, ux, uz, fallbackY),
         maxRailYInRadius: (ux, uz, radU) => this._maxTrackRailYInRadius(ux, uz, radU),
         isBoxClearOfTracks: (ux, uz, radU, yBot, yTop) => this._isBoxClearOfTracks(ux, uz, radU, yBot, yTop),
         isClearOfRoads: (ux, uz, radU, yBot, yTop) =>
@@ -8700,7 +8746,7 @@ export class RailwayScene {
           }
 
           const sMid = this.trainSim.sampleStake(stakes, (pStart + pEnd) * 0.5);
-          if (sMid && sMid.struct !== 'tunnel') {
+          if (sMid && sMid.struct !== 'tunnel' && !this._isInsideStationShed(sMid.x, sMid.z, 10)) {
             const tLen = Math.hypot(sMid.tx, sMid.tz) || 1;
             const nx = -sMid.tz / tLen;
             const nz = sMid.tx / tLen;

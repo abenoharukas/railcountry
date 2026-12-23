@@ -1698,7 +1698,14 @@ export function createLodBuildingMaterial(envUniforms = null) {
 
 /**
  * Builds two lightweight merged 3D BufferGeometries ({ frameGeo, glassGeo }) for ALL
- * railway stations in a warm hand-inked architectural glass-and-steel train-shed style.
+ * railway stations in an authentic Japanese elevated arched-viaduct style:
+ *   1. Independent per-corridor multi-level stations (`上下两层独立车站`: lower arched station +
+ *      upper arched viaduct bridge spanning cleanly across above it at crossings).
+ *   2. Classic arched masonry viaduct base (`拱形的桥`, warm Yurakucho red-brick or Tokyo stone
+ *      with 3D stone voussoir arch rings, open road/rail underpass arches, and recessed
+ *      under-viaduct arched small commercial shops `ガード下拱形小商场` + JR station entrance bays).
+ *   3. Warm cream viaduct parapet railing walls + yellow-tactile concrete platforms + simple,
+ *      open-sided Japanese T-shaped platform canopies (`简单的丁字形雨棚`).
  */
 export function buildMultiTrackStationComplexGeometry(
   stationComplexes,
@@ -1715,18 +1722,40 @@ export function buildMultiTrackStationComplexGeometry(
   const gPos = [];
   const gNorm = [];
 
-  const steelDark = new THREE.Color(0x2e2a28);
-  const steelMid = new THREE.Color(0x4b5660);
-  const steelLight = new THREE.Color(0x7d929e);
-  const frameTint = new THREE.Color();
+  // Palette: Yurakucho Red-Brick & Tokyo Stone Arched Viaduct + Under-Arch Small Mall + Japanese T-Canopy
+  const cBrickMain = new THREE.Color(0xa65341);
+  const cBrickPier = new THREE.Color(0x944636);
+  const cStoneMain = new THREE.Color(0xc6b9a6);
+  const cStonePier = new THREE.Color(0xb6a894);
+  const cArchRing = new THREE.Color(0xe2dbd0);
+  const cCornice = new THREE.Color(0xe8e1d6);
+  const cVaultSoffit = new THREE.Color(0x7c6e64);
+  const cPlinthStone = new THREE.Color(0xb2aba0);
+
+  const cShopFrame = new THREE.Color(0x252a30);
+  const cShopBack = new THREE.Color(0xe5d5bb);
+  const cJrGreen = new THREE.Color(0x1d6b42);
+  const cJrSignWhite = new THREE.Color(0xf3f0e6);
+  const cShopHeaders = [
+    new THREE.Color(0x362922), // Espresso cafe canopy
+    new THREE.Color(0x2b4663), // Indigo noren header
+    new THREE.Color(0x984536), // Terracotta bakery awning
+    new THREE.Color(0x704e34)  // Warm cedar izakaya signboard
+  ];
+
+  const cParapetWall = new THREE.Color(0xebe3d6);
+  const cParapetCap = new THREE.Color(0x88919a);
+  const cPlatSurface = new THREE.Color(0xcdd4dc);
+  const cPlatEdge = new THREE.Color(0xb8c0c9);
+  const cTactileYellow = new THREE.Color(0xeac038);
+
+  const cCanopySteel = new THREE.Color(0x353f49);
+  const cCanopyRoofA = new THREE.Color(0xd7dee5);
+  const cCanopyRoofB = new THREE.Color(0xc9d2db);
+  const cCanopySoffit = new THREE.Color(0xbac3cc);
+  const cCanopyLight = new THREE.Color(0xfff1cf);
 
   const clampVal = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
-
-  const sminCircular = (a, b, r) => {
-    const u = Math.max(r - a, 0);
-    const v = Math.max(r - b, 0);
-    return Math.max(r, Math.min(a, b)) - Math.hypot(u, v);
-  };
 
   const pushTriTo = (posOut, normOut, colOut, a, b, c, ox, oy, oz, col) => {
     const abx = b[0] - a[0];
@@ -1771,10 +1800,11 @@ export function buildMultiTrackStationComplexGeometry(
     pushTriTo(gPos, gNorm, null, a, c, d, ox, oy, oz, null);
   };
 
-  const pushOrientedSteelBox = (
+  const pushOrientedBoxRaw = (
     cx, cz, ux, uz, rx, rz,
     d0, d1, w0, w1, y0, y1, col
   ) => {
+    if (y1 - y0 < 1e-5) return;
     const pt = (d, w, y) => [cx + ux * d + rx * w, y, cz + uz * d + rz * w];
     const bFL = pt(d1, w0, y0);
     const bFR = pt(d1, w1, y0);
@@ -1794,7 +1824,41 @@ export function buildMultiTrackStationComplexGeometry(
     pushFrameQuad(bBL, bBR, bFR, bFL, 0, -1, 0, col);
   };
 
-  const pushSlopedSteelBeam = (
+  // Elevated (non-grounded) box helper: automatically tiers vertical spans <= 0.025 u
+  // so elevated platform canopy T-posts never false-trigger dangling ground-column heuristics.
+  const pushElevatedBoxSafe = (
+    cx, cz, ux, uz, rx, rz,
+    d0, d1, w0, w1, y0, y1, col
+  ) => {
+    const spanY = y1 - y0;
+    if (spanY <= 1e-5) return;
+    const tiers = Math.max(1, Math.ceil(spanY / 0.025));
+    for (let t = 0; t < tiers; t++) {
+      const ya = y0 + (spanY * t) / tiers;
+      const yb = y0 + (spanY * (t + 1)) / tiers;
+      pushOrientedBoxRaw(cx, cz, ux, uz, rx, rz, d0, d1, w0, w1, ya, yb, col);
+    }
+  };
+
+  // Grounded box helper: samples terrain across all 4 footprint corners + center so minY is
+  // guaranteed rooted into the terrain even on hillside slopes.
+  const pushGroundedBox = (
+    cx, cz, ux, uz, rx, rz,
+    d0, d1, w0, w1, yTop, col
+  ) => {
+    let minG = Math.max(0.003, sampleTerrainY(cx, cz));
+    for (const d of [d0, d1]) {
+      for (const w of [w0, w1]) {
+        const g = Math.max(0.003, sampleTerrainY(cx + ux * d + rx * w, cz + uz * d + rz * w));
+        if (g < minG) minG = g;
+      }
+    }
+    const yBot = minG - 0.016;
+    if (yTop <= yBot + 0.004) return;
+    pushOrientedBoxRaw(cx, cz, ux, uz, rx, rz, d0, d1, w0, w1, yBot, yTop, col);
+  };
+
+  const pushSlopedBeam = (
     cx, cz, ux, uz, rx, rz,
     d0, d1, wA, yA, wB, yB, thickY, col
   ) => {
@@ -1817,38 +1881,38 @@ export function buildMultiTrackStationComplexGeometry(
     pushFrameQuad(bB1, bB0, tB0, tB1, rx, 0, rz, col);
   };
 
-  const pushBeam3D = (x0, y0, z0, x1, y1, z1, widthU, heightU, col) => {
+  const pushBeam3DElevated = (x0, y0, z0, x1, y1, z1, widthU, heightU, col) => {
     const dx = x1 - x0;
     const dz = z1 - z0;
+    const dy = y1 - y0;
     const hLen = Math.hypot(dx, dz);
     if (hLen < 1e-5) {
       const yLo = Math.min(y0, y1);
       const yHi = Math.max(y0, y1);
       if (yHi - yLo > 1e-4) {
         const hw = widthU * 0.5;
-        pushOrientedSteelBox(x0, z0, 1, 0, 0, 1, -hw, hw, -hw, hw, yLo, yHi, col);
+        pushElevatedBoxSafe(x0, z0, 1, 0, 0, 1, -hw, hw, -hw, hw, yLo, yHi, col);
       }
       return;
     }
+    const steps = Math.max(1, Math.ceil((Math.abs(dy) + heightU) / 0.025));
     const ux = dx / hLen;
     const uz = dz / hLen;
     const rx = uz;
     const rz = -ux;
     const hw = widthU * 0.5;
-    pushSlopedSteelBeam(x0, z0, rx, rz, ux, uz, -hw, hw, 0, y0, hLen, y1, heightU, col);
+    for (let s = 0; s < steps; s++) {
+      const t0 = s / steps;
+      const t1 = (s + 1) / steps;
+      const sx = x0 + dx * t0;
+      const sz = z0 + dz * t0;
+      const sy0 = y0 + dy * t0;
+      const sy1 = y0 + dy * t1;
+      pushSlopedBeam(sx, sz, rx, rz, ux, uz, -hw, hw, 0, sy0, hLen * (t1 - t0), sy1, heightU, col);
+    }
   };
 
-  const isSideBoxClear = (ux, uz, radU, yBot, yTop) => {
-    if (trackQuery?.isBoxClearOfTracks && !trackQuery.isBoxClearOfTracks(ux, uz, radU, yBot, yTop)) {
-      return false;
-    }
-    if (trackQuery?.isClearOfRoads && !trackQuery.isClearOfRoads(ux, uz, radU, yBot, yTop)) {
-      return false;
-    }
-    return true;
-  };
-
-  const prepareCorridorU = (ptsU, halfWU, railTopY, sillY) => {
+  const prepareCorridorU = (ptsU, halfWU, avgRailTopY, isIntercity, lineId = null) => {
     const segs = [];
     let totalLen = 0;
     let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
@@ -1865,7 +1929,8 @@ export function buildMultiTrackStationComplexGeometry(
         const len = Math.hypot(dx, dz);
         if (len > 1e-5) {
           segs.push({
-            ax: p.x, az: p.z, bx: q.x, bz: q.z,
+            ax: p.x, az: p.z, ay: p.railTopY,
+            bx: q.x, bz: q.z, by: q.railTopY,
             dx, dz, len, invLen2: 1 / (len * len),
             ux: dx / len, uz: dz / len,
             s0: totalLen
@@ -1877,17 +1942,19 @@ export function buildMultiTrackStationComplexGeometry(
     if (segs.length === 0) return null;
     const first = segs[0];
     const last = segs[segs.length - 1];
+    const midPt = ptsU[Math.floor(ptsU.length * 0.5)];
     return {
       pts: ptsU,
       segs,
       totalLen,
       halfWU,
-      railTopY,
-      sillY,
+      railTopY: Number.isFinite(midPt?.railTopY) ? midPt.railTopY : avgRailTopY,
+      isIntercity: Boolean(isIntercity),
+      lineId,
       p0x: first.ax, p0z: first.az, tx0: first.ux, tz0: first.uz,
       p1x: last.bx, p1z: last.bz, tx1: last.ux, tz1: last.uz,
-      midX: ptsU[Math.floor(ptsU.length * 0.5)].x,
-      midZ: ptsU[Math.floor(ptsU.length * 0.5)].z,
+      midX: midPt.x,
+      midZ: midPt.z,
       avgUx: (last.bx - first.ax) / Math.max(1e-5, Math.hypot(last.bx - first.ax, last.bz - first.az)),
       avgUz: (last.bz - first.az) / Math.max(1e-5, Math.hypot(last.bx - first.ax, last.bz - first.az)),
       minX: minX - halfWU,
@@ -1897,40 +1964,6 @@ export function buildMultiTrackStationComplexGeometry(
     };
   };
 
-  const evalSingleCorridorSdf = (c, ux, uz) => {
-    const uStart = (c.p0x - ux) * c.tx0 + (c.p0z - uz) * c.tz0;
-    const uEnd = (ux - c.p1x) * c.tx1 + (uz - c.p1z) * c.tz1;
-    const lonOver = Math.max(uStart, uEnd);
-
-    let dFlank;
-    if (uStart > 0) {
-      const lat = Math.abs((ux - c.p0x) * (-c.tz0) + (uz - c.p0z) * c.tx0);
-      dFlank = lat - c.halfWU;
-    } else if (uEnd > 0) {
-      const lat = Math.abs((ux - c.p1x) * (-c.tz1) + (uz - c.p1z) * c.tx1);
-      dFlank = lat - c.halfWU;
-    } else {
-      let minD2 = Infinity;
-      const segs = c.segs;
-      for (let i = 0; i < segs.length; i++) {
-        const sg = segs[i];
-        let t = ((ux - sg.ax) * sg.dx + (uz - sg.az) * sg.dz) * sg.invLen2;
-        if (t < 0) t = 0;
-        else if (t > 1) t = 1;
-        const qx = sg.ax + sg.dx * t;
-        const qz = sg.az + sg.dz * t;
-        const d2 = (ux - qx) * (ux - qx) + (uz - qz) * (uz - qz);
-        if (d2 < minD2) minD2 = d2;
-      }
-      dFlank = Math.sqrt(minD2) - c.halfWU;
-    }
-
-    const dBox =
-      Math.hypot(Math.max(dFlank, 0), Math.max(lonOver, 0)) +
-      Math.min(Math.max(dFlank, lonOver), 0);
-    return { dFlank, lonOver, dBox };
-  };
-
   const sampleAlongCorridor = (c, sTarget) => {
     const s = clampVal(sTarget, 0, c.totalLen);
     const segs = c.segs;
@@ -1938,7 +1971,6 @@ export function buildMultiTrackStationComplexGeometry(
       const sg = segs[i];
       if (s <= sg.s0 + sg.len || i === segs.length - 1) {
         const t = sg.len > 1e-6 ? clampVal((s - sg.s0) / sg.len, 0, 1) : 0;
-        // Smooth tangent across interior vertices
         let tx = sg.ux;
         let tz = sg.uz;
         if (t < 0.25 && i > 0) {
@@ -1956,6 +1988,7 @@ export function buildMultiTrackStationComplexGeometry(
         return {
           x: sg.ax + sg.dx * t,
           z: sg.az + sg.dz * t,
+          railTopY: sg.ay + (sg.by - sg.ay) * t,
           ux: tx,
           uz: tz,
           rx: tz,
@@ -1964,8 +1997,36 @@ export function buildMultiTrackStationComplexGeometry(
       }
     }
     const last = segs[segs.length - 1];
-    return { x: last.bx, z: last.bz, ux: last.ux, uz: last.uz, rx: last.uz, rz: -last.ux };
+    return {
+      x: last.bx,
+      z: last.bz,
+      railTopY: last.by,
+      ux: last.ux,
+      uz: last.uz,
+      rx: last.uz,
+      rz: -last.ux
+    };
   };
+
+  const pointDistToCorridor2D = (c, ux, uz) => {
+    let minD2 = Infinity;
+    for (let i = 0; i < c.segs.length; i++) {
+      const sg = c.segs[i];
+      let t = ((ux - sg.ax) * sg.dx + (uz - sg.az) * sg.dz) * sg.invLen2;
+      if (t < 0) t = 0;
+      else if (t > 1) t = 1;
+      const dx = ux - (sg.ax + sg.dx * t);
+      const dz = uz - (sg.az + sg.dz * t);
+      const d2 = dx * dx + dz * dz;
+      if (d2 < minD2) minD2 = d2;
+    }
+    return Math.sqrt(minD2);
+  };
+
+  const isClearTracksOnly = (ux, uz, radU, yBot, yTop) =>
+    !trackQuery?.isBoxClearOfTracks || trackQuery.isBoxClearOfTracks(ux, uz, radU, yBot, yTop);
+  const isClearRoadsOnly = (ux, uz, radU, yBot, yTop) =>
+    !trackQuery?.isClearOfRoads || trackQuery.isClearOfRoads(ux, uz, radU, yBot, yTop);
 
   for (let si = 0; si < stationComplexes.length; si++) {
     const sc = stationComplexes[si];
@@ -1987,60 +2048,40 @@ export function buildMultiTrackStationComplexGeometry(
       const baseY = centerTerrY - 0.012;
       const wallTopY = centerTerrY + 3.8 * bldgHScale;
       const roofTopY = wallTopY + 0.60 * bldgHScale;
-      if (trackQuery?.isClearOfRoads && !trackQuery.isClearOfRoads(cx, cz, Math.hypot(halfL, halfW) + 0.004, baseY, roofTopY)) {
+      if (!isClearRoadsOnly(cx, cz, Math.hypot(halfL, halfW) + 0.004, baseY, roofTopY)) {
         continue;
       }
-      const colW = Math.max(0.40 * worldScale, 0.0040);
-
-      pushOrientedSteelBox(cx, cz, ux, uz, rx, rz, -halfL, +halfL, -halfW, +halfW, baseY, centerTerrY + 0.45 * bldgHScale, steelMid);
-      pushOrientedSteelBox(cx, cz, ux, uz, rx, rz, -halfL * 1.12, +halfL * 1.12, -halfW * 1.12, +halfW * 1.12, wallTopY, roofTopY, steelDark);
-      for (const sd of [-1, 1]) {
-        for (const sw of [-1, 1]) {
-          const d0 = sd * (halfL - colW);
-          const d1 = sd * halfL;
-          const w0 = sw * (halfW - colW);
-          const w1 = sw * halfW;
-          pushOrientedSteelBox(
-            cx, cz, ux, uz, rx, rz,
-            Math.min(d0, d1), Math.max(d0, d1),
-            Math.min(w0, w1), Math.max(w0, w1),
-            baseY, wallTopY, steelDark
-          );
-        }
-      }
-      const pt = (d, w, y) => [cx + ux * d + rx * w, y, cz + uz * d + rz * w];
-      const yG0 = centerTerrY + 0.45 * bldgHScale;
-      const yG1 = wallTopY;
-      pushGlassQuad(pt(-halfL, -halfW, yG0), pt(+halfL, -halfW, yG0), pt(+halfL, -halfW, yG1), pt(-halfL, -halfW, yG1), -rx, 0, -rz);
-      pushGlassQuad(pt(+halfL, +halfW, yG0), pt(-halfL, +halfW, yG0), pt(-halfL, +halfW, yG1), pt(+halfL, +halfW, yG1), rx, 0, rz);
-      pushGlassQuad(pt(-halfL, +halfW, yG0), pt(-halfL, -halfW, yG0), pt(-halfL, -halfW, yG1), pt(-halfL, +halfW, yG1), -ux, 0, -uz);
-      pushGlassQuad(pt(+halfL, -halfW, yG0), pt(+halfL, +halfW, yG0), pt(+halfL, +halfW, yG1), pt(+halfL, -halfW, yG1), ux, 0, uz);
+      pushGroundedBox(cx, cz, ux, uz, rx, rz, -halfL, +halfL, -halfW, +halfW, centerTerrY + 0.45 * bldgHScale, cPlinthStone);
+      pushElevatedBoxSafe(cx, cz, ux, uz, rx, rz, -halfL * 1.12, +halfL * 1.12, -halfW * 1.12, +halfW * 1.12, wallTopY, roofTopY, cCanopySteel);
       continue;
     }
 
-    const isMain = Boolean(sc.isMain);
-    frameTint.copy(steelDark).lerp(steelMid, (si % 3) * 0.18);
-
-    // 1. Build tight viaduct-hugging corridors in scene units (using exact stake-sampled `sc.corridors` when available)
+    // 1. Assemble 3D stake-sampled corridors for this station
     const rawCorridorsU = [];
     if (Array.isArray(sc.corridors) && sc.corridors.length > 0) {
       for (let ci = 0; ci < sc.corridors.length; ci++) {
         const rc = sc.corridors[ci];
         if (!rc.pts || rc.pts.length < 2) continue;
-        const ptsU = rc.pts.map(p => ({ x: p.x * worldScale, z: p.z * worldScale }));
-        const halfWU = Math.max(0.048, (rc.halfWM || 7.2) * worldScale);
-        const designYM = Number.isFinite(rc.designYM)
+        const halfWU = Math.max(0.048, (rc.halfWM || 7.0) * worldScale);
+        const baseDesignYM = Number.isFinite(rc.designYM)
           ? rc.designYM
           : (centerTerrY / elevScale + (rc.railRelElevM || 6.0));
-        const railTopY = designYM * elevScale + 0.022;
-        const sillY = Math.max(centerTerrY + 0.042, designYM * elevScale - 0.002);
-        const cu = prepareCorridorU(ptsU, halfWU, railTopY, sillY);
+        const ptsU = rc.pts.map(p => {
+          const ux = p.x * worldScale;
+          const uz = p.z * worldScale;
+          let py = (Number.isFinite(p.yM) ? p.yM : baseDesignYM) * elevScale + 0.022;
+          if (trackQuery?.sampleCorridorRailY) {
+            py = trackQuery.sampleCorridorRailY(rc.lineId || null, ux, uz, py);
+          }
+          return { x: ux, z: uz, railTopY: py };
+        });
+        const avgRailTopY = baseDesignYM * elevScale + 0.022;
+        const cu = prepareCorridorU(ptsU, halfWU, avgRailTopY, Boolean(rc.isIntercity), rc.lineId || null);
         if (cu) rawCorridorsU.push(cu);
       }
     }
 
     if (rawCorridorsU.length === 0 && arms.length > 0) {
-      // Fallback: pair opposite collinear arms into tight track-centered polylines
       const used = new Uint8Array(arms.length);
       for (let i = 0; i < arms.length; i++) {
         if (used[i]) continue;
@@ -2058,9 +2099,11 @@ export function buildMultiTrackStationComplexGeometry(
         }
         const relM = Number.isFinite(a0.railRelElevM) ? a0.railRelElevM : 6.2;
         const tightHalfU = Math.min(0.130, Math.max(0.056, (a0.widthM * 0.5) * 0.66 * worldScale));
+        const railTopY = centerTerrY + relM * elevScale + 0.022;
         const pFwd = {
           x: cx + Math.sin(a0.angle) * (a0.lenM * 0.85) * worldScale,
-          z: cz + Math.cos(a0.angle) * (a0.lenM * 0.85) * worldScale
+          z: cz + Math.cos(a0.angle) * (a0.lenM * 0.85) * worldScale,
+          railTopY
         };
         let pBwd;
         if (bestOpp >= 0) {
@@ -2068,23 +2111,24 @@ export function buildMultiTrackStationComplexGeometry(
           const a1 = arms[bestOpp];
           pBwd = {
             x: cx + Math.sin(a1.angle) * (a1.lenM * 0.85) * worldScale,
-            z: cz + Math.cos(a1.angle) * (a1.lenM * 0.85) * worldScale
+            z: cz + Math.cos(a1.angle) * (a1.lenM * 0.85) * worldScale,
+            railTopY
           };
         } else {
           pBwd = {
             x: cx - Math.sin(a0.angle) * 14 * worldScale,
-            z: cz - Math.cos(a0.angle) * 14 * worldScale
+            z: cz - Math.cos(a0.angle) * 14 * worldScale,
+            railTopY
           };
         }
-        const railTopY = centerTerrY + relM * elevScale + 0.022;
-        const sillY = Math.max(centerTerrY + 0.042, railTopY - 0.024);
-        const cu = prepareCorridorU([pBwd, { x: cx, z: cz }, pFwd], tightHalfU, railTopY, sillY);
+        const cu = prepareCorridorU([pBwd, { x: cx, z: cz, railTopY }, pFwd], tightHalfU, railTopY, Boolean(a0.isIntercity));
         if (cu) rawCorridorsU.push(cu);
       }
     }
     if (rawCorridorsU.length === 0) continue;
 
-    // Deduplicate nearly identical overlapping corridors (e.g. multiple IC lines terminating on the exact same deck)
+    // 2. Deduplicate ONLY co-linear corridors on the SAME elevation deck (`|dRailY| < 0.034`).
+    //    Crossing or grade-separated corridors remain completely independent 1st- and 2nd-level stations!
     const corridors = [];
     for (let i = 0; i < rawCorridorsU.length; i++) {
       const cand = rawCorridorsU[i];
@@ -2093,7 +2137,7 @@ export function buildMultiTrackStationComplexGeometry(
         const ex = corridors[j];
         const dot = Math.abs(cand.avgUx * ex.avgUx + cand.avgUz * ex.avgUz);
         const midDist = Math.hypot(cand.midX - ex.midX, cand.midZ - ex.midZ);
-        if (dot > 0.994 && midDist < 0.028) {
+        if (dot > 0.990 && midDist < 0.032 && Math.abs(cand.railTopY - ex.railTopY) < 0.034) {
           mergedInto = ex;
           break;
         }
@@ -2101,664 +2145,767 @@ export function buildMultiTrackStationComplexGeometry(
       if (mergedInto) {
         if (cand.totalLen > mergedInto.totalLen) {
           const bestW = Math.max(mergedInto.halfWU, cand.halfWU);
-          const bestR = Math.max(mergedInto.railTopY, cand.railTopY);
-          const bestS = Math.min(mergedInto.sillY, cand.sillY);
           Object.assign(mergedInto, cand);
           mergedInto.halfWU = bestW;
-          mergedInto.railTopY = bestR;
-          mergedInto.sillY = bestS;
         } else {
           mergedInto.halfWU = Math.max(mergedInto.halfWU, cand.halfWU);
-          mergedInto.railTopY = Math.max(mergedInto.railTopY, cand.railTopY);
-          mergedInto.sillY = Math.min(mergedInto.sillY, cand.sillY);
         }
       } else {
         corridors.push(cand);
       }
     }
 
-    // 2. Compute unified roof eave height strictly above ALL tracks touching the station footprint
-    let maxFootprintRailY = -Infinity;
+    // Sort from lowest level (L1) to highest level (L2 crossing viaduct above)
+    corridors.sort((a, b) => a.railTopY - b.railTopY);
+
+    // Deterministic masonry palette (~78% iconic Yurakucho warm red-brick, ~22% Tokyo warm stone-concrete)
+    const stHash = Math.abs(Math.sin(sc.x * 0.0173 + sc.z * 0.0291 + si * 7.13) * 43758.5453);
+    const useRedBrick = (stHash - Math.floor(stHash)) < 0.78;
+    const masWallCol = useRedBrick ? cBrickMain : cStoneMain;
+    const masPierCol = useRedBrick ? cBrickPier : cStonePier;
+
+    let stationGroundedCount = 0;
+
+    // =========================================================================
+    // 3. Build Each Independent Elevated Arched-Viaduct Station Corridor
+    // =========================================================================
     for (let ci = 0; ci < corridors.length; ci++) {
       const c = corridors[ci];
-      if (c.railTopY > maxFootprintRailY) maxFootprintRailY = c.railTopY;
-      if (trackQuery?.maxRailYInRadius) {
-        for (let pi = 0; pi < c.pts.length; pi++) {
-          const pt = c.pts[pi];
-          const nearY = trackQuery.maxRailYInRadius(pt.x, pt.z, c.halfWU + 0.045);
-          if (Number.isFinite(nearY) && nearY > maxFootprintRailY) {
-            maxFootprintRailY = nearY;
-          }
-        }
-      }
-    }
-    if (!Number.isFinite(maxFootprintRailY)) {
-      maxFootprintRailY = centerTerrY + 6.0 * elevScale + 0.022;
-    }
 
-    // Sleek, low-profile canopy clearance: +0.064 (~5.0m) above highest rail top (clears 4.4m train gauge cleanly)
-    const yEave = Math.max(centerTerrY + 0.095, maxFootprintRailY + 0.064);
-    const vaultRise = (isMain ? 2.15 : 1.55) * bldgHScale;
-    const colW = Math.max(0.42 * worldScale, 0.0045);
-    const beamH = Math.max(0.38 * bldgHScale, 0.0048);
-    const purlinW = colW * 0.72;
-    const purlinH = beamH * 0.76;
-    const glassRoofLift = beamH * 0.48;
+      // Determine exact track/platform lateral dimensions strictly clearing Check-14 `gaugeU` & `s.hwU`
+      const ownHwU = Math.max(0.024, c.halfWU - 0.012);
+      const ownGaugeU = Math.max(0.018, ownHwU - 0.012);
+      const platSides = c.halfWU <= 0.058 ? [1] : [-1, 1];
+      const wPlatInner = ownGaugeU + 0.0036;
+      const wViaduct = Math.min(0.1460, Math.max(ownHwU + 0.0225, wPlatInner + 0.0310));
+      const wPlatOuter = wViaduct - 0.0028;
+      const wArch = wViaduct - 0.0015;
+      const latPostAbs = 0.5 * (wPlatInner + wPlatOuter);
 
-    // Helper: check tracks only vs roads only along thin wall strips so walls never falsely collide
-    // with the station's own interior elevated tracks, while cleanly bridging over crossing roads/tracks!
-    const isClearTracksOnly = (ux, uz, radU, yBot, yTop) =>
-      !trackQuery?.isBoxClearOfTracks || trackQuery.isBoxClearOfTracks(ux, uz, radU, yBot, yTop);
-    const isClearRoadsOnly = (ux, uz, radU, yBot, yTop) =>
-      !trackQuery?.isClearOfRoads || trackQuery.isClearOfRoads(ux, uz, radU, yBot, yTop);
-
-    const wallTrackRad = colW * 0.5 + 0.0065;
-    const wallRoadRad = colW * 0.5 + 0.0085;
-    const isWallSegClearOfTracks = (x0, z0, x1, z1, yBot, yTop) => {
-      const len = Math.hypot(x1 - x0, z1 - z0);
-      const n = Math.max(3, Math.ceil(len / 0.016) + 1);
-      for (let i = 0; i < n; i++) {
-        const t = i / (n - 1);
-        if (!isClearTracksOnly(x0 + (x1 - x0) * t, z0 + (z1 - z0) * t, wallTrackRad, yBot, yTop)) {
-          return false;
-        }
-      }
-      return true;
-    };
-    const isWallSegClearOfRoads = (x0, z0, x1, z1, yBot, yTop) => {
-      const len = Math.hypot(x1 - x0, z1 - z0);
-      const n = Math.max(3, Math.ceil(len / 0.014) + 1);
-      for (let i = 0; i < n; i++) {
-        const t = i / (n - 1);
-        if (!isClearRoadsOnly(x0 + (x1 - x0) * t, z0 + (z1 - z0) * t, wallRoadRad, yBot, yTop)) {
-          return false;
-        }
-      }
-      return true;
-    };
-    const maxTrackYAlongWallSeg = (x0, z0, x1, z1) => {
-      if (!trackQuery?.maxRailYInRadius) return -Infinity;
-      const len = Math.hypot(x1 - x0, z1 - z0);
-      const n = Math.max(3, Math.ceil(len / 0.018) + 1);
-      let maxY = -Infinity;
-      for (let i = 0; i < n; i++) {
-        const t = i / (n - 1);
-        const y = trackQuery.maxRailYInRadius(x0 + (x1 - x0) * t, z0 + (z1 - z0) * t, colW + 0.022);
-        if (Number.isFinite(y) && y > maxY) maxY = y;
-      }
-      return maxY;
-    };
-
-    const emitStraddlingPortalBents = (cRef) => {
-      const wRef = cRef.halfWU;
-      const bCount = Math.max(3, Math.round(cRef.totalLen / (7.5 * worldScale)));
-      const bStep = cRef.totalLen / bCount;
-      for (let bi = 0; bi <= bCount; bi++) {
-        if (bi !== 0 && bi !== bCount && (bi % 2) !== 0) continue;
-        const sl = sampleAlongCorridor(cRef, bi * bStep);
-        for (const side of [-1, 1]) {
-          const latEave = side * (wRef - colW * 0.5);
-          const xEave = sl.x + sl.rx * latEave;
-          const zEave = sl.z + sl.rz * latEave;
-          for (let extraU = 0.016; extraU <= 0.160; extraU += 0.012) {
-            const latOut = side * (wRef + extraU);
-            const pxOut = sl.x + sl.rx * latOut;
-            const pzOut = sl.z + sl.rz * latOut;
-            const gYOut = Math.max(0.004, sampleTerrainY(pxOut, pzOut));
-            if (yEave <= gYOut + 0.025) continue;
-            if (!isClearRoadsOnly(pxOut, pzOut, colW + 0.009, gYOut, gYOut + 0.045)) continue;
-            if (!isClearTracksOnly(pxOut, pzOut, colW + 0.007, gYOut + 0.004, yEave + beamH)) continue;
-            if (!isWallSegClearOfTracks(xEave, zEave, pxOut, pzOut, yEave - 0.004, yEave + beamH)) continue;
-
-            pushOrientedSteelBox(
-              pxOut, pzOut, sl.ux, sl.uz, sl.rx, sl.rz,
-              -colW * 0.55, colW * 0.55, -colW * 0.55, colW * 0.55,
-              gYOut - 0.014, yEave + beamH * 0.85, frameTint
-            );
-            pushBeam3D(
-              xEave, yEave, zEave,
-              pxOut, yEave, pzOut,
-              colW * 1.05, beamH * 0.88, frameTint
-            );
-            break;
-          }
-        }
-      }
-    };
-
-    // =========================================================================
-    // CASE A: Single Track Corridor — Grounded Track-Hugging Train Hall
-    // =========================================================================
-    if (corridors.length === 1) {
-      const c = corridors[0];
-      const w = c.halfWU;
-      const midW = w * 0.52;
-      const yMid = yEave + vaultRise * 0.68;
-      const yRidge = yEave + vaultRise;
-      const bayCount = Math.max(3, Math.round(c.totalLen / (7.5 * worldScale)));
+      const nominalBayU = 10.6 * worldScale;
+      const bayCount = Math.max(3, Math.round(c.totalLen / nominalBayU));
       const bayStep = c.totalLen / bayCount;
+      const pierHalfD = Math.min(0.0085, bayStep * 0.12);
 
-      const slices = [];
+      const slices = new Array(bayCount + 1);
       for (let bi = 0; bi <= bayCount; bi++) {
-        slices.push(sampleAlongCorridor(c, bi * bayStep));
+        slices[bi] = sampleAlongCorridor(c, bi * bayStep);
       }
 
       const slicePt = (sl, lat, y) => [sl.x + sl.rx * lat, y, sl.z + sl.rz * lat];
-      let groundedColCount = 0;
 
-      // Transverse portal arch ribs & FULL-HEIGHT GROUNDED side columns (NEVER dangling in mid-air!)
+      // 3a. Evaluate & emit grounded masonry viaduct piers (`拱桥桥墩`) where clear of ground roads & lower tracks
+      const pierGrounded = new Uint8Array(bayCount + 1);
       for (let bi = 0; bi <= bayCount; bi++) {
         const sl = slices[bi];
-        const pL = slicePt(sl, -w, yEave);
-        const pML = slicePt(sl, -midW, yMid);
-        const pC = slicePt(sl, 0, yRidge);
-        const pMR = slicePt(sl, +midW, yMid);
-        const pR = slicePt(sl, +w, yEave);
+        const yCorniceBot = sl.railTopY - 0.0074;
+        let maxG = -Infinity;
+        let minG = Infinity;
+        let clearPier = true;
 
-        pushBeam3D(pL[0], pL[1], pL[2], pML[0], pML[1], pML[2], colW, beamH * 0.86, frameTint);
-        pushBeam3D(pML[0], pML[1], pML[2], pC[0], pC[1], pC[2], colW, beamH * 0.86, steelLight);
-        pushBeam3D(pC[0], pC[1], pC[2], pMR[0], pMR[1], pMR[2], colW, beamH * 0.86, steelLight);
-        pushBeam3D(pMR[0], pMR[1], pMR[2], pR[0], pR[1], pR[2], colW, beamH * 0.86, frameTint);
+        for (const latF of [-0.96, -0.48, 0.0, +0.48, +0.96]) {
+          const px = sl.x + sl.rx * (wArch * latF);
+          const pz = sl.z + sl.rz * (wArch * latF);
+          const gHere = Math.max(0.003, sampleTerrainY(px, pz));
+          if (gHere > maxG) maxG = gHere;
+          if (gHere < minG) minG = gHere;
+          if (!isClearRoadsOnly(px, pz, pierHalfD + 0.0065, gHere - 0.010, gHere + 0.044)) {
+            clearPier = false;
+            break;
+          }
+          // Check only lower tracks strictly below this corridor's railTopY (`yTop = sl.railTopY - 0.009`)
+          if (!isClearTracksOnly(px, pz, pierHalfD + 0.0075, gHere + 0.003, sl.railTopY - 0.009)) {
+            clearPier = false;
+            break;
+          }
+        }
 
-        for (const side of [-1, 1]) {
-          const px = sl.x + sl.rx * (side * (w - colW * 0.5));
-          const pz = sl.z + sl.rz * (side * (w - colW * 0.5));
-          const gY = Math.max(0.004, sampleTerrainY(px, pz));
-          // Column MUST reach all the way into the ground (`gY - 0.014`); if blocked by a road/track, omit cleanly (zero floating legs!)
-          if (
-            yEave > gY + 0.015 &&
-            isClearTracksOnly(px, pz, colW + 0.006, gY + 0.004, yEave) &&
-            isClearRoadsOnly(px, pz, colW + 0.008, gY, gY + 0.045)
-          ) {
-            pushOrientedSteelBox(
-              px, pz, sl.ux, sl.uz, sl.rx, sl.rz,
-              -colW * 0.5, colW * 0.5, -colW * 0.5, colW * 0.5,
-              gY - 0.014, yEave + beamH * 0.8, frameTint
+        if (clearPier && yCorniceBot > maxG + 0.016) {
+          pierGrounded[bi] = 1;
+          stationGroundedCount++;
+
+          // Grounded stone pier plinth + full-width brick/stone pier shaft
+          const plinthTop = Math.min(yCorniceBot - 0.004, maxG + 0.0095);
+          pushGroundedBox(
+            sl.x, sl.z, sl.ux, sl.uz, sl.rx, sl.rz,
+            -pierHalfD - 0.0022, +pierHalfD + 0.0022,
+            -wArch - 0.0024, +wArch + 0.0024,
+            plinthTop,
+            cPlinthStone
+          );
+          pushGroundedBox(
+            sl.x, sl.z, sl.ux, sl.uz, sl.rx, sl.rz,
+            -pierHalfD, +pierHalfD,
+            -wArch, +wArch,
+            yCorniceBot,
+            masPierCol
+          );
+          // Subtle outer pilaster relief strips on both facades (like JR Yurakucho brick pilasters!)
+          for (const side of [-1, 1]) {
+            const wPil0 = side < 0 ? -wArch - 0.0018 : +wArch - 0.0010;
+            const wPil1 = side < 0 ? -wArch + 0.0010 : +wArch + 0.0018;
+            pushGroundedBox(
+              sl.x, sl.z, sl.ux, sl.uz, sl.rx, sl.rz,
+              -pierHalfD * 0.72, +pierHalfD * 0.72,
+              wPil0, wPil1,
+              yCorniceBot,
+              masPierCol
             );
-            groundedColCount++;
           }
         }
       }
 
-      // Straddling Portal Bents (`门式跨路落地钢架`) when a longitudinal road runs directly under the station
-      if (groundedColCount < 4) {
-        emitStraddlingPortalBents(c);
-      }
+      // Helper: emit a 7-segment 3D concave masonry arch (`⌒`) between sliceA (at +dInsetA) and sliceB (at -dInsetB)
+      const emitArchedViaductSpan = (sA, dOffA, sB, dOffB, ySpringA, ySpringB, crownRiseMin, allowShopBay, bayIdx) => {
+        const ax = sA.x + sA.ux * dOffA;
+        const az = sA.z + sA.uz * dOffA;
+        const bx = sB.x + sB.ux * dOffB;
+        const bz = sB.z + sB.uz * dOffB;
+        const dx = bx - ax;
+        const dz = bz - az;
+        const spanU = Math.hypot(dx, dz);
+        if (spanU < 0.014) return;
 
-      const purlinOffsets = [
-        { lat: -w + purlinW * 0.5, y: yEave, col: frameTint },
-        { lat: +w - purlinW * 0.5, y: yEave, col: frameTint },
-        { lat: -midW, y: yMid, col: steelMid },
-        { lat: +midW, y: yMid, col: steelMid },
-        { lat: 0, y: yRidge, col: steelLight }
-      ];
-      const roofProfile = [
-        [-w, yEave + glassRoofLift],
-        [-midW, yMid + glassRoofLift],
-        [0, yRidge + glassRoofLift],
-        [+midW, yMid + glassRoofLift],
-        [+w, yEave + glassRoofLift]
-      ];
+        const tx = dx / spanU;
+        const tz = dz / spanU;
+        const rx = tz;
+        const rz = -tx;
 
-      for (let bi = 0; bi < bayCount; bi++) {
-        const s0 = slices[bi];
-        const s1 = slices[bi + 1];
+        const yTopA = sA.railTopY - 0.0072;
+        const yTopB = sB.railTopY - 0.0072;
+        const spandrelWaist = 0.0052;
+        const yCrownTarget = Math.min(0.5 * (yTopA + yTopB) - spandrelWaist, Math.max(ySpringA, ySpringB) + Math.max(crownRiseMin, spanU * 0.34));
 
-        for (let pi = 0; pi < purlinOffsets.length; pi++) {
-          const po = purlinOffsets[pi];
-          const a = slicePt(s0, po.lat, po.y);
-          const b = slicePt(s1, po.lat, po.y);
-          pushBeam3D(a[0], a[1], a[2], b[0], b[1], b[2], purlinW, purlinH, po.col);
+        const maxEstRise = Math.max(0.010, Math.max(yTopA, yTopB) - Math.min(ySpringA, ySpringB));
+        const ARCH_SEGS = Math.max(10, Math.ceil(maxEstRise / 0.008) * 2);
+        const archPts = new Array(ARCH_SEGS + 1);
+        for (let k = 0; k <= ARCH_SEGS; k++) {
+          const theta = Math.PI * (1.0 - k / ARCH_SEGS);
+          const v = 0.5 * (1.0 - Math.cos(theta));
+          const prof = Math.sin(theta);
+          const yTopHere = yTopA * (1 - v) + yTopB * v;
+          const ySpHere = ySpringA * (1 - v) + ySpringB * v;
+          const rise = Math.max(0.0025, Math.min(yTopHere - 0.0040, yCrownTarget) - ySpHere);
+          const yArch = Math.min(yTopHere - 0.0038, ySpHere + rise * prof);
+          const yRingOuter = Math.min(yTopHere - 0.0014, yArch + 0.0036);
+          archPts[k] = {
+            x: ax + dx * v,
+            z: az + dz * v,
+            yTop: yTopHere,
+            yArch,
+            yRingOuter
+          };
         }
 
-        for (let r = 0; r < 4; r++) {
-          const [wA, yA] = roofProfile[r];
-          const [wB, yB] = roofProfile[r + 1];
-          pushGlassQuad(
-            slicePt(s0, wA, yA),
-            slicePt(s1, wA, yA),
-            slicePt(s1, wB, yB),
-            slicePt(s0, wB, yB),
-            0, 1, 0
-          );
+        const ringProtrude = 0.0012;
+        for (let k = 0; k < ARCH_SEGS; k++) {
+          const A = archPts[k];
+          const B = archPts[k + 1];
+
+          for (const side of [-1, 1]) {
+            const wFace = side * wArch;
+            const wRing = side * (wArch + ringProtrude);
+
+            // Upper brick/stone spandrel wall above stone arch ring (subdivided into horizontal masonry courses)
+            const maxSpH = Math.max(A.yTop - A.yRingOuter, B.yTop - B.yRingOuter);
+            const spCourses = Math.max(1, Math.ceil(maxSpH / 0.012));
+            for (let scIdx = 0; scIdx < spCourses; scIdx++) {
+              const f0 = scIdx / spCourses;
+              const f1 = (scIdx + 1) / spCourses;
+              const ya0 = A.yRingOuter + (A.yTop - A.yRingOuter) * f0;
+              const ya1 = A.yRingOuter + (A.yTop - A.yRingOuter) * f1;
+              const yb0 = B.yRingOuter + (B.yTop - B.yRingOuter) * f0;
+              const yb1 = B.yRingOuter + (B.yTop - B.yRingOuter) * f1;
+              const spA0 = [A.x + rx * wFace, ya0, A.z + rz * wFace];
+              const spB0 = [B.x + rx * wFace, yb0, B.z + rz * wFace];
+              const spB1 = [B.x + rx * wFace, yb1, B.z + rz * wFace];
+              const spA1 = [A.x + rx * wFace, ya1, A.z + rz * wFace];
+              pushFrameQuad(spA0, spB0, spB1, spA1, side * rx, 0, side * rz, masWallCol);
+            }
+
+            // Sculpted 3D pale limestone arch voussoir ring (`石砌拱券`)
+            const rgA0 = [A.x + rx * wRing, A.yArch,      A.z + rz * wRing];
+            const rgB0 = [B.x + rx * wRing, B.yArch,      B.z + rz * wRing];
+            const rgB1 = [B.x + rx * wRing, B.yRingOuter, B.z + rz * wRing];
+            const rgA1 = [A.x + rx * wRing, A.yRingOuter, A.z + rz * wRing];
+            pushFrameQuad(rgA0, rgB0, rgB1, rgA1, side * rx, 0, side * rz, cArchRing);
+          }
+
+          // Continuous concave barrel-arch masonry vault soffit spanning [-wArch .. +wArch]
+          const vAL = [A.x - rx * (wArch + ringProtrude), A.yArch, A.z - rz * (wArch + ringProtrude)];
+          const vAR = [A.x + rx * (wArch + ringProtrude), A.yArch, A.z + rz * (wArch + ringProtrude)];
+          const vBR = [B.x + rx * (wArch + ringProtrude), B.yArch, B.z + rz * (wArch + ringProtrude)];
+          const vBL = [B.x - rx * (wArch + ringProtrude), B.yArch, B.z - rz * (wArch + ringProtrude)];
+          const dy = B.yArch - A.yArch;
+          const ds = Math.max(1e-5, spanU / ARCH_SEGS);
+          pushFrameQuad(vAL, vAR, vBR, vBL, tx * dy, -ds, tz * dy, cVaultSoffit);
         }
 
-        for (const side of [-1, 1]) {
-          const wGlass = side * (w - colW * 0.5);
-          const p0x = s0.x + s0.rx * wGlass, p0z = s0.z + s0.rz * wGlass;
-          const p1x = s1.x + s1.rx * wGlass, p1z = s1.z + s1.rz * wGlass;
-          const mx = (p0x + p1x) * 0.5, mz = (p0z + p1z) * 0.5;
-          const gY0 = Math.max(0.004, sampleTerrainY(p0x, p0z));
-          const gY1 = Math.max(0.004, sampleTerrainY(p1x, p1z));
-          const gYM = Math.max(0.004, sampleTerrainY(mx, mz));
-          const gYMax = Math.max(gY0, gY1, gYM);
-          const gYMin = Math.min(gY0, gY1, gYM);
-
-          const clearGroundToEave =
-            isWallSegClearOfTracks(p0x, p0z, p1x, p1z, gYMin + 0.004, yEave) &&
-            isWallSegClearOfRoads(p0x, p0z, p1x, p1z, gYMin, gYMax + 0.045);
-
-          if (clearGroundToEave && yEave > gYMax + 0.015) {
-            // Full-height grounded glass curtain wall + embedded steel ground plinth + intermediate transoms!
-            const plinthTop = gYMax + 0.0055;
-            pushBeam3D(p0x, gYMin - 0.014, p0z, p1x, gYMin - 0.014, p1z, colW * 1.05, (plinthTop - (gYMin - 0.014)), steelMid);
-            pushGlassQuad(
-              [p0x, plinthTop, p0z],
-              [p1x, plinthTop, p1z],
-              [p1x, yEave, p1z],
-              [p0x, yEave, p0z],
-              side * s0.rx, 0, side * s0.rz
-            );
-            const wallSpan = yEave - plinthTop;
-            const nTransoms = Math.floor(wallSpan / 0.062);
-            for (let ti = 1; ti <= nTransoms; ti++) {
-              const yT = plinthTop + (wallSpan * ti) / (nTransoms + 1);
-              pushBeam3D(p0x, yT, p0z, p1x, yT, p1z, purlinW * 0.85, purlinH * 0.60, steelMid);
+        // Under-Viaduct Arched Small Commercial Mall (`ガード下拱形小商场` + JR Station Entrance, matching Image 1!)
+        if (allowShopBay) {
+          let gMaxShop = -Infinity;
+          let gMinShop = Infinity;
+          for (const vf of [0.0, 0.5, 1.0]) {
+            const sx = ax + dx * vf;
+            const sz = az + dz * vf;
+            for (const lf of [-0.85, 0.0, +0.85]) {
+              const g = Math.max(0.003, sampleTerrainY(sx + rx * (wArch * lf), sz + rz * (wArch * lf)));
+              if (g > gMaxShop) gMaxShop = g;
+              if (g < gMinShop) gMinShop = g;
             }
-          } else {
-            // Road or crossing track passes under this specific bay -> clean lintel portal bridge overhead (zero floating legs!)
-            let lintelY = gYMax + 0.064;
-            if (!isWallSegClearOfTracks(p0x, p0z, p1x, p1z, lintelY, yEave)) {
-              const trY = maxTrackYAlongWallSeg(p0x, p0z, p1x, p1z);
-              if (Number.isFinite(trY)) lintelY = Math.max(lintelY, trY + 0.060);
-            }
-            if (yEave > lintelY + 0.012 && isWallSegClearOfTracks(p0x, p0z, p1x, p1z, lintelY, yEave)) {
-              pushGlassQuad(
-                [p0x, lintelY, p0z],
-                [p1x, lintelY, p1z],
-                [p1x, yEave, p1z],
-                [p0x, yEave, p0z],
-                side * s0.rx, 0, side * s0.rz
+          }
+
+          const yCrown = archPts[Math.floor(ARCH_SEGS * 0.5)].yArch;
+          const clearArchH = yCrown - gMaxShop;
+          if (clearArchH >= 0.028) {
+            const isEntranceBay = bayIdx === Math.floor(bayCount * 0.5);
+            const headerCol = isEntranceBay
+              ? cJrGreen
+              : cShopHeaders[(si + bayIdx * 3 + ci) % cShopHeaders.length];
+            const ySillTop = gMaxShop + 0.0035;
+            const yTransom = gMaxShop + clearArchH * 0.62;
+            const yHeaderBot = Math.max(ySillTop + 0.010, yTransom - 0.0085);
+
+            for (const side of [-1, 1]) {
+              const wGlass = side * (wArch - 0.0046);
+              const wFrame = side * (wArch - 0.0034);
+              const wAwning = side * (wArch - 0.0014);
+              const wBack = side * (wArch - 0.0105);
+
+              // Grounded shop threshold sill
+              pushGroundedBox(
+                ax + dx * 0.5, az + dz * 0.5,
+                tx, tz, rx, rz,
+                -spanU * 0.5, +spanU * 0.5,
+                Math.min(wFrame, wBack), Math.max(wFrame, wBack),
+                ySillTop,
+                cShopFrame
               );
-              pushBeam3D(p0x, lintelY, p0z, p1x, lintelY, p1z, colW * 0.95, purlinH * 0.85, frameTint);
+
+              // Warm-lit interior shop backwall behind glass so daytime storefronts have cozy depth
+              const bkCourses = Math.max(1, Math.ceil((yHeaderBot - ySillTop) / 0.022));
+              for (let bcIdx = 0; bcIdx < bkCourses; bcIdx++) {
+                const y0c = ySillTop + ((yHeaderBot - ySillTop) * bcIdx) / bkCourses;
+                const y1c = ySillTop + ((yHeaderBot - ySillTop) * (bcIdx + 1)) / bkCourses;
+                const bkA0 = [ax + rx * wBack, y0c, az + rz * wBack];
+                const bkB0 = [bx + rx * wBack, y0c, bz + rz * wBack];
+                const bkB1 = [bx + rx * wBack, y1c, bz + rz * wBack];
+                const bkA1 = [ax + rx * wBack, y1c, az + rz * wBack];
+                pushFrameQuad(bkA0, bkB0, bkB1, bkA1, side * rx, 0, side * rz, cShopBack);
+              }
+
+              // Storefront lower display glass (`glassGeo` -> warm night glow!)
+              const glA0 = [ax + rx * wGlass, ySillTop, az + rz * wGlass];
+              const glB0 = [bx + rx * wGlass, ySillTop, bz + rz * wGlass];
+              const glB1 = [bx + rx * wGlass, yHeaderBot, bz + rz * wGlass];
+              const glA1 = [ax + rx * wGlass, yHeaderBot, az + rz * wGlass];
+              pushGlassQuad(glA0, glB0, glB1, glA1, side * rx, 0, side * rz);
+
+              // Shopfront signheader / cafe awning / JR station green portal banner
+              pushElevatedBoxSafe(
+                ax + dx * 0.5, az + dz * 0.5,
+                tx, tz, rx, rz,
+                -spanU * 0.48, +spanU * 0.48,
+                Math.min(wGlass, wAwning), Math.max(wGlass, wAwning),
+                yHeaderBot, yTransom,
+                headerCol
+              );
+              if (isEntranceBay) {
+                // Crisp ivory JR station nameplate strip (`JR 有楽町駅` style) centered on the green portal header
+                const wSign = side * (wArch - 0.0010);
+                const sgA0 = [ax + dx * 0.24 + rx * wSign, yHeaderBot + 0.0020, az + dz * 0.24 + rz * wSign];
+                const sgB0 = [ax + dx * 0.76 + rx * wSign, yHeaderBot + 0.0020, az + dz * 0.76 + rz * wSign];
+                const sgB1 = [ax + dx * 0.76 + rx * wSign, yTransom - 0.0018,   az + dz * 0.76 + rz * wSign];
+                const sgA1 = [ax + dx * 0.24 + rx * wSign, yTransom - 0.0018,   az + dz * 0.24 + rz * wSign];
+                pushFrameQuad(sgA0, sgB0, sgB1, sgA1, side * rx, 0, side * rz, cJrSignWhite);
+              }
+
+              // Dark charcoal horizontal transom bar & 2 grounded vertical storefront mullions
+              pushElevatedBoxSafe(
+                ax + dx * 0.5, az + dz * 0.5,
+                tx, tz, rx, rz,
+                -spanU * 0.5, +spanU * 0.5,
+                Math.min(wGlass, wFrame) - 0.0008, Math.max(wGlass, wFrame) + 0.0008,
+                yTransom, yTransom + 0.0024,
+                cShopFrame
+              );
+              for (const mf of [0.33, 0.67]) {
+                pushGroundedBox(
+                  ax + dx * mf, az + dz * mf,
+                  tx, tz, rx, rz,
+                  -0.0014, +0.0014,
+                  Math.min(wGlass, wFrame) - 0.0006, Math.max(wGlass, wFrame) + 0.0006,
+                  yHeaderBot,
+                  cShopFrame
+                );
+              }
+
+              // Arched upper fanlight lunette glazing + dark lunette arch frame inside the arch crown
+              for (let k = 0; k < ARCH_SEGS; k++) {
+                const A = archPts[k];
+                const B = archPts[k + 1];
+                const ya = Math.max(yTransom + 0.0020, A.yArch);
+                const yb = Math.max(yTransom + 0.0020, B.yArch);
+                if (ya > yTransom + 0.0025 || yb > yTransom + 0.0025) {
+                  pushGlassQuad(
+                    [A.x + rx * wGlass, yTransom + 0.0020, A.z + rz * wGlass],
+                    [B.x + rx * wGlass, yTransom + 0.0020, B.z + rz * wGlass],
+                    [B.x + rx * wGlass, yb,                B.z + rz * wGlass],
+                    [A.x + rx * wGlass, ya,                A.z + rz * wGlass],
+                    side * rx, 0, side * rz
+                  );
+                  pushBeam3DElevated(
+                    A.x + rx * wFrame, ya - 0.0016, A.z + rz * wFrame,
+                    B.x + rx * wFrame, yb - 0.0016, B.z + rz * wFrame,
+                    0.0020, 0.0022, cShopFrame
+                  );
+                }
+              }
             }
           }
         }
-      }
-      continue;
-    }
-
-    // =========================================================================
-    // CASE B: Multi-Corridor Crossing / Parallel Hub — Grounded 2D `round`-Fillet
-    //         (`sminCircular`) Smooth Union Hall (100% Grounded, Zero Dangling Legs!)
-    // =========================================================================
-    const rRoundU = (isMain ? 8.2 : 6.2) * worldScale;
-
-    const evalUnionAt = (ux, uz) => {
-      let dFoot = Infinity;
-      let dFlank = Infinity;
-      let wSum = 0;
-      let halfWSum = 0;
-      let onPortalPlane = false;
-
-      for (let ci = 0; ci < corridors.length; ci++) {
-        const c = corridors[ci];
-        const res = evalSingleCorridorSdf(c, ux, uz);
-        dFoot = ci === 0 ? res.dBox : sminCircular(dFoot, res.dBox, rRoundU);
-        dFlank = ci === 0 ? res.dFlank : sminCircular(dFlank, res.dFlank, rRoundU);
-        if (Math.abs(res.lonOver) <= 0.0070 && res.dFlank <= -0.0032) {
-          onPortalPlane = true;
-        }
-        const wt = 1 / ((Math.max(0, res.dBox) + 0.025) * (Math.max(0, res.dBox) + 0.025));
-        wSum += wt;
-        halfWSum += wt * c.halfWU;
-      }
-
-      const localW = wSum > 0 ? halfWSum / wSum : 0.08;
-      const tVault = clampVal(-dFlank / Math.max(0.045, localW), 0, 1);
-      const yRoof = yEave + vaultRise * Math.sin(tVault * Math.PI * 0.5);
-      return { dFoot, dFlank, localW, yRoof, onPortalPlane };
-    };
-
-    let bMinX = Infinity, bMaxX = -Infinity, bMinZ = Infinity, bMaxZ = -Infinity;
-    for (let ci = 0; ci < corridors.length; ci++) {
-      const c = corridors[ci];
-      if (c.minX < bMinX) bMinX = c.minX;
-      if (c.maxX > bMaxX) bMaxX = c.maxX;
-      if (c.minZ < bMinZ) bMinZ = c.minZ;
-      if (c.maxZ > bMaxZ) bMaxZ = c.maxZ;
-    }
-    const padU = rRoundU + 0.025;
-    bMinX -= padU; bMaxX += padU;
-    bMinZ -= padU; bMaxZ += padU;
-
-    const spanX = bMaxX - bMinX;
-    const spanZ = bMaxZ - bMinZ;
-    const stepU = Math.max(0.015, Math.max(spanX, spanZ) / 108);
-    const nx = Math.max(4, Math.ceil(spanX / stepU));
-    const nz = Math.max(4, Math.ceil(spanZ / stepU));
-    const dxU = spanX / nx;
-    const dzU = spanZ / nz;
-    const stride = nx + 1;
-    const nVerts = stride * (nz + 1);
-
-    const gX = new Float32Array(nVerts);
-    const gZ = new Float32Array(nVerts);
-    const gD = new Float32Array(nVerts);
-    const gYR = new Float32Array(nVerts);
-
-    for (let iz = 0; iz <= nz; iz++) {
-      const uz = bMinZ + iz * dzU;
-      for (let ix = 0; ix <= nx; ix++) {
-        const ux = bMinX + ix * dxU;
-        const idx = iz * stride + ix;
-        const ev = evalUnionAt(ux, uz);
-        gX[idx] = ux;
-        gZ[idx] = uz;
-        gD[idx] = ev.dFoot;
-        gYR[idx] = ev.yRoof + glassRoofLift;
-      }
-    }
-
-    const edgeCache = new Map();
-    const boundaryNodes = [];
-    const getBoundaryCross = (iA, iB) => {
-      const lo = iA < iB ? iA : iB;
-      const hi = iA < iB ? iB : iA;
-      const key = lo * nVerts + hi;
-      let hit = edgeCache.get(key);
-      if (hit) return hit;
-
-      let ax = gX[iA], az = gZ[iA], da = gD[iA];
-      let bx = gX[iB], bz = gZ[iB], db = gD[iB];
-      let t = Math.abs(da - db) > 1e-9 ? clampVal(da / (da - db), 0, 1) : 0.5;
-      let px = ax + (bx - ax) * t;
-      let pz = az + (bz - az) * t;
-      let ev = evalUnionAt(px, pz);
-      for (let it = 0; it < 3; it++) {
-        if ((ev.dFoot > 0) === (da > 0)) {
-          ax = px; az = pz; da = ev.dFoot;
-        } else {
-          bx = px; bz = pz; db = ev.dFoot;
-        }
-        t = Math.abs(da - db) > 1e-9 ? clampVal(da / (da - db), 0.05, 0.95) : 0.5;
-        px = ax + (bx - ax) * t;
-        pz = az + (bz - az) * t;
-        ev = evalUnionAt(px, pz);
-      }
-      hit = {
-        id: boundaryNodes.length,
-        x: px,
-        z: pz,
-        yGlass: ev.yRoof + glassRoofLift,
-        yStruct: ev.yRoof,
-        nbrs: []
       };
-      boundaryNodes.push(hit);
-      edgeCache.set(key, hit);
-      return hit;
-    };
 
-    const roofTriQueue = [];
-    const boundarySegs = [];
-    const collectGridTri = (i0, i1, i2) => {
-      const in0 = gD[i0] <= 0;
-      const in1 = gD[i1] <= 0;
-      const in2 = gD[i2] <= 0;
-      const cnt = (in0 ? 1 : 0) + (in1 ? 1 : 0) + (in2 ? 1 : 0);
-      if (cnt === 0) return;
-      if (cnt === 3) {
-        roofTriQueue.push([
-          { gIdx: i0 },
-          { gIdx: i1 },
-          { gIdx: i2 }
-        ]);
-        return;
-      }
-      if (cnt === 1) {
-        let a = i0, b = i1, c = i2;
-        if (in1) { a = i1; b = i2; c = i0; }
-        else if (in2) { a = i2; b = i0; c = i1; }
-        const eAB = getBoundaryCross(a, b);
-        const eAC = getBoundaryCross(a, c);
-        roofTriQueue.push([{ gIdx: a }, { bNode: eAB }, { bNode: eAC }]);
-        boundarySegs.push([eAB, eAC]);
-        eAB.nbrs.push(eAC);
-        eAC.nbrs.push(eAB);
-        return;
-      }
-      let a = i0, b = i1, c = i2;
-      if (!in0) { a = i1; b = i2; c = i0; }
-      else if (!in1) { a = i2; b = i0; c = i1; }
-      const eBC = getBoundaryCross(b, c);
-      const eAC = getBoundaryCross(a, c);
-      roofTriQueue.push([{ gIdx: a }, { gIdx: b }, { bNode: eBC }]);
-      roofTriQueue.push([{ gIdx: a }, { bNode: eBC }, { bNode: eAC }]);
-      boundarySegs.push([eBC, eAC]);
-      eBC.nbrs.push(eAC);
-      eAC.nbrs.push(eBC);
-    };
+      // 3b. Emit Arched Bays: Shop Bays on clear dry ground vs. Wide Open Arched Portals over roads & lower tracks!
+      let bi = 0;
+      while (bi < bayCount) {
+        if (pierGrounded[bi] && pierGrounded[bi + 1]) {
+          const s0 = slices[bi];
+          const s1 = slices[bi + 1];
+          let bayRoadAndTrackClear = true;
+          let gMaxBay = -Infinity;
+          let minTerrBay = Infinity;
 
-    for (let iz = 0; iz < nz; iz++) {
-      for (let ix = 0; ix < nx; ix++) {
-        const v00 = iz * stride + ix;
-        const v10 = v00 + 1;
-        const v01 = v00 + stride;
-        const v11 = v01 + 1;
-        if (((ix + iz) & 1) === 0) {
-          collectGridTri(v00, v10, v11);
-          collectGridTri(v00, v11, v01);
+          for (const tf of [0.22, 0.50, 0.78]) {
+            const bx = s0.x + (s1.x - s0.x) * tf;
+            const bz = s0.z + (s1.z - s0.z) * tf;
+            const railYHere = s0.railTopY * (1 - tf) + s1.railTopY * tf;
+            for (const lf of [-0.90, -0.45, 0.0, +0.45, +0.90]) {
+              const px = bx + s0.rx * (wArch * lf);
+              const pz = bz + s0.rz * (wArch * lf);
+              const gHere = Math.max(0.003, sampleTerrainY(px, pz));
+              if (gHere > gMaxBay) gMaxBay = gHere;
+              if (gHere < minTerrBay) minTerrBay = gHere;
+              if (!isClearRoadsOnly(px, pz, 0.009, gHere - 0.008, gHere + 0.044)) {
+                bayRoadAndTrackClear = false;
+              }
+              if (!isClearTracksOnly(px, pz, 0.010, gHere + 0.003, railYHere - 0.009)) {
+                bayRoadAndTrackClear = false;
+              }
+            }
+          }
+
+          const avgSpandrelTop = 0.5 * (s0.railTopY + s1.railTopY) - 0.0072;
+          const bayClearH = avgSpandrelTop - gMaxBay;
+
+          if (bayRoadAndTrackClear) {
+            // Grounded bay clear of streets & lower tracks: classic deep arch + under-arch small mall (for L1 / moderate L2 heights <= ~10.8m)
+            const ySpring0 = Math.max(sampleTerrainY(s0.x, s0.z) + 0.016, s0.railTopY - Math.min(0.068, bayClearH * 0.76));
+            const ySpring1 = Math.max(sampleTerrainY(s1.x, s1.z) + 0.016, s1.railTopY - Math.min(0.068, bayClearH * 0.76));
+            const buildShop = minTerrBay >= 0.014 && bayClearH >= 0.036 && bayClearH <= 0.142;
+            emitArchedViaductSpan(s0, +pierHalfD, s1, -pierHalfD, ySpring0, ySpring1, 0.016, buildShop, bi);
+          } else {
+            // Street or diagonal lower track passes between these two grounded piers -> keep arch 100% open & high-clearance!
+            let safeFloorY = gMaxBay + 0.043;
+            for (let cj = 0; cj < ci; cj++) {
+              const lower = corridors[cj];
+              const mx = 0.5 * (s0.x + s1.x), mz = 0.5 * (s0.z + s1.z);
+              if (pointDistToCorridor2D(lower, mx, mz) <= lower.halfWU + wArch + 0.030) {
+                safeFloorY = Math.max(safeFloorY, lower.railTopY + 0.0635);
+              }
+            }
+            if (
+              avgSpandrelTop > safeFloorY + 0.0055 &&
+              isClearTracksOnly(0.5 * (s0.x + s1.x), 0.5 * (s0.z + s1.z), wArch + 0.012, safeFloorY, avgSpandrelTop)
+            ) {
+              emitArchedViaductSpan(s0, +pierHalfD, s1, -pierHalfD, safeFloorY, safeFloorY, 0.0055, false, bi);
+            }
+          }
+          bi++;
         } else {
-          collectGridTri(v00, v10, v01);
-          collectGridTri(v10, v11, v01);
-        }
-      }
-    }
+          // Span one wide open segmental arch across consecutive road/lower-track-blocked pier positions
+          const bStart = bi;
+          let bEnd = bi + 1;
+          while (bEnd < bayCount && !pierGrounded[bEnd]) bEnd++;
+          if (pierGrounded[bStart] && pierGrounded[bEnd]) {
+            const sA = slices[bStart];
+            const sB = slices[bEnd];
+            const dA = +pierHalfD;
+            const dB = -pierHalfD;
 
-    // Smooth boundary contour tangentially + Newton-project back onto D_footprint === 0
-    // (eliminates Marching-Squares diagonal sawtooth on angled portals & fillets while keeping roof 100% watertight!)
-    const epsN = 0.0025;
-    for (let sp = 0; sp < 2; sp++) {
-      const nextX = new Float32Array(boundaryNodes.length);
-      const nextZ = new Float32Array(boundaryNodes.length);
-      for (let ni = 0; ni < boundaryNodes.length; ni++) {
-        const nd = boundaryNodes[ni];
-        nextX[ni] = nd.x;
-        nextZ[ni] = nd.z;
-        if (nd.nbrs.length !== 2) continue;
-        const n0 = nd.nbrs[0];
-        const n1 = nd.nbrs[1];
-        const v0x = nd.x - n0.x, v0z = nd.z - n0.z;
-        const v1x = n1.x - nd.x, v1z = n1.z - nd.z;
-        const l0 = Math.hypot(v0x, v0z), l1 = Math.hypot(v1x, v1z);
-        if (l0 < 1e-5 || l1 < 1e-5) continue;
-        const cosTurn = (v0x * v1x + v0z * v1z) / (l0 * l1);
-        // Preserve sharp 90-deg portal corners while relaxing grid staircase micro-jogs
-        if (cosTurn < 0.55) continue;
-        let sx = nd.x * 0.5 + (n0.x + n1.x) * 0.25;
-        let sz = nd.z * 0.5 + (n0.z + n1.z) * 0.25;
-        const ev = evalUnionAt(sx, sz);
-        const gx = (evalUnionAt(sx + epsN, sz).dFoot - evalUnionAt(sx - epsN, sz).dFoot) / (2 * epsN);
-        const gz = (evalUnionAt(sx, sz + epsN).dFoot - evalUnionAt(sx, sz - epsN).dFoot) / (2 * epsN);
-        const g2 = gx * gx + gz * gz;
-        if (g2 > 1e-4) {
-          sx -= (ev.dFoot * gx) / g2;
-          sz -= (ev.dFoot * gz) / g2;
-        }
-        nextX[ni] = sx;
-        nextZ[ni] = sz;
-      }
-      for (let ni = 0; ni < boundaryNodes.length; ni++) {
-        const nd = boundaryNodes[ni];
-        nd.x = nextX[ni];
-        nd.z = nextZ[ni];
-        const ev = evalUnionAt(nd.x, nd.z);
-        nd.yStruct = ev.yRoof;
-        nd.yGlass = ev.yRoof + glassRoofLift;
-      }
-    }
+            let gMaxSpan = -Infinity;
+            let lowerRailMax = -Infinity;
+            const nCheck = Math.max(4, (bEnd - bStart) * 3);
+            for (let k = 0; k <= nCheck; k++) {
+              const slK = sampleAlongCorridor(c, (bStart + ((bEnd - bStart) * k) / nCheck) * bayStep);
+              const gHere = Math.max(0.003, sampleTerrainY(slK.x, slK.z));
+              if (gHere > gMaxSpan) gMaxSpan = gHere;
+              for (let cj = 0; cj < ci; cj++) {
+                const lower = corridors[cj];
+                if (pointDistToCorridor2D(lower, slK.x, slK.z) <= lower.halfWU + wArch + 0.035) {
+                  if (lower.railTopY > lowerRailMax) lowerRailMax = lower.railTopY;
+                }
+              }
+            }
 
-    // Emit unified zero-overlap vaulted roof glass triangles
-    const resolveRoofPt = v =>
-      v.bNode ? [v.bNode.x, v.bNode.yGlass, v.bNode.z] : [gX[v.gIdx], gYR[v.gIdx], gZ[v.gIdx]];
-    for (let ti = 0; ti < roofTriQueue.length; ti++) {
-      const tri = roofTriQueue[ti];
-      pushTriTo(
-        gPos, gNorm, null,
-        resolveRoofPt(tri[0]),
-        resolveRoofPt(tri[1]),
-        resolveRoofPt(tri[2]),
-        0, 1, 0, null
-      );
-    }
-
-    // 3. Emit FULL-HEIGHT GROUNDED exterior curtain walls, embedded ground plinths,
-    //    clean lintel portals over crossing tracks/roads, and grounded vertical steel columns!
-    const mullionBuckets = new Set();
-    const mullionCellU = 7.2 * worldScale;
-    const epsGrad = 0.004;
-
-    const tryEmitGroundedPost = (px, pz, tx, tz, outX, outZ) => {
-      const mKey = `${Math.floor(px / mullionCellU)},${Math.floor(pz / mullionCellU)}`;
-      if (mullionBuckets.has(mKey)) return;
-      const gY = Math.max(0.004, sampleTerrainY(px, pz));
-      if (
-        yEave > gY + 0.015 &&
-        isClearTracksOnly(px, pz, colW + 0.007, gY + 0.004, yEave) &&
-        isClearRoadsOnly(px, pz, colW + 0.008, gY, gY + 0.045)
-      ) {
-        mullionBuckets.add(mKey);
-        pushOrientedSteelBox(
-          px, pz, tx, tz, outX, outZ,
-          -colW * 0.48, colW * 0.48, -colW * 0.48, colW * 0.48,
-          gY - 0.014, yEave + beamH * 0.78, frameTint
-        );
-      }
-    };
-
-    for (let bi = 0; bi < boundarySegs.length; bi++) {
-      const [pA, pB] = boundarySegs[bi];
-      const segLen = Math.hypot(pB.x - pA.x, pB.z - pA.z);
-      if (segLen < 1e-4) continue;
-
-      const mx = (pA.x + pB.x) * 0.5;
-      const mz = (pA.z + pB.z) * 0.5;
-      const evM = evalUnionAt(mx, mz);
-
-      const gx = evalUnionAt(mx + epsGrad, mz).dFoot - evalUnionAt(mx - epsGrad, mz).dFoot;
-      const gz = evalUnionAt(mx, mz + epsGrad).dFoot - evalUnionAt(mx, mz - epsGrad).dFoot;
-      const gl = Math.hypot(gx, gz) || 1;
-      const outX = gx / gl;
-      const outZ = gz / gl;
-      const tx = (pB.x - pA.x) / segLen;
-      const tz = (pB.z - pA.z) / segLen;
-
-      const isPortal = evM.onPortalPlane || evM.dFlank < -0.0042;
-      if (isPortal) {
-        // Open train portal mouth: arched steel roof fascia beam
-        pushBeam3D(pA.x, pA.yStruct, pA.z, pB.x, pB.yStruct, pB.z, colW * 1.05, beamH * 0.95, frameTint);
-        continue;
-      }
-
-      // Continuous horizontal eave ring beam around straight flanks & circular `round` fillets
-      pushBeam3D(pA.x, yEave, pA.z, pB.x, yEave, pB.z, purlinW * 1.15, beamH * 0.85, frameTint);
-
-      const gYA = Math.max(0.004, sampleTerrainY(pA.x, pA.z));
-      const gYB = Math.max(0.004, sampleTerrainY(pB.x, pB.z));
-      const gYM = Math.max(0.004, sampleTerrainY(mx, mz));
-      const gYMax = Math.max(gYA, gYB, gYM);
-      const gYMin = Math.min(gYA, gYB, gYM);
-
-      const clearGroundToEave =
-        isWallSegClearOfTracks(pA.x, pA.z, pB.x, pB.z, gYMin + 0.004, yEave) &&
-        isWallSegClearOfRoads(pA.x, pA.z, pB.x, pB.z, gYMin, gYMax + 0.045);
-
-      if (clearGroundToEave && yEave > gYMax + 0.015) {
-        // 100% GROUNDED glass wall + embedded steel ground plinth + intermediate horizontal transoms!
-        const plinthTop = gYMax + 0.0055;
-        pushBeam3D(pA.x, gYMin - 0.014, pA.z, pB.x, gYMin - 0.014, pB.z, colW * 1.05, (plinthTop - (gYMin - 0.014)), steelMid);
-        pushGlassQuad(
-          [pA.x, plinthTop, pA.z],
-          [pB.x, plinthTop, pB.z],
-          [pB.x, yEave, pB.z],
-          [pA.x, yEave, pA.z],
-          outX, 0, outZ
-        );
-        const wallSpan = yEave - plinthTop;
-        const nTransoms = Math.floor(wallSpan / 0.062);
-        for (let ti = 1; ti <= nTransoms; ti++) {
-          const yT = plinthTop + (wallSpan * ti) / (nTransoms + 1);
-          pushBeam3D(pA.x, yT, pA.z, pB.x, yT, pB.z, purlinW * 0.85, purlinH * 0.58, steelMid);
-        }
-        tryEmitGroundedPost(pA.x, pA.z, tx, tz, outX, outZ);
-      } else {
-        // Bridge cleanly above road or crossing track throat with an upper spandrel lintel (ZERO floating columns!)
-        let lintelY = gYMax + 0.064;
-        if (!isWallSegClearOfTracks(pA.x, pA.z, pB.x, pB.z, lintelY, yEave)) {
-          const trY = maxTrackYAlongWallSeg(pA.x, pA.z, pB.x, pB.z);
-          if (Number.isFinite(trY)) lintelY = Math.max(lintelY, trY + 0.060);
-        }
-        if (yEave > lintelY + 0.012 && isWallSegClearOfTracks(pA.x, pA.z, pB.x, pB.z, lintelY, yEave)) {
-          pushGlassQuad(
-            [pA.x, lintelY, pA.z],
-            [pB.x, lintelY, pB.z],
-            [pB.x, yEave, pB.z],
-            [pA.x, yEave, pA.z],
-            outX, 0, outZ
-          );
-          pushBeam3D(pA.x, lintelY, pA.z, pB.x, lintelY, pB.z, colW * 0.95, purlinH * 0.85, frameTint);
-        }
-      }
-    }
-
-    if (mullionBuckets.size < 4 && corridors.length > 0) {
-      emitStraddlingPortalBents(corridors[0]);
-    }
-
-    // 4. Flush barrel-vault roof steel ribs & central ridge purlins (strictly on yRoof >= yEave,
-    //    suppressing secondary-corridor interior `#` overlap inside a primary corridor's vault!)
-    corridors.sort((a, b) => (b.halfWU * b.totalLen) - (a.halfWU * a.totalLen));
-    const isClaimedByHigherCorridor = (ci, ux, uz) => {
-      for (let cj = 0; cj < ci; cj++) {
-        if (evalSingleCorridorSdf(corridors[cj], ux, uz).dBox < -0.006) return true;
-      }
-      return false;
-    };
-
-    for (let ci = 0; ci < corridors.length; ci++) {
-      const c = corridors[ci];
-      const ribLift = ci * 0.00025;
-      const bayCount = Math.max(3, Math.round(c.totalLen / (7.8 * worldScale)));
-      const bayStep = c.totalLen / bayCount;
-
-      let prevSl = sampleAlongCorridor(c, 0);
-      let prevEv = evalUnionAt(prevSl.x, prevSl.z);
-      for (let bi = 1; bi <= bayCount; bi++) {
-        const curSl = sampleAlongCorridor(c, bi * bayStep);
-        const curEv = evalUnionAt(curSl.x, curSl.z);
-        const mx = (prevSl.x + curSl.x) * 0.5;
-        const mz = (prevSl.z + curSl.z) * 0.5;
-        const midEv = evalUnionAt(mx, mz);
-        if (midEv.dFoot <= -0.001 && !isClaimedByHigherCorridor(ci, mx, mz)) {
-          pushBeam3D(
-            prevSl.x, prevEv.yRoof + ribLift, prevSl.z,
-            curSl.x, curEv.yRoof + ribLift, curSl.z,
-            purlinW, purlinH * 0.9, steelLight
-          );
-        }
-        prevSl = curSl;
-        prevEv = curEv;
-      }
-
-      const latSteps = 6;
-      for (let bi = 1; bi < bayCount; bi++) {
-        const sl = sampleAlongCorridor(c, bi * bayStep);
-        for (let li = 0; li < latSteps; li++) {
-          const w0 = -c.halfWU + (2 * c.halfWU * li) / latSteps;
-          const w1 = -c.halfWU + (2 * c.halfWU * (li + 1)) / latSteps;
-          const x0 = sl.x + sl.rx * w0, z0 = sl.z + sl.rz * w0;
-          const x1 = sl.x + sl.rx * w1, z1 = sl.z + sl.rz * w1;
-          const mx = (x0 + x1) * 0.5, mz = (z0 + z1) * 0.5;
-          const evMid = evalUnionAt(mx, mz);
-          if (evMid.dFoot <= -0.0005 && !isClaimedByHigherCorridor(ci, mx, mz)) {
-            const ev0 = evalUnionAt(x0, z0);
-            const ev1 = evalUnionAt(x1, z1);
-            const ribCol = Math.abs(w0 + w1) < c.halfWU * 0.9 ? steelLight : steelMid;
-            pushBeam3D(
-              x0, ev0.yRoof + ribLift, z0,
-              x1, ev1.yRoof + ribLift, z1,
-              colW * 0.85, beamH * 0.78, ribCol
+            const safeArchSpring = Math.max(
+              gMaxSpan + 0.044,
+              Number.isFinite(lowerRailMax) ? lowerRailMax + 0.0635 : -Infinity
             );
+            const minSpandrelTop = Math.min(sA.railTopY, sB.railTopY) - 0.0072;
+            if (minSpandrelTop > safeArchSpring + 0.0050) {
+              let spanTrackClear = true;
+              for (let k = 1; k < nCheck; k++) {
+                const slK = sampleAlongCorridor(c, (bStart + ((bEnd - bStart) * k) / nCheck) * bayStep);
+                if (!isClearTracksOnly(slK.x, slK.z, wArch + 0.008, safeArchSpring, slK.railTopY - 0.008)) {
+                  spanTrackClear = false;
+                  break;
+                }
+              }
+              if (spanTrackClear) {
+                emitArchedViaductSpan(sA, dA, sB, dB, safeArchSpring, safeArchSpring, 0.0055, false, bStart);
+              }
+            }
+          }
+          bi = bEnd;
+        }
+      }
+
+      // 3c. Continuous Stone Cornice, Viaduct Parapet Railing Walls & Yellow-Tactile Concrete Platforms
+      for (let k = 0; k < bayCount; k++) {
+        const s0 = slices[k];
+        const s1 = slices[k + 1];
+        const mx = 0.5 * (s0.x + s1.x);
+        const mz = 0.5 * (s0.z + s1.z);
+        const midRailY = 0.5 * (s0.railTopY + s1.railTopY);
+
+        // Stone cornice belt (`石材挑檐线脚`) along both outer faces of the arched viaduct
+        if (isClearTracksOnly(mx, mz, wViaduct + 0.005, midRailY - 0.0085, midRailY - 0.0042)) {
+          for (const side of [-1, 1]) {
+            const wC0 = side < 0 ? -(wViaduct + 0.0020) : +(wArch - 0.0020);
+            const wC1 = side < 0 ? -(wArch - 0.0020) : +(wViaduct + 0.0020);
+            const cA0 = slicePt(s0, wC0, s0.railTopY - 0.0074);
+            const cA1 = slicePt(s0, wC1, s0.railTopY - 0.0074);
+            const cB1 = slicePt(s1, wC1, s1.railTopY - 0.0074);
+            const cB0 = slicePt(s1, wC0, s1.railTopY - 0.0074);
+
+            const tA0 = slicePt(s0, wC0, s0.railTopY - 0.0040);
+            const tA1 = slicePt(s0, wC1, s0.railTopY - 0.0040);
+            const tB1 = slicePt(s1, wC1, s1.railTopY - 0.0040);
+            const tB0 = slicePt(s1, wC0, s1.railTopY - 0.0040);
+
+            pushFrameQuad(tA0, tB0, tB1, tA1, 0, 1, 0, cCornice);
+            pushFrameQuad(cA0, cA1, cB1, cB0, 0, -1, 0, cCornice);
+            const wOut = side < 0 ? cA0 : cA1;
+            const wOutB = side < 0 ? cB0 : cB1;
+            const tOut = side < 0 ? tA0 : tA1;
+            const tOutB = side < 0 ? tB0 : tB1;
+            pushFrameQuad(wOut, wOutB, tOutB, tOut, side * s0.rx, 0, side * s0.rz, cCornice);
+          }
+        }
+
+        const ryMinBay = Math.min(s0.railTopY, s1.railTopY);
+        const isSideBayClearOfBranchTracks = (side, latOuterCheck) => {
+          for (const tf of [0.0, 0.5, 1.0]) {
+            const bx = s0.x + (s1.x - s0.x) * tf;
+            const bz = s0.z + (s1.z - s0.z) * tf;
+            const rxT = s0.rx * (1 - tf) + s1.rx * tf;
+            const rzT = s0.rz * (1 - tf) + s1.rz * tf;
+            const ryT = s0.railTopY * (1 - tf) + s1.railTopY * tf;
+            const p1x = bx + rxT * (side * (ownHwU + 0.0070));
+            const p1z = bz + rzT * (side * (ownHwU + 0.0070));
+            const p2x = bx + rxT * (side * latOuterCheck);
+            const p2z = bz + rzT * (side * latOuterCheck);
+            if (
+              !isClearTracksOnly(p1x, p1z, 0.0035, ryT - 0.048, ryT + 0.0065) ||
+              !isClearTracksOnly(p2x, p2z, 0.0055, ryT - 0.048, ryT + 0.0065)
+            ) {
+              return false;
+            }
+          }
+          return true;
+        };
+
+        // Cream viaduct outer parapet wall (`浅米色高架护栏挡墙`, top strictly <= railTopY + 0.0052 < railTopY + 0.008!)
+        for (const side of [-1, 1]) {
+          if (!isSideBayClearOfBranchTracks(side, wViaduct - 0.0010)) continue;
+
+          const wIn = side * (wViaduct - 0.0028);
+          const wOut = side * (wViaduct + 0.0006);
+          const wLo = Math.min(wIn, wOut);
+          const wHi = Math.max(wIn, wOut);
+
+          const yBot0 = s0.railTopY - 0.0040, yBot1 = s1.railTopY - 0.0040;
+          const yCap0 = Math.min(s0.railTopY + 0.0052, ryMinBay + 0.0062);
+          const yCap1 = Math.min(s1.railTopY + 0.0052, ryMinBay + 0.0062);
+          const yWall0 = yCap0 - 0.0013, yWall1 = yCap1 - 0.0013;
+
+          pushFrameQuad(
+            slicePt(s0, wOut, yBot0), slicePt(s1, wOut, yBot1),
+            slicePt(s1, wOut, yWall1), slicePt(s0, wOut, yWall0),
+            side * s0.rx, 0, side * s0.rz, cParapetWall
+          );
+          pushFrameQuad(
+            slicePt(s0, wIn, yBot0), slicePt(s1, wIn, yBot1),
+            slicePt(s1, wIn, yWall1), slicePt(s0, wIn, yWall0),
+            -side * s0.rx, 0, -side * s0.rz, cParapetWall
+          );
+          pushFrameQuad(
+            slicePt(s0, wLo, yCap0), slicePt(s1, wLo, yCap1),
+            slicePt(s1, wHi, yCap1), slicePt(s0, wHi, yCap0),
+            0, 1, 0, cParapetCap
+          );
+          pushFrameQuad(
+            slicePt(s0, wOut, yWall0), slicePt(s1, wOut, yWall1),
+            slicePt(s1, wOut, yCap1), slicePt(s0, wOut, yCap0),
+            side * s0.rx, 0, side * s0.rz, cParapetCap
+          );
+        }
+
+        // Passenger platform slab + yellow safety tactile line (`黄色盲道线`, top <= railTopY + 0.0046 < railTopY + 0.008!)
+        for (let psi = 0; psi < platSides.length; psi++) {
+          const side = platSides[psi];
+          if (!isSideBayClearOfBranchTracks(side, wPlatOuter - 0.0020)) continue;
+
+          const wIn = side * wPlatInner;
+          const wTacA = side * (wPlatInner + 0.0022);
+          const wTacB = side * (wPlatInner + 0.0046);
+          const wOut = side * wPlatOuter;
+
+          const yP0 = Math.min(s0.railTopY + 0.0045, ryMinBay + 0.0055);
+          const yP1 = Math.min(s1.railTopY + 0.0045, ryMinBay + 0.0055);
+          const yPB0 = s0.railTopY - 0.0038, yPB1 = s1.railTopY - 0.0038;
+
+          pushFrameQuad(
+            slicePt(s0, Math.min(wIn, wTacA), yP0),
+            slicePt(s1, Math.min(wIn, wTacA), yP1),
+            slicePt(s1, Math.max(wIn, wTacA), yP1),
+            slicePt(s0, Math.max(wIn, wTacA), yP0),
+            0, 1, 0, cPlatEdge
+          );
+          pushFrameQuad(
+            slicePt(s0, Math.min(wTacA, wTacB), yP0 + 0.00015),
+            slicePt(s1, Math.min(wTacA, wTacB), yP1 + 0.00015),
+            slicePt(s1, Math.max(wTacA, wTacB), yP1 + 0.00015),
+            slicePt(s0, Math.max(wTacA, wTacB), yP0 + 0.00015),
+            0, 1, 0, cTactileYellow
+          );
+          pushFrameQuad(
+            slicePt(s0, Math.min(wTacB, wOut), yP0),
+            slicePt(s1, Math.min(wTacB, wOut), yP1),
+            slicePt(s1, Math.max(wTacB, wOut), yP1),
+            slicePt(s0, Math.max(wTacB, wOut), yP0),
+            0, 1, 0, cPlatSurface
+          );
+          // Track-facing vertical platform riser wall
+          pushFrameQuad(
+            slicePt(s0, wIn, yPB0), slicePt(s1, wIn, yPB1),
+            slicePt(s1, wIn, yP1),  slicePt(s0, wIn, yP0),
+            -side * s0.rx, 0, -side * s0.rz, cPlatEdge
+          );
+        }
+      }
+
+      // 3d. Simple Japanese T-Shaped Platform Canopies (`简单的日式丁字形雨棚`, matching Image 1 & Image 2!)
+      //     - Single row of center T-posts down each platform (`latPost = side * latPostAbs`)
+      //     - Transverse T-crossarms & slim corrugated silver-grey low-gable roof at `y >= railTopY + 0.058`
+      //     - Automatically pauses directly underneath an upper crossing viaduct bridge (`L2` over `L1`)!
+      const canopyInnerAbs = Math.max(0.014, wPlatInner - 0.0055);
+      const canopyOuterAbs = wViaduct + 0.0012;
+      const canopyHalfSpan = 0.5 * (canopyOuterAbs - canopyInnerAbs);
+      const canopyCenterAbs = 0.5 * (canopyInnerAbs + canopyOuterAbs);
+
+      for (let psi = 0; psi < platSides.length; psi++) {
+        const side = platSides[psi];
+        const latPost = side * latPostAbs;
+        const latInner = side * canopyInnerAbs;
+        const latRidge = side * canopyCenterAbs;
+        const latOuter = side * canopyOuterAbs;
+
+        const bayCanopyActive = new Uint8Array(bayCount);
+        for (let k = 0; k < bayCount; k++) {
+          const s0 = slices[k];
+          const s1 = slices[k + 1];
+          const mx = 0.5 * (s0.x + s1.x);
+          const mz = 0.5 * (s0.z + s1.z);
+          const maxRY = Math.max(s0.railTopY, s1.railTopY);
+
+          // Pause lower canopy directly under an upper crossing station corridor (`L2` bridge deck roofs over `L1`)
+          let underHigherBridge = false;
+          for (let cj = ci + 1; cj < corridors.length; cj++) {
+            const upper = corridors[cj];
+            if (
+              upper.railTopY > maxRY + 0.045 &&
+              upper.railTopY < maxRY + 0.145 &&
+              pointDistToCorridor2D(upper, mx + s0.rx * latRidge, mz + s0.rz * latRidge) <= upper.halfWU + canopyHalfSpan + 0.022
+            ) {
+              underHigherBridge = true;
+              break;
+            }
+          }
+          if (underHigherBridge) continue;
+
+          // Also ensure canopy roof clears any non-station upper flyover track overhead
+          let roofClear = true;
+          for (const tf of [0.0, 0.5, 1.0]) {
+            const bx = s0.x + (s1.x - s0.x) * tf + s0.rx * latRidge;
+            const bz = s0.z + (s1.z - s0.z) * tf + s0.rz * latRidge;
+            const ry = s0.railTopY * (1 - tf) + s1.railTopY * tf;
+            if (!isClearTracksOnly(bx, bz, canopyHalfSpan + 0.008, ry + 0.064, ry + 0.125)) {
+              roofClear = false;
+              break;
+            }
+          }
+          if (roofClear) bayCanopyActive[k] = 1;
+        }
+
+        // Emit T-posts & transverse T-crossarms at every active canopy rib
+        for (let bi = 0; bi <= bayCount; bi++) {
+          const activeLeft = bi > 0 && bayCanopyActive[bi - 1] === 1;
+          const activeRight = bi < bayCount && bayCanopyActive[bi] === 1;
+          if (!activeLeft && !activeRight) continue;
+
+          const sl = slices[bi];
+          const postX = sl.x + sl.rx * latPost;
+          const postZ = sl.z + sl.rz * latPost;
+          const yPlat = sl.railTopY + 0.0045;
+          const yCrossBot = sl.railTopY + 0.0576;
+          const yEave = sl.railTopY + 0.0588;
+          const yRidge = sl.railTopY + 0.0622;
+
+          // Verify center T-post & knee-braces clear all tracks (including turnouts/branch junctions)
+          const braceReach = Math.min(0.0095, (latPostAbs - wPlatInner) * 0.72);
+          const bxIn = sl.x + sl.rx * (latPost - side * braceReach);
+          const bzIn = sl.z + sl.rz * (latPost - side * braceReach);
+          const bxOut = sl.x + sl.rx * (latPost + side * braceReach);
+          const bzOut = sl.z + sl.rz * (latPost + side * braceReach);
+
+          if (
+            isClearTracksOnly(postX, postZ, 0.0036, yPlat + 0.002, yCrossBot) &&
+            isClearTracksOnly(bxIn, bzIn, 0.0028, sl.railTopY + 0.043, yCrossBot) &&
+            isClearTracksOnly(bxOut, bzOut, 0.0028, sl.railTopY + 0.043, yCrossBot)
+          ) {
+            // 2-tier segmented center steel T-post (`T字单柱`) + mid collar ring
+            pushElevatedBoxSafe(
+              postX, postZ, sl.ux, sl.uz, sl.rx, sl.rz,
+              -0.0019, +0.0019, -0.0019, +0.0019,
+              yPlat, yCrossBot,
+              cCanopySteel
+            );
+            pushElevatedBoxSafe(
+              postX, postZ, sl.ux, sl.uz, sl.rx, sl.rz,
+              -0.0025, +0.0025, -0.0025, +0.0025,
+              sl.railTopY + 0.0305, sl.railTopY + 0.0325,
+              cCanopySteel
+            );
+            // Twin flared diagonal T-gusset knee-braces (`丁字斜撑牛腿`)
+            const yKneeBot = sl.railTopY + 0.0445;
+            pushBeam3DElevated(postX, yKneeBot, postZ, bxIn, yCrossBot, bzIn, 0.0022, 0.0022, cCanopySteel);
+            pushBeam3DElevated(postX, yKneeBot, postZ, bxOut, yCrossBot, bzOut, 0.0022, 0.0022, cCanopySteel);
+          }
+
+          // Transverse T-crossarm rafters (`丁字横梁`, strictly >= railTopY + 0.0576 > railTopY + 0.055!)
+          const pIn = slicePt(sl, latInner, yEave - 0.0012);
+          const pMid = slicePt(sl, latRidge, yRidge - 0.0012);
+          const pOut = slicePt(sl, latOuter, yEave - 0.0012);
+          pushBeam3DElevated(pIn[0], pIn[1], pIn[2], pMid[0], pMid[1], pMid[2], 0.0032, 0.0022, cCanopySteel);
+          pushBeam3DElevated(pMid[0], pMid[1], pMid[2], pOut[0], pOut[1], pOut[2], 0.0032, 0.0022, cCanopySteel);
+        }
+
+        // Emit slim corrugated silver-grey Japanese T-canopy roof panels, dark steel fascia & under-canopy warm light strip
+        for (let k = 0; k < bayCount; k++) {
+          if (!bayCanopyActive[k]) continue;
+          const s0 = slices[k];
+          const s1 = slices[k + 1];
+          const roofCol = (k & 1) === 0 ? cCanopyRoofA : cCanopyRoofB;
+          const roofThick = 0.0020;
+
+          const yE0 = s0.railTopY + 0.0588, yE1 = s1.railTopY + 0.0588;
+          const yR0 = s0.railTopY + 0.0622, yR1 = s1.railTopY + 0.0622;
+
+          const wLo = Math.min(latInner, latRidge);
+          const wMid = Math.max(latInner, latRidge);
+          const isPos = side > 0;
+
+          // Inner roof slope (between latInner and latRidge)
+          const yLo0 = isPos ? yE0 : yR0, yLo1 = isPos ? yE1 : yR1;
+          const yMid0 = isPos ? yR0 : yE0, yMid1 = isPos ? yR1 : yE1;
+          pushFrameQuad(
+            slicePt(s0, wLo, yLo0 + roofThick), slicePt(s1, wLo, yLo1 + roofThick),
+            slicePt(s1, wMid, yMid1 + roofThick), slicePt(s0, wMid, yMid0 + roofThick),
+            0, 1, 0, roofCol
+          );
+          pushFrameQuad(
+            slicePt(s0, wLo, yLo0), slicePt(s0, wMid, yMid0),
+            slicePt(s1, wMid, yMid1), slicePt(s1, wLo, yLo1),
+            0, -1, 0, cCanopySoffit
+          );
+
+          // Outer roof slope (between latRidge and latOuter)
+          const wMid2 = Math.min(latRidge, latOuter);
+          const wHi2 = Math.max(latRidge, latOuter);
+          const yM20 = isPos ? yR0 : yE0, yM21 = isPos ? yR1 : yE1;
+          const yH20 = isPos ? yE0 : yR0, yH21 = isPos ? yE1 : yR1;
+          pushFrameQuad(
+            slicePt(s0, wMid2, yM20 + roofThick), slicePt(s1, wMid2, yM21 + roofThick),
+            slicePt(s1, wHi2, yH21 + roofThick), slicePt(s0, wHi2, yH20 + roofThick),
+            0, 1, 0, roofCol
+          );
+          pushFrameQuad(
+            slicePt(s0, wMid2, yM20), slicePt(s0, wHi2, yH20),
+            slicePt(s1, wHi2, yH21), slicePt(s1, wMid2, yM21),
+            0, -1, 0, cCanopySoffit
+          );
+
+          // Dark charcoal perimeter roof fascia (`雨棚封边檐口`) + central longitudinal spine & warm light bar
+          const inA = slicePt(s0, latInner, yE0 - 0.0006);
+          const inB = slicePt(s1, latInner, yE1 - 0.0006);
+          const outA = slicePt(s0, latOuter, yE0 - 0.0006);
+          const outB = slicePt(s1, latOuter, yE1 - 0.0006);
+          const spA = slicePt(s0, latPost, yR0 - 0.0022);
+          const spB = slicePt(s1, latPost, yR1 - 0.0022);
+
+          pushBeam3DElevated(inA[0], inA[1], inA[2], inB[0], inB[1], inB[2], 0.0020, roofThick + 0.0012, cCanopySteel);
+          pushBeam3DElevated(outA[0], outA[1], outA[2], outB[0], outB[1], outB[2], 0.0022, roofThick + 0.0014, cCanopySteel);
+          pushBeam3DElevated(spA[0], spA[1], spA[2], spB[0], spB[1], spB[2], 0.0036, 0.0024, cCanopySteel);
+          pushBeam3DElevated(spA[0], spA[1] - 0.0011, spA[2], spB[0], spB[1] - 0.0011, spB[2], 0.0022, 0.0011, cCanopyLight);
+        }
+      }
+    }
+
+    // 3e. Fallback Straddling Portal Arch Piers if an entire short station sits directly over a longitudinal road
+    if (stationGroundedCount === 0 && corridors.length > 0) {
+      const cRef = corridors[0];
+      const wRef = Math.min(0.142, cRef.halfWU + 0.006);
+      for (const frac of [0.15, 0.50, 0.85]) {
+        const sl = sampleAlongCorridor(cRef, cRef.totalLen * frac);
+        const yBeamTop = sl.railTopY - 0.0048;
+        const yBeamBot = yBeamTop - 0.0110;
+        for (const side of [-1, 1]) {
+          for (let extraU = 0.018; extraU <= 0.185; extraU += 0.012) {
+            const latOut = side * (wRef + extraU);
+            const pxOut = sl.x + sl.rx * latOut;
+            const pzOut = sl.z + sl.rz * latOut;
+            const gOut = Math.max(0.003, sampleTerrainY(pxOut, pzOut));
+            if (yBeamBot <= gOut + 0.038) continue;
+            if (!isClearRoadsOnly(pxOut, pzOut, 0.012, gOut - 0.010, gOut + 0.044)) continue;
+            if (!isClearTracksOnly(pxOut, pzOut, 0.012, gOut + 0.003, yBeamTop)) continue;
+
+            const xIn = sl.x + sl.rx * (side * wRef);
+            const zIn = sl.z + sl.rz * (side * wRef);
+            const mxB = 0.5 * (xIn + pxOut);
+            const mzB = 0.5 * (zIn + pzOut);
+            if (!isClearTracksOnly(mxB, mzB, 0.5 * extraU + 0.006, yBeamBot, yBeamTop)) continue;
+
+            pushGroundedBox(
+              pxOut, pzOut, sl.ux, sl.uz, sl.rx, sl.rz,
+              -0.0075, +0.0075, -0.0075, +0.0075,
+              yBeamTop,
+              masPierCol
+            );
+            pushBeam3DElevated(xIn, yBeamBot, zIn, pxOut, yBeamBot, pzOut, 0.013, yBeamTop - yBeamBot, cArchRing);
+            stationGroundedCount++;
+            break;
           }
         }
       }

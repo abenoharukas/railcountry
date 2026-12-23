@@ -685,22 +685,30 @@ export class UrbanWorldGenerator {
       }
     }
 
-    // Helper: Walk exact polyline arc-length (+1 or -1) from (segIdx, tSeg) along railway stakes
+    // Helper: Walk exact polyline arc-length (+1 or -1) from (segIdx, tSeg) along railway stakes (preserving 3D designY!)
     const walkPolylineFromSeg = (stakes, isLoop, segIdx, tSeg, stepM, dir) => {
       const n = stakes.length;
+      const yAt = (idx) => stakes[idx]?.designY ?? stakes[idx]?.terrainY ?? 0;
       let cx = stakes[segIdx].x + (stakes[segIdx + 1].x - stakes[segIdx].x) * tSeg;
       let cz = stakes[segIdx].z + (stakes[segIdx + 1].z - stakes[segIdx].z) * tSeg;
+      let cy = yAt(segIdx) + (yAt(segIdx + 1) - yAt(segIdx)) * tSeg;
       let rem = stepM;
       let i = segIdx;
       if (dir > 0) {
         const dFirst = Math.hypot(stakes[i + 1].x - cx, stakes[i + 1].z - cz);
         if (dFirst >= rem && dFirst > 1e-4) {
           const u = rem / dFirst;
-          return { x: cx + (stakes[i + 1].x - cx) * u, z: cz + (stakes[i + 1].z - cz) * u, moved: stepM };
+          return {
+            x: cx + (stakes[i + 1].x - cx) * u,
+            z: cz + (stakes[i + 1].z - cz) * u,
+            yM: cy + (yAt(i + 1) - cy) * u,
+            moved: stepM
+          };
         }
         rem -= dFirst;
         cx = stakes[i + 1].x;
         cz = stakes[i + 1].z;
+        cy = yAt(i + 1);
         i = i + 1;
         let guard = 0;
         while (rem > 0 && guard++ < n) {
@@ -710,26 +718,39 @@ export class UrbanWorldGenerator {
           }
           const nxPt = stakes[i + 1].x;
           const nzPt = stakes[i + 1].z;
+          const nyPt = yAt(i + 1);
           const sl = Math.hypot(nxPt - cx, nzPt - cz);
           if (sl >= rem && sl > 1e-4) {
             const u = rem / sl;
-            return { x: cx + (nxPt - cx) * u, z: cz + (nzPt - cz) * u, moved: stepM };
+            return {
+              x: cx + (nxPt - cx) * u,
+              z: cz + (nzPt - cz) * u,
+              yM: cy + (nyPt - cy) * u,
+              moved: stepM
+            };
           }
           rem -= sl;
           cx = nxPt;
           cz = nzPt;
+          cy = nyPt;
           i++;
         }
-        return { x: cx, z: cz, moved: stepM - rem };
+        return { x: cx, z: cz, yM: cy, moved: stepM - rem };
       }
       const dFirst = Math.hypot(cx - stakes[i].x, cz - stakes[i].z);
       if (dFirst >= rem && dFirst > 1e-4) {
         const u = rem / dFirst;
-        return { x: cx + (stakes[i].x - cx) * u, z: cz + (stakes[i].z - cz) * u, moved: stepM };
+        return {
+          x: cx + (stakes[i].x - cx) * u,
+          z: cz + (stakes[i].z - cz) * u,
+          yM: cy + (yAt(i) - cy) * u,
+          moved: stepM
+        };
       }
       rem -= dFirst;
       cx = stakes[i].x;
       cz = stakes[i].z;
+      cy = yAt(i);
       let guard = 0;
       while (rem > 0 && guard++ < n) {
         if (i <= 0) {
@@ -738,21 +759,28 @@ export class UrbanWorldGenerator {
         }
         const pxPt = stakes[i - 1].x;
         const pzPt = stakes[i - 1].z;
+        const pyPt = yAt(i - 1);
         const sl = Math.hypot(cx - pxPt, cz - pzPt);
         if (sl >= rem && sl > 1e-4) {
           const u = rem / sl;
-          return { x: cx + (pxPt - cx) * u, z: cz + (pzPt - cz) * u, moved: stepM };
+          return {
+            x: cx + (pxPt - cx) * u,
+            z: cz + (pzPt - cz) * u,
+            yM: cy + (pyPt - cy) * u,
+            moved: stepM
+          };
         }
         rem -= sl;
         cx = pxPt;
         cz = pzPt;
+        cy = pyPt;
         i--;
       }
-      return { x: cx, z: cz, moved: stepM - rem };
+      return { x: cx, z: cz, yM: cy, moved: stepM - rem };
     };
 
     // Extract ALL railway track arms passing through or branching at station (sx, sz) so multi-line
-    // crossings build X-shaped + fan-concourse stations covering 100% of every track!
+    // crossings build independent multi-level arched-viaduct stations covering 100% of every track!
     const buildAndRegisterStationComplex = ({
       id,
       x,
@@ -776,6 +804,9 @@ export class UrbanWorldGenerator {
         if (!s0 || !s1) return null;
         const hx = s0.x + (s1.x - s0.x) * hitT;
         const hz = s0.z + (s1.z - s0.z) * hitT;
+        const y0M = s0.designY ?? s0.terrainY ?? y;
+        const y1M = s1.designY ?? s1.terrainY ?? y;
+        const hy = y0M + (y1M - y0M) * hitT;
         const bwdPts = [];
         let maxBwdMoved = 0;
         for (const frac of [1.0, 0.85, 0.70, 0.55, 0.40, 0.25, 0.12]) {
@@ -783,7 +814,7 @@ export class UrbanWorldGenerator {
           if (step < 3.5) continue;
           const p = walkPolylineFromSeg(stakes, isLoop, hitI, hitT, step, -1);
           if (p.moved > maxBwdMoved) maxBwdMoved = p.moved;
-          if (p.moved >= 3.5) bwdPts.push({ x: p.x, z: p.z });
+          if (p.moved >= 3.5) bwdPts.push({ x: p.x, z: p.z, yM: p.yM });
         }
         const fwdPts = [];
         let maxFwdMoved = 0;
@@ -792,7 +823,7 @@ export class UrbanWorldGenerator {
           if (step < 3.5) continue;
           const p = walkPolylineFromSeg(stakes, isLoop, hitI, hitT, step, +1);
           if (p.moved > maxFwdMoved) maxFwdMoved = p.moved;
-          if (p.moved >= 3.5) fwdPts.push({ x: p.x, z: p.z });
+          if (p.moved >= 3.5) fwdPts.push({ x: p.x, z: p.z, yM: p.yM });
         }
         // Extend straight over terminal dead-end platform stub if track ends right at this main station
         if (!isLoop && stubTailM > 8) {
@@ -804,16 +835,16 @@ export class UrbanWorldGenerator {
           if (maxBwdMoved < 8 && maxFwdMoved >= 12) {
             bwdPts.length = 0;
             for (const frac of [1.0, 0.5]) {
-              bwdPts.push({ x: hx - dx * (stubTailM * frac), z: hz - dz * (stubTailM * frac) });
+              bwdPts.push({ x: hx - dx * (stubTailM * frac), z: hz - dz * (stubTailM * frac), yM: hy });
             }
           } else if (maxFwdMoved < 8 && maxBwdMoved >= 12) {
             fwdPts.length = 0;
             for (const frac of [0.5, 1.0]) {
-              fwdPts.push({ x: hx + dx * (stubTailM * frac), z: hz + dz * (stubTailM * frac) });
+              fwdPts.push({ x: hx + dx * (stubTailM * frac), z: hz + dz * (stubTailM * frac), yM: hy });
             }
           }
         }
-        const rawPts = [...bwdPts, { x: hx, z: hz }, ...fwdPts];
+        const rawPts = [...bwdPts, { x: hx, z: hz, yM: hy }, ...fwdPts];
         const clean = [];
         for (const pt of rawPts) {
           if (clean.length === 0 || Math.hypot(pt.x - clean[clean.length - 1].x, pt.z - clean[clean.length - 1].z) > 1.8) {
@@ -937,6 +968,7 @@ export class UrbanWorldGenerator {
           );
           if (cPts) {
             trackCorridors.push({
+              lineId: line.id,
               pts: cPts,
               halfWM: tightHalfWM,
               designYM: hitDesignY,
@@ -1037,6 +1069,7 @@ export class UrbanWorldGenerator {
           );
           if (cPts) {
             trackCorridors.push({
+              lineId: uLine.id,
               pts: cPts,
               halfWM: tightHalfWM,
               designYM: hitDesignY,
