@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <title>RailCountry · 晴海中央渲染对照</title>
+  <style>
+    body {
+      margin: 24px;
+      background: #172531;
+      color: #f4eddc;
+      font: 16px/1.6 system-ui;
+    }
+    a {
+      color: #96dfca;
+      margin-right: 1em;
+    }
+    canvas {
+      width: min(100%, 1280px);
+      display: block;
+    }
+    output {
+      display: block;
+      margin: 16px 0;
+      white-space: pre-wrap;
+    }
+  </style>
+  <h1>晴海中央 · 建筑渲染对照</h1>
+  <nav>
+    <a href="?mode=gl">WebGL</a><a href="?mode=gpu">WebGPU</a><a href="?mode=meshlet">WebGPU + Meshlet</a
+    ><a href="/">返回沙盘</a>
+  </nav>
+  <output>正在生成种子 202618 的站区建筑…</output>
+  <script type="module" src="/scripts/meshlet-lab.js"></script>
+</html>

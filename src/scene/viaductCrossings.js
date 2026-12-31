@@ -2179,7 +2179,7 @@ export class RoadTrafficSystem {
     if (this.instMesh.visible !== showTraffic) {
       this.instMesh.visible = showTraffic;
     }
-    if (!showTraffic && dt > 0) return;
+    if (!showTraffic) return;
 
     for (let ri = 0; ri < this.routes.length; ri++) {
       const rcs = this.routes[ri].routeCrossings;

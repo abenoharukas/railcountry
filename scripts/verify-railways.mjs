@@ -1,44 +1,16 @@
-import { TerrainSystem } from '../src/core/terrain.js';
-import { RailwayAutoPlanner } from '../src/core/planner.js';
-import { UrbanRailPlanner } from '../src/core/metro.js';
-import { applyUrbanViaductsAndGradeSeparation } from '../src/core/gradeSeparation.js';
 import { TrainSimulator } from '../src/core/trains.js';
-import { UrbanWorldGenerator } from '../src/core/urban.js';
 import { buildUnifiedPlanarRoadGeometries } from '../src/scene/roadNetworkMesh.js';
 import { buildMultiTrackStationComplexGeometry } from '../src/scene/archGeometries.js';
 import { TrackDetailChunkSystem } from '../src/scene/trackDetails.js';
-
-const CASES = [
-  { seed: 202618, policy: 'auto', preset: 'bay_mountain' },
-  { seed: 100001, policy: 'auto', preset: 'bay_mountain' },
-  { seed: 333333, policy: 'quad_focus', preset: 'strait_basin' },
-  { seed: 555555, policy: 'double_focus', preset: 'peninsula_range' },
-  { seed: 777777, policy: 'single_focus', preset: 'bay_mountain' },
-  { seed: 888888, policy: 'auto', preset: 'peninsula_range' }
-];
+import { CASES, createAuditWorld, generateAuditUrbanData } from './audit/world.mjs';
+import { convexPolyOverlapAreaM2 } from './audit/footprints.mjs';
 
 let totalFailures = 0;
 
 function runAuditCase(cfg) {
   const failures = [];
-  const terrain = new TerrainSystem({
-    widthKm: 80,
-    heightKm: 50,
-    seed: cfg.seed,
-    preset: cfg.preset,
-    mountainScale: 1.0
-  });
-  const planner = new RailwayAutoPlanner(terrain);
-  const urbanRailPlanner = new UrbanRailPlanner(terrain);
-  const stations = terrain.generateStations(12);
-  const res = planner.planNetwork(stations, {
-    trackPolicy: cfg.policy,
-    tunnelPreference: 1.0,
-    networkDensity: 'balanced'
-  });
-  const lines = res.lines;
-  const urbanRailData = urbanRailPlanner.planAllCities(stations, lines);
-  applyUrbanViaductsAndGradeSeparation(terrain, stations, lines, urbanRailData);
+  const world = createAuditWorld(cfg, { includeUrban: false });
+  const { terrain, stations, lines, urbanRailData } = world;
 
   const sim = new TrainSimulator();
   sim.buildFleet(lines, urbanRailData.urbanLines);
@@ -325,8 +297,7 @@ function runAuditCase(cfg) {
   }
 
   // 7–10. Automated 3D Road Intersection, Curb-Intrusion, 3D Triangle Z-Fighting & Building Proportion Audit
-  const urbanGen = new UrbanWorldGenerator(terrain);
-  const urbanData = urbanGen.generate(stations, lines, urbanRailData);
+  const urbanData = generateAuditUrbanData(world);
 
   // Audit building H:W proportions (routine <= 3.0, peak < 4.0)
   for (const b of (urbanData.buildings || [])) {
@@ -350,7 +321,7 @@ function runAuditCase(cfg) {
     }
   }
 
-  // Polygon clipping helper (Sutherland-Hodgman 2D XZ intersection area in m^2)
+  // Polygon clipping helper (imported from scripts/audit/footprints.mjs)
   const polyArea2D = (pts) => {
     if (pts.length < 3) return 0;
     let a = 0;
@@ -359,38 +330,6 @@ function runAuditCase(cfg) {
       a += p[0] * q[1] - q[0] * p[1];
     }
     return Math.abs(a) * 0.5;
-  };
-  const clipPolyAgainstHalfPlane = (poly, ax, az, bx, bz) => {
-    const out = [];
-    const ex = bx - ax, ez = bz - az;
-    const inside = (p) => ex * (p[1] - az) - ez * (p[0] - ax) >= -1e-7;
-    for (let i = 0; i < poly.length; i++) {
-      const cur = poly[i], prv = poly[(i + poly.length - 1) % poly.length];
-      const curIn = inside(cur), prvIn = inside(prv);
-      if (curIn !== prvIn) {
-        const dx = cur[0] - prv[0], dz = cur[1] - prv[1];
-        const denom = ex * dz - ez * dx;
-        const t = Math.abs(denom) > 1e-12 ? ((ax - prv[0]) * ez - (az - prv[1]) * ex) / (-denom) : 0.5;
-        out.push([prv[0] + dx * t, prv[1] + dz * t]);
-      }
-      if (curIn) out.push(cur);
-    }
-    return out;
-  };
-  const convexPolyOverlapAreaM2 = (polyA, polyB) => {
-    let sArea = 0;
-    for (let i = 0; i < polyB.length; i++) {
-      const p = polyB[i], q = polyB[(i + 1) % polyB.length];
-      sArea += p[0] * q[1] - q[0] * p[1];
-    }
-    if (Math.abs(sArea) < 1e-6) return 0;
-    const clipB = sArea > 0 ? polyB : [...polyB].reverse();
-    let res = polyA;
-    for (let i = 0; i < clipB.length && res.length >= 3; i++) {
-      const a = clipB[i], b = clipB[(i + 1) % clipB.length];
-      res = clipPolyAgainstHalfPlane(res, a[0], a[1], b[0], b[1]);
-    }
-    return polyArea2D(res);
   };
 
   // Select top 3 major urban chunks in this seed (primary city hubs & transfer stations)

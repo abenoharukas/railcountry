@@ -20,8 +20,8 @@ import * as THREE from 'three';
  * 6. Japanese Tactile-Strip Platforms (黄色い点字ブロック付きホーム) & Enclosed Overpass Footbridges (跨線橋).
  *
  * Performance Architecture:
- * - Close-up 3D rails, switches, catenary, wires, and signals are partitioned into 8x8 km spatial chunks
- *   (`CHUNK_SIZE_U = 80`) and merged into at most 4 draw calls per visible near-camera chunk (0 draw calls > 3 km).
+ * - Close-up 3D rails, switches, catenary, wires, and signals are partitioned into configurable spatial chunks
+ *   (`default 50 units`) and merged into at most 4 draw calls per visible near-camera chunk (0 draw calls > 3 km).
  */
 
 const CHUNK_SIZE_U = 50;
@@ -925,14 +925,15 @@ export function buildJapanesePlatformGeometry({
 // ============================================================================
 
 export class TrackDetailChunkSystem {
-  constructor({ worldScale = 0.01, nightFactorUniform = null } = {}) {
+  constructor({ worldScale = 0.01, nightFactorUniform = null, chunkSize = CHUNK_SIZE_U } = {}) {
+    this.chunkSize = chunkSize;
     this.worldScale = worldScale;
     this.chunks = new Map();
     this.isClearOfTracksFn = null;
     this.recordAudit = false;
     this.auditSupports = [];
 
-    // Shared 1-compile materials across all 8x8 km detail chunks
+    // Shared 1-compile materials across all configurable detail chunks
     this.railMaterial = new THREE.MeshStandardMaterial({
       vertexColors: true,
       roughness: 0.28,
@@ -980,8 +981,8 @@ export class TrackDetailChunkSystem {
   }
 
   _getChunk(ux, uy, uz) {
-    const cx = Math.floor(ux / CHUNK_SIZE_U);
-    const cz = Math.floor(uz / CHUNK_SIZE_U);
+    const cx = Math.floor(ux / this.chunkSize);
+    const cz = Math.floor(uz / this.chunkSize);
     const key = packChunkKey(cx, cz);
     let ch = this.chunks.get(key);
     if (!ch) {
@@ -1763,7 +1764,7 @@ export class TrackDetailChunkSystem {
   }
 
   /**
-   * Finalizes all non-empty 8x8 km spatial detail chunks into GPU BufferGeometries & Meshes,
+   * Finalizes all non-empty configurable spatial detail chunks into GPU BufferGeometries & Meshes,
    * mounting them into `parentGroup` and returning the chunk descriptor array for frustum + distance LOD culling.
    */
   finalizeIntoGroup(parentGroup) {

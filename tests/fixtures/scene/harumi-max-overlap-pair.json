@@ -1,0 +1,44 @@
+{
+  "description": "Compact baseline regression fixture: max building-building overlap pair in Harumi Central chunk (2,-2), seed 202618 (pre-fix baseline).",
+  "seed": 202618,
+  "chunk": {
+    "cx": 2,
+    "cz": -2
+  },
+  "baselineGitCommit": "31aa3d9",
+  "expectedBaseline": {
+    "satDepthM": 0.868246,
+    "areaM2": 4.599426,
+    "intersectionVertexCount": 4
+  },
+  "buildings": [
+    {
+      "source": "chunk",
+      "chunkKey": "2,-2",
+      "building": {
+        "x": 14290.202056337093,
+        "z": -8928.744186344997,
+        "w": 29.414110727841035,
+        "d": 25.555717371520586,
+        "h": 20.018925364317,
+        "angle": 0.3282464429316995,
+        "shape": "jp_skybridge_portal",
+        "category": "tod_tower"
+      }
+    },
+    {
+      "source": "chunk",
+      "chunkKey": "2,-2",
+      "building": {
+        "x": 14258.926584295657,
+        "z": -8943.44645441239,
+        "w": 29.180641650455073,
+        "d": 25.912528678309172,
+        "h": 22.295176207347527,
+        "angle": 0.3282464429316995,
+        "shape": "jp_stepped_ribbon",
+        "category": "tod_tower"
+      }
+    }
+  ]
+}

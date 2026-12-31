@@ -12,7 +12,22 @@ import { createRNG } from './noise.js';
 import { createForestField } from './vegetation.js';
 import { PlanarRoadGraph, segToSegDist } from './roadGraph.js';
 import { computeLinePassingZones, PASSING_TURNOUT_HALF_M } from './trains.js';
-import { planarizeRoadSegments } from '../scene/roadNetworkMesh.js';
+import { planarizeRoadSegments } from './roads/planarize.js';
+import {
+  packGridKey,
+  pointToSegDistSq,
+  pointToOBBDist,
+  obbToSegDist,
+  StationBoxGridIndex,
+  DEFAULT_STATION_BOX_CELL_M
+} from './spatial/index.js';
+import {
+  createBuildingPlacementEngine,
+  populateStrictTwoTierBuildings,
+  placeTodCoreFunctionalAnchors
+} from './blocks/index.js';
+import { makeChunkCacheKey, resolveBoundaryCandidatesForChunk } from './world/chunks.js';
+import { planStationComplex, planSideTerminalPlacement } from './stations/index.js';
 
 function buildConvexPlazaPolygon(cx, cz, rawPoints) {
   // Deduplicate input points within 5m
@@ -83,76 +98,6 @@ function buildConvexPlazaPolygon(cx, cz, rawPoints) {
   }
 
   return { cx, cz, rBound, vertices: hull, planes };
-}
-
-function packGridKey(cx, cz) {
-  return ((cx + 32768) << 16) | ((cz + 32768) & 0xffff);
-}
-
-function pointToSegDistSq(px, pz, x0, z0, x1, z1) {
-  const dx = x1 - x0;
-  const dz = z1 - z0;
-  const lenSq = dx * dx + dz * dz;
-  if (lenSq < 1e-6) {
-    const rx = px - x0;
-    const rz = pz - z0;
-    return rx * rx + rz * rz;
-  }
-  let t = ((px - x0) * dx + (pz - z0) * dz) / lenSq;
-  if (t < 0) t = 0;
-  else if (t > 1) t = 1;
-  const rx = px - (x0 + dx * t);
-  const rz = pz - (z0 + dz * t);
-  return rx * rx + rz * rz;
-}
-
-/**
- * Exact 2D Euclidean distance from an oriented rectangle (bx, bz, halfW along sin/cos(angle), halfD across)
- * to line segment (x0, z0) -> (x1, z1). Guarantees buildings NEVER encroach onto sidewalks or corners!
- */
-function obbToSegDist(bx, bz, halfW, halfD, sa, ca, x0, z0, x1, z1) {
-  const dx0 = x0 - bx, dz0 = z0 - bz;
-  const dx1 = x1 - bx, dz1 = z1 - bz;
-  const u0 = dx0 * sa + dz0 * ca, v0 = -dx0 * ca + dz0 * sa;
-  const u1 = dx1 * sa + dz1 * ca, v1 = -dx1 * ca + dz1 * sa;
-
-  // Liang-Barsky segment-vs-AABB intersection check
-  const du = u1 - u0, dv = v1 - v0;
-  let tMin = 0, tMax = 1;
-  const clip1D = (p, q) => {
-    if (Math.abs(p) < 1e-9) return q >= 0;
-    const r = q / p;
-    if (p < 0) {
-      if (r > tMax) return false;
-      if (r > tMin) tMin = r;
-    } else {
-      if (r < tMin) return false;
-      if (r < tMax) tMax = r;
-    }
-    return true;
-  };
-  if (
-    clip1D(-du, u0 + halfW) &&
-    clip1D(du, halfW - u0) &&
-    clip1D(-dv, v0 + halfD) &&
-    clip1D(dv, halfD - v0)
-  ) {
-    return 0;
-  }
-
-  const ptBoxSq = (u, v) => {
-    const eu = Math.max(0, Math.abs(u) - halfW);
-    const ev = Math.max(0, Math.abs(v) - halfD);
-    return eu * eu + ev * ev;
-  };
-  let bestSq = Math.min(ptBoxSq(u0, v0), ptBoxSq(u1, v1));
-  for (const cu of [-halfW, halfW]) {
-    for (const cv of [-halfD, halfD]) {
-      const d2 = pointToSegDistSq(cu, cv, u0, v0, u1, v1);
-      if (d2 < bestSq) bestSq = d2;
-    }
-  }
-  return Math.sqrt(bestSq);
 }
 
 function isInsideConvexPlaza(px, pz, plaza, shrinkM = 0) {
@@ -237,16 +182,6 @@ function unsignedCrossingAngle(dx1, dz1, dx2, dz2) {
   const l2 = Math.hypot(dx2, dz2) || 1;
   const cos = Math.min(1, Math.abs((dx1 * dx2 + dz1 * dz2) / (l1 * l2)));
   return Math.acos(cos);
-}
-
-function pointToOBBDist(px, pz, box) {
-  const dx = px - box.x;
-  const dz = pz - box.z;
-  const localD = dx * box.ux + dz * box.uz;
-  const localW = dx * box.rx + dz * box.rz;
-  const ex = Math.max(0, Math.abs(localW) - box.halfW);
-  const ez = Math.max(0, Math.abs(localD) - box.halfD);
-  return Math.hypot(ex, ez);
 }
 
 /**
@@ -596,67 +531,12 @@ export class UrbanWorldGenerator {
     }
 
     // Station oriented bounding boxes (canopies + terminals) spatial hash
-    const boxHashCellM = 180;
-    const stationBoxHash = new Map();
-    const stationBoxesById = new Map();
-    const stationBoxes = [];
-    const registerStationBox = (x, z, w, d, angle, padM = 3.0, stationId = null) => {
-      const ux = Math.sin(angle);
-      const uz = Math.cos(angle);
-      const rx = Math.cos(angle);
-      const rz = -Math.sin(angle);
-      const halfW = w * 0.5 + padM;
-      const halfD = d * 0.5 + padM;
-      const boundR = Math.hypot(halfW, halfD);
-      const box = { x, z, ux, uz, rx, rz, halfW, halfD, boundR, stationId };
-      const idx = stationBoxes.length;
-      stationBoxes.push(box);
-      if (stationId) {
-        let list = stationBoxesById.get(stationId);
-        if (!list) {
-          list = [];
-          stationBoxesById.set(stationId, list);
-        }
-        list.push(box);
-      }
-      const c0 = Math.floor((x - boundR) / boxHashCellM);
-      const c1 = Math.floor((x + boundR) / boxHashCellM);
-      const r0 = Math.floor((z - boundR) / boxHashCellM);
-      const r1 = Math.floor((z + boundR) / boxHashCellM);
-      for (let cx = c0; cx <= c1; cx++) {
-        for (let cz = r0; cz <= r1; cz++) {
-          const k = packGridKey(cx, cz);
-          let bkt = stationBoxHash.get(k);
-          if (!bkt) {
-            bkt = [];
-            stationBoxHash.set(k, bkt);
-          }
-          bkt.push(idx);
-        }
-      }
-    };
-
-    const isPointClearOfStationBoxes = (px, pz, radM) => {
-      const c0 = Math.floor((px - radM) / boxHashCellM);
-      const c1 = Math.floor((px + radM) / boxHashCellM);
-      const r0 = Math.floor((pz - radM) / boxHashCellM);
-      const r1 = Math.floor((pz + radM) / boxHashCellM);
-      for (let cx = c0; cx <= c1; cx++) {
-        for (let cz = r0; cz <= r1; cz++) {
-          const bkt = stationBoxHash.get(packGridKey(cx, cz));
-          if (!bkt) continue;
-          for (let i = 0; i < bkt.length; i++) {
-            const box = stationBoxes[bkt[i]];
-            const lim = box.boundR + radM;
-            const dx = px - box.x;
-            const dz = pz - box.z;
-            if (Math.abs(dx) > lim || Math.abs(dz) > lim || dx * dx + dz * dz > lim * lim) continue;
-            if (pointToOBBDist(px, pz, box) < radM) return false;
-          }
-        }
-      }
-      return true;
-    };
+    const stationBoxIndex = new StationBoxGridIndex(DEFAULT_STATION_BOX_CELL_M);
+    const stationBoxesById = stationBoxIndex.byStationId;
+    const registerStationBox = (x, z, w, d, angle, padM = 3.0, stationId = null) =>
+      stationBoxIndex.registerBox(x, z, w, d, angle, padM, stationId);
+    const isPointClearOfStationBoxes = (px, pz, radM) =>
+      stationBoxIndex.isPointClear(px, pz, radM);
 
     // 4. Build Station Platforms, Ekimae Terminal Buildings & Ridership-Driven TOD Node Registry
     const stationStructures = [];
@@ -685,649 +565,23 @@ export class UrbanWorldGenerator {
       }
     }
 
-    // Helper: Walk exact polyline arc-length (+1 or -1) from (segIdx, tSeg) along railway stakes (preserving 3D designY!)
-    const walkPolylineFromSeg = (stakes, isLoop, segIdx, tSeg, stepM, dir) => {
-      const n = stakes.length;
-      const yAt = (idx) => stakes[idx]?.designY ?? stakes[idx]?.terrainY ?? 0;
-      let cx = stakes[segIdx].x + (stakes[segIdx + 1].x - stakes[segIdx].x) * tSeg;
-      let cz = stakes[segIdx].z + (stakes[segIdx + 1].z - stakes[segIdx].z) * tSeg;
-      let cy = yAt(segIdx) + (yAt(segIdx + 1) - yAt(segIdx)) * tSeg;
-      let rem = stepM;
-      let i = segIdx;
-      if (dir > 0) {
-        const dFirst = Math.hypot(stakes[i + 1].x - cx, stakes[i + 1].z - cz);
-        if (dFirst >= rem && dFirst > 1e-4) {
-          const u = rem / dFirst;
-          return {
-            x: cx + (stakes[i + 1].x - cx) * u,
-            z: cz + (stakes[i + 1].z - cz) * u,
-            yM: cy + (yAt(i + 1) - cy) * u,
-            moved: stepM
-          };
-        }
-        rem -= dFirst;
-        cx = stakes[i + 1].x;
-        cz = stakes[i + 1].z;
-        cy = yAt(i + 1);
-        i = i + 1;
-        let guard = 0;
-        while (rem > 0 && guard++ < n) {
-          if (i >= n - 1) {
-            if (!isLoop) break;
-            i = 0;
-          }
-          const nxPt = stakes[i + 1].x;
-          const nzPt = stakes[i + 1].z;
-          const nyPt = yAt(i + 1);
-          const sl = Math.hypot(nxPt - cx, nzPt - cz);
-          if (sl >= rem && sl > 1e-4) {
-            const u = rem / sl;
-            return {
-              x: cx + (nxPt - cx) * u,
-              z: cz + (nzPt - cz) * u,
-              yM: cy + (nyPt - cy) * u,
-              moved: stepM
-            };
-          }
-          rem -= sl;
-          cx = nxPt;
-          cz = nzPt;
-          cy = nyPt;
-          i++;
-        }
-        return { x: cx, z: cz, yM: cy, moved: stepM - rem };
+    // Extract ALL railway track arms passing through or branching at station (sx, sz) (C03: core/stations/complex.js)
+    const buildAndRegisterStationComplex = (params) => {
+      const { complex, stationBoxesToRegister, globalSegsToMark } = planStationComplex({
+        ...params,
+        railwayLines,
+        urbanLines: urbanRailData?.urbanLines || [],
+        getPassingZones: (line, lines) =>
+          line._cachedPassingZones || (line._cachedPassingZones = computeLinePassingZones(line, lines))
+      });
+      for (let i = 0; i < stationBoxesToRegister.length; i++) {
+        const b = stationBoxesToRegister[i];
+        registerStationBox(b.x, b.z, b.w, b.d, b.angle, b.padM, b.stationId);
       }
-      const dFirst = Math.hypot(cx - stakes[i].x, cz - stakes[i].z);
-      if (dFirst >= rem && dFirst > 1e-4) {
-        const u = rem / dFirst;
-        return {
-          x: cx + (stakes[i].x - cx) * u,
-          z: cz + (stakes[i].z - cz) * u,
-          yM: cy + (yAt(i) - cy) * u,
-          moved: stepM
-        };
+      for (let i = 0; i < globalSegsToMark.length; i++) {
+        const s = globalSegsToMark[i];
+        markGlobalSeg(s.x0, s.z0, s.x1, s.z1, s.halfWidthM, s.val);
       }
-      rem -= dFirst;
-      cx = stakes[i].x;
-      cz = stakes[i].z;
-      cy = yAt(i);
-      let guard = 0;
-      while (rem > 0 && guard++ < n) {
-        if (i <= 0) {
-          if (!isLoop) break;
-          i = n - 1;
-        }
-        const pxPt = stakes[i - 1].x;
-        const pzPt = stakes[i - 1].z;
-        const pyPt = yAt(i - 1);
-        const sl = Math.hypot(cx - pxPt, cz - pzPt);
-        if (sl >= rem && sl > 1e-4) {
-          const u = rem / sl;
-          return {
-            x: cx + (pxPt - cx) * u,
-            z: cz + (pzPt - cz) * u,
-            yM: cy + (pyPt - cy) * u,
-            moved: stepM
-          };
-        }
-        rem -= sl;
-        cx = pxPt;
-        cz = pzPt;
-        cy = pyPt;
-        i--;
-      }
-      return { x: cx, z: cz, yM: cy, moved: stepM - rem };
-    };
-
-    // Extract ALL railway track arms passing through or branching at station (sx, sz) so multi-line
-    // crossings build independent multi-level arched-viaduct stations covering 100% of every track!
-    const buildAndRegisterStationComplex = ({
-      id,
-      x,
-      z,
-      y,
-      isMain,
-      isHub = false,
-      isMajor = false,
-      isTransfer = false,
-      tier = 'ward',
-      isCoastal = false,
-      fallbackAngle = 0
-    }) => {
-      const rawArms = [];
-      const trackCorridors = [];
-      let matchedLineCount = 0;
-
-      // Detect whether a primary intercity station actually builds a one-sided physical `stubStakes`
-      // dead-end track in RailwayScene (`hasPos !== hasNeg` in `_computeThroatStats`).
-      let mainStubDir = null;
-      if (isMain) {
-        let hasPos = false;
-        let hasNeg = false;
-        let stRef = null;
-        for (const rl of railwayLines) {
-          if (rl.fromStation?.id === id) {
-            stRef = rl.fromStation;
-            if ((rl.throatSignA ?? 1) >= 0) hasPos = true;
-            else hasNeg = true;
-          }
-          if (rl.toStation?.id === id) {
-            stRef = rl.toStation;
-            if ((rl.throatSignB ?? -1) >= 0) hasPos = true;
-            else hasNeg = true;
-          }
-        }
-        if (stRef && hasPos !== hasNeg) {
-          const stubSign = hasPos ? -1 : 1;
-          mainStubDir = {
-            dx: (stRef.axisDirX ?? 0) * stubSign,
-            dz: (stRef.axisDirZ ?? 1) * stubSign
-          };
-        }
-      }
-
-      const sampleTrackCorridor = (
-        stakes,
-        isLoop,
-        hitI,
-        hitT,
-        lenBwdM,
-        lenFwdM,
-        stubTailM = 0,
-        shiftTerminalOntoTrack = false
-      ) => {
-        const s0 = stakes[hitI];
-        const s1 = stakes[Math.min(stakes.length - 1, hitI + 1)];
-        if (!s0 || !s1) return null;
-        const hx = s0.x + (s1.x - s0.x) * hitT;
-        const hz = s0.z + (s1.z - s0.z) * hitT;
-        const y0M = s0.designY ?? s0.terrainY ?? y;
-        const y1M = s1.designY ?? s1.terrainY ?? y;
-        const hy = y0M + (y1M - y0M) * hitT;
-
-        const maxSearchM = lenBwdM + lenFwdM;
-        const availBwd = isLoop ? lenBwdM : walkPolylineFromSeg(stakes, false, hitI, hitT, maxSearchM, -1).moved;
-        const availFwd = isLoop ? lenFwdM : walkPolylineFromSeg(stakes, false, hitI, hitT, maxSearchM, +1).moved;
-
-        let effBwd = isLoop ? lenBwdM : Math.min(lenBwdM, availBwd);
-        let effFwd = isLoop ? lenFwdM : Math.min(lenFwdM, availFwd);
-        // On urban/tram/coastal/branch terminal stops (where no stubStakes exist past the endpoint),
-        // shift the full platform length onto the real laid incoming track so 100% of every arch carries tracks!
-        if (!isLoop && shiftTerminalOntoTrack) {
-          if (effFwd < lenFwdM) effBwd = Math.min(availBwd, effBwd + (lenFwdM - effFwd));
-          if (effBwd < lenBwdM) effFwd = Math.min(availFwd, effFwd + (lenBwdM - effBwd));
-        }
-
-        const bwdPts = [];
-        if (effBwd > 0.25) {
-          for (const frac of [1.0, 0.85, 0.70, 0.55, 0.40, 0.25, 0.12]) {
-            const step = effBwd * frac;
-            if (frac < 1.0 && step < 2.5) continue;
-            const p = walkPolylineFromSeg(stakes, isLoop, hitI, hitT, step, -1);
-            if (p.moved >= 0.25) bwdPts.push({ x: p.x, z: p.z, yM: p.yM });
-          }
-        }
-        const fwdPts = [];
-        if (effFwd > 0.25) {
-          for (const frac of [0.12, 0.25, 0.40, 0.55, 0.70, 0.85, 1.0]) {
-            const step = effFwd * frac;
-            if (frac < 1.0 && step < 2.5) continue;
-            const p = walkPolylineFromSeg(stakes, isLoop, hitI, hitT, step, +1);
-            if (p.moved >= 0.25) fwdPts.push({ x: p.x, z: p.z, yM: p.yM });
-          }
-        }
-
-        // Extend straight over terminal dead-end platform stub ONLY when physical intercity `stubStakes` exist
-        if (!isLoop && stubTailM > 8) {
-          let dx = s1.x - s0.x;
-          let dz = s1.z - s0.z;
-          const dl = Math.hypot(dx, dz) || 1;
-          dx /= dl;
-          dz /= dl;
-          if (availBwd < 8 && availFwd >= 12) {
-            bwdPts.length = 0;
-            for (const frac of [1.0, 0.5]) {
-              bwdPts.push({ x: hx - dx * (stubTailM * frac), z: hz - dz * (stubTailM * frac), yM: hy });
-            }
-          } else if (availFwd < 8 && availBwd >= 12) {
-            fwdPts.length = 0;
-            for (const frac of [0.5, 1.0]) {
-              fwdPts.push({ x: hx + dx * (stubTailM * frac), z: hz + dz * (stubTailM * frac), yM: hy });
-            }
-          }
-        }
-
-        const rawPts = [...bwdPts, { x: hx, z: hz, yM: hy }, ...fwdPts];
-        const clean = [];
-        for (const pt of rawPts) {
-          if (clean.length === 0 || Math.hypot(pt.x - clean[clean.length - 1].x, pt.z - clean[clean.length - 1].z) > 1.4) {
-            clean.push(pt);
-          }
-        }
-        return clean.length >= 2 ? clean : null;
-      };
-
-      const closestOnStakes = (stakes, allowTunnel = false) => {
-        let bestD = Infinity;
-        let bestI = -1;
-        let bestT = 0;
-        for (let i = 0; i < stakes.length - 1; i++) {
-          const a = stakes[i];
-          const b = stakes[i + 1];
-          if (!allowTunnel && a.struct === 'tunnel' && b.struct === 'tunnel') continue;
-          const dx = b.x - a.x;
-          const dz = b.z - a.z;
-          const l2 = dx * dx + dz * dz;
-          let t = l2 > 1e-6 ? ((x - a.x) * dx + (z - a.z) * dz) / l2 : 0;
-          if (t < 0) t = 0;
-          else if (t > 1) t = 1;
-          const d = Math.hypot(x - (a.x + dx * t), z - (a.z + dz * t));
-          if (d < bestD) {
-            bestD = d;
-            bestI = i;
-            bestT = t;
-          }
-        }
-        return { bestD, bestI, bestT };
-      };
-
-      // 1. Scan all Intercity Railway corridors serving or crossing (x, z)
-      for (const line of railwayLines) {
-        const servesExplicitly =
-          line.fromStation?.id === id ||
-          line.toStation?.id === id ||
-          Boolean(line.commuterStops?.some((cs) => cs.id === id));
-        const hit = closestOnStakes(line.stakes, false);
-        if (hit.bestI < 0 || (!servesExplicitly && hit.bestD > 22)) continue;
-        if (hit.bestD > 34) continue;
-
-        matchedLineCount++;
-        const tc = line.trackSpec?.trackCount || 2;
-        const hasFourTracksAtStation = tc === 4 || tc === 2;
-        const baseLenM = isMain ? (isHub ? 94 : isMajor ? 78 : 64) : 44;
-        const baseWidthM =
-          (isMain ? (hasFourTracksAtStation ? 34 : 20) : (hasFourTracksAtStation ? 30 : 18.5)) +
-          Math.min(7.0, Math.max(0, hit.bestD - 1.0) * 1.85);
-        const sHit0 = line.stakes[hit.bestI];
-        const sHit1 = line.stakes[Math.min(line.stakes.length - 1, hit.bestI + 1)];
-        const hitDesignY = (sHit0?.designY ?? y + 1.6) * (1 - hit.bestT) + (sHit1?.designY ?? y + 1.6) * hit.bestT;
-        const hitTerrY = (sHit0?.terrainY ?? y) * (1 - hit.bestT) + (sHit1?.terrainY ?? y) * hit.bestT;
-        const railRelElevM = Math.max(1.2, hitDesignY - hitTerrY);
-        const isElev = railRelElevM >= 3.6 || sHit0?.struct === 'bridge' || sHit1?.struct === 'bridge';
-
-        let fwdArm = null;
-        let bwdArm = null;
-        const pFwd = walkPolylineFromSeg(line.stakes, false, hit.bestI, hit.bestT, baseLenM, +1);
-        if (pFwd.moved >= 14) {
-          fwdArm = {
-            angle: Math.atan2(pFwd.x - x, pFwd.z - z),
-            lenM: Math.max(22, Math.min(baseLenM, pFwd.moved)),
-            widthM: baseWidthM,
-            isElevated: isElev,
-            railRelElevM,
-            isIntercity: true
-          };
-          rawArms.push(fwdArm);
-        }
-        const pBwd = walkPolylineFromSeg(line.stakes, false, hit.bestI, hit.bestT, baseLenM, -1);
-        if (pBwd.moved >= 14) {
-          bwdArm = {
-            angle: Math.atan2(pBwd.x - x, pBwd.z - z),
-            lenM: Math.max(22, Math.min(baseLenM, pBwd.moved)),
-            widthM: baseWidthM,
-            isElevated: isElev,
-            railRelElevM,
-            isIntercity: true
-          };
-          rawArms.push(bwdArm);
-        }
-        // Cover dead-end terminal platform stub on opposite side of primary stations
-        if (isMain && ((fwdArm && !bwdArm) || (!fwdArm && bwdArm))) {
-          const only = fwdArm || bwdArm;
-          rawArms.push({
-            angle: only.angle + Math.PI,
-            lenM: baseLenM * 0.86,
-            widthM: baseWidthM,
-            isElevated: isElev,
-            railRelElevM,
-            isIntercity: true
-          });
-        }
-
-        // Exact viaduct-hugging corridor ribbon centered 1:1 on actual railway stakes
-        if (servesExplicitly || hit.bestD <= 16) {
-          const hitDistM = (sHit0?.distM ?? 0) * (1 - hit.bestT) + (sHit1?.distM ?? 0) * hit.bestT;
-          const totalLineM = line.stakes[line.stakes.length - 1]?.distM ?? 0;
-          let tightHalfWM = 8.1; // 2-track viaduct is 6.8m -> 8.1m hugs deck with +1.3m margin
-          if (tc === 4) {
-            tightHalfWM = 12.9; // 4-track viaduct is 11.8m -> 12.9m (+1.1m margin)
-          } else if (tc === 2) {
-            const pZones = line._cachedPassingZones || (line._cachedPassingZones = computeLinePassingZones(line, railwayLines));
-            const inPassing = Array.isArray(pZones) && pZones.some((pz) => Math.abs(hitDistM - pz.distM) < 88);
-            tightHalfWM = inPassing ? 15.8 : 8.1;
-          } else {
-            const inSingleLoop = totalLineM > 800 && (hitDistM < 135 || totalLineM - hitDistM < 135);
-            tightHalfWM = inSingleLoop ? 8.0 : 5.6;
-          }
-          const cHalfLenM = isMain ? (isHub ? 74 : isMajor ? 64 : 54) : 36;
-          const cPts = sampleTrackCorridor(
-            line.stakes,
-            false,
-            hit.bestI,
-            hit.bestT,
-            cHalfLenM,
-            cHalfLenM,
-            mainStubDir ? cHalfLenM * 0.80 : 0,
-            false
-          );
-          if (cPts) {
-            trackCorridors.push({
-              lineId: line.id,
-              pts: cPts,
-              halfWM: tightHalfWM,
-              designYM: hitDesignY,
-              railRelElevM,
-              isIntercity: true
-            });
-          }
-        }
-      }
-
-      // Ensure primary station main axis is always covered (including dead-end stub tracks)
-      if (isMain && rawArms.length === 0) {
-        const baseLenM = isHub ? 94 : isMajor ? 78 : 64;
-        const baseWM = isHub ? 34 : isMajor ? 28 : 22;
-        rawArms.push(
-          { angle: fallbackAngle, lenM: baseLenM, widthM: baseWM, isElevated: true, railRelElevM: 8.0, isIntercity: true },
-          { angle: fallbackAngle + Math.PI, lenM: baseLenM, widthM: baseWM, isElevated: true, railRelElevM: 8.0, isIntercity: true }
-        );
-      }
-
-      // 2. Scan all Urban / Coastal / Loop / Tram corridors serving or crossing (x, z)
-      const uLines = urbanRailData?.urbanLines || [];
-      for (const uLine of uLines) {
-        const servesExplicitly = Boolean(uLine.stops?.some((s) => s.id === id));
-        const hit = closestOnStakes(uLine.stakes, false);
-        if (hit.bestI < 0 || (!servesExplicitly && hit.bestD > 18)) continue;
-        if (hit.bestD > (servesExplicitly ? 58 : 28)) continue;
-
-        matchedLineCount++;
-        const code = uLine.spec?.code || 'urban_metro';
-        const sHit0 = uLine.stakes[hit.bestI];
-        const sHit1 = uLine.stakes[Math.min(uLine.stakes.length - 1, hit.bestI + 1)];
-        const hitDesignY = (sHit0?.designY ?? y + 1.2) * (1 - hit.bestT) + (sHit1?.designY ?? y + 1.2) * hit.bestT;
-        const hitTerrY = (sHit0?.terrainY ?? y) * (1 - hit.bestT) + (sHit1?.terrainY ?? y) * hit.bestT;
-        if (sHit0?.struct === 'tunnel' || sHit1?.struct === 'tunnel' || (hitDesignY - hitTerrY) < -2.0) continue;
-        const railRelElevM = Math.max(0.8, hitDesignY - hitTerrY);
-        const isElev = code === 'urban_loop' || railRelElevM >= 3.6 || sHit0?.struct === 'bridge';
-        const baseLenM = isMain
-          ? (isHub ? 66 : isMajor ? 56 : 46)
-          : (isTransfer || tier === 'subcenter' ? 35 : tier === 'commuter_town' ? 36 : tier === 'ward' ? 28 : 18);
-        const baseWidthM =
-          (code === 'urban_tram' ? 11.4 : 13.8) +
-          Math.min(6.5, Math.max(0, hit.bestD - 1.0) * 1.8);
-
-        let fwdArm = null;
-        let bwdArm = null;
-        const pFwd = walkPolylineFromSeg(uLine.stakes, Boolean(uLine.isLoop), hit.bestI, hit.bestT, baseLenM, +1);
-        if (pFwd.moved >= 12) {
-          fwdArm = {
-            angle: Math.atan2(pFwd.x - x, pFwd.z - z),
-            lenM: Math.max(18, Math.min(baseLenM, pFwd.moved)),
-            widthM: baseWidthM,
-            isElevated: isElev,
-            railRelElevM,
-            isIntercity: false
-          };
-          rawArms.push(fwdArm);
-        }
-        const pBwd = walkPolylineFromSeg(uLine.stakes, Boolean(uLine.isLoop), hit.bestI, hit.bestT, baseLenM, -1);
-        if (pBwd.moved >= 12) {
-          bwdArm = {
-            angle: Math.atan2(pBwd.x - x, pBwd.z - z),
-            lenM: Math.max(18, Math.min(baseLenM, pBwd.moved)),
-            widthM: baseWidthM,
-            isElevated: isElev,
-            railRelElevM,
-            isIntercity: false
-          };
-          rawArms.push(bwdArm);
-        }
-        // Terminal stop on a trunk/branch line: keep OBB street footprint identical while sc.corridors hugs real tracks
-        if (!isMain && ((fwdArm && !bwdArm) || (!fwdArm && bwdArm))) {
-          const only = fwdArm || bwdArm;
-          rawArms.push({
-            angle: only.angle + Math.PI,
-            lenM: Math.max(15, baseLenM * 0.52),
-            widthM: baseWidthM,
-            isElevated: isElev,
-            railRelElevM,
-            isIntercity: false
-          });
-        }
-
-        if (servesExplicitly || hit.bestD <= 14) {
-          const uTc = uLine.trackCount ?? 2;
-          const tightHalfWM = uTc >= 2 ? 7.0 : 5.2; // urban viaduct is 5.8m or 4.0m -> +1.2m margin
-          const cHalfLenM = isMain
-            ? (isHub ? 72 : isMajor ? 62 : 52)
-            : (isTransfer || tier === 'subcenter' ? 34 : tier === 'commuter_town' ? 34 : tier === 'ward' ? 25 : 17);
-          const cPts = sampleTrackCorridor(
-            uLine.stakes,
-            Boolean(uLine.isLoop),
-            hit.bestI,
-            hit.bestT,
-            cHalfLenM,
-            cHalfLenM,
-            0,
-            true
-          );
-          if (cPts) {
-            trackCorridors.push({
-              lineId: uLine.id,
-              pts: cPts,
-              halfWM: tightHalfWM,
-              designYM: hitDesignY,
-              railRelElevM,
-              isIntercity: false
-            });
-          }
-        }
-      }
-
-      const isSubwayEntrance = false;
-      if (isSubwayEntrance) {
-        // Pure underground subway station: build a compact modern metro entrance pavilion
-        // instead of a giant 58m empty glass train hall with no surface tracks!
-        registerStationBox(x, z, 11.0, 14.0, fallbackAngle, 1.4, id);
-        const complex = {
-          kind: 'station_complex',
-          stationId: id,
-          x,
-          z,
-          y,
-          isMain: false,
-          isTransfer,
-          isMultiCorridor: false,
-          isSubwayEntrance: true,
-          hasElevated: false,
-          maxRailRelElevM: 0,
-          stationStyle: 'flat_box',
-          crossingPlan: 'x_box',
-          arms: [{ angle: fallbackAngle, lenM: 12.0, widthM: 10.0, isElevated: false, railRelElevM: 0, isIntercity: false }],
-          wallColorHex: 0xeeeff2,
-          roofColorHex: 0xd7dee5,
-          crownColorHex: 0x3b82f6,
-          isHighRise: false
-        };
-        stationStructures.push(complex);
-        return complex;
-      }
-
-      if (rawArms.length === 0) {
-        const defLen = tier === 'tram_stop' ? 19 : 29;
-        const defW = tier === 'tram_stop' ? 12.5 : 16.0;
-        rawArms.push(
-          { angle: fallbackAngle, lenM: defLen, widthM: defW, isElevated: false, railRelElevM: 1.2, isIntercity: false },
-          { angle: fallbackAngle + Math.PI, lenM: defLen, widthM: defW, isElevated: false, railRelElevM: 1.2, isIntercity: false }
-        );
-      }
-
-      // 3. Merge near-parallel arms (< 15 deg / 0.26 rad) into unified wide multi-track platform wings
-      const normTwoPi = (a) => {
-        let r = a % (Math.PI * 2);
-        return r < 0 ? r + Math.PI * 2 : r;
-      };
-      for (const a of rawArms) a.angle = normTwoPi(a.angle);
-      rawArms.sort((a, b) => b.widthM - a.widthM);
-
-      const mergedArms = [];
-      for (const cand of rawArms) {
-        let hitCluster = null;
-        let bestDiff = 0.33;
-        for (const m of mergedArms) {
-          const diff = Math.abs(Math.atan2(Math.sin(cand.angle - m.angle), Math.cos(cand.angle - m.angle)));
-          if (diff < bestDiff) {
-            bestDiff = diff;
-            hitCluster = m;
-          }
-        }
-        if (hitCluster) {
-          const wSum = hitCluster.widthM + cand.widthM;
-          const dSigned = Math.atan2(Math.sin(cand.angle - hitCluster.angle), Math.cos(cand.angle - hitCluster.angle));
-          hitCluster.angle = normTwoPi(hitCluster.angle + dSigned * (cand.widthM / wSum));
-          const spreadM = Math.abs(Math.sin(dSigned)) * Math.min(hitCluster.lenM, cand.lenM) * 1.15;
-          hitCluster.widthM = Math.min(44, Math.max(hitCluster.widthM, cand.widthM) + spreadM + 4.8);
-          hitCluster.lenM = Math.max(hitCluster.lenM, cand.lenM);
-          hitCluster.isElevated = hitCluster.isElevated || cand.isElevated;
-          hitCluster.railRelElevM = Math.max(hitCluster.railRelElevM ?? 1.2, cand.railRelElevM ?? 1.2);
-          hitCluster.isIntercity = hitCluster.isIntercity || cand.isIntercity;
-        } else {
-          mergedArms.push({ ...cand });
-        }
-      }
-      mergedArms.sort((a, b) => a.angle - b.angle);
-
-      const hasElevated = mergedArms.some((a) => a.isElevated);
-      const maxRailRelElevM = mergedArms.reduce((mx, a) => Math.max(mx, a.railRelElevM ?? 1.2), 1.2);
-      const isMultiCorridor = Boolean(isTransfer || matchedLineCount >= 2 || mergedArms.length >= 3);
-
-      // Deterministic per-station architectural style (~82% flat-roofed boxes, ~11% simple pitched, ~7% heritage European!)
-      const hSeed = Math.abs(Math.sin(x * 12.9898 + z * 78.233 + mergedArms.length * 41.7) * 43758.5453);
-      const styleRoll = hSeed - Math.floor(hSeed);
-      const hPlan = Math.abs(Math.sin(x * 39.346 + z * 11.135) * 29183.713);
-      const planRoll = hPlan - Math.floor(hPlan);
-
-      let stationStyle;
-      if (isMain) {
-        stationStyle = styleRoll < 0.36 ? 'flat_box' : styleRoll < 0.75 ? 'flat_stepped' : 'euro_classic';
-      } else if (styleRoll < 0.58) {
-        stationStyle = 'flat_box';
-      } else if (styleRoll < 0.82) {
-        stationStyle = 'flat_stepped';
-      } else if (styleRoll < 0.93) {
-        stationStyle = 'simple_pitched';
-      } else {
-        stationStyle = 'euro_classic';
-      }
-      const crossingPlan = planRoll < 0.52 ? 'x_box' : 'joined_fans';
-      const isFlatStyle = stationStyle === 'flat_box' || stationStyle === 'flat_stepped';
-
-      // 4. Register exact OBBs for every wing & fan-sector concourse so roads & buildings have ZERO overlap!
-      for (const arm of mergedArms) {
-        const ux = Math.sin(arm.angle);
-        const uz = Math.cos(arm.angle);
-        // For ground-level stations (!arm.isElevated), protect the full physical passenger platform length
-        // so no road or level crossing ever cuts across a ground station platform!
-        const boxLenM = arm.isElevated
-          ? arm.lenM
-          : Math.max(arm.lenM, arm.isIntercity ? 92 : tier === 'tram_stop' ? 23 : 40);
-        const cxArm = x + ux * (boxLenM * 0.5);
-        const czArm = z + uz * (boxLenM * 0.5);
-        registerStationBox(cxArm, czArm, arm.widthM, boxLenM, arm.angle, 1.4, id);
-        if (isMain || tier === 'commuter_town') {
-          markGlobalSeg(x, z, x + ux * boxLenM, z + uz * boxLenM, arm.widthM * 0.5 + 8, 1);
-        }
-      }
-
-      if (mergedArms.length >= 2) {
-        for (let ai = 0; ai < mergedArms.length; ai++) {
-          const a0 = mergedArms[ai];
-          const a1 = mergedArms[(ai + 1) % mergedArms.length];
-          let dTheta = a1.angle - a0.angle;
-          while (dTheta <= 0) dTheta += Math.PI * 2;
-          if (mergedArms.length === 2 && dTheta >= 3.03) continue;
-
-          let fanRadM = 0;
-          if (mergedArms.length >= 3 && dTheta <= 2.15) {
-            if (crossingPlan === 'joined_fans') {
-              const minL = Math.min(a0.lenM, a1.lenM);
-              const maxSafeChordM = minL * Math.max(0.46, Math.cos(dTheta * 0.5)) * 0.78;
-              fanRadM = Math.min(minL * 0.70, Math.max(Math.max(a0.widthM, a1.widthM) * 0.68, maxSafeChordM));
-            } else {
-              fanRadM = Math.max(a0.widthM, a1.widthM) * 0.54;
-            }
-          } else if (dTheta < 3.03) {
-            fanRadM =
-              mergedArms.length === 2
-                ? Math.min(Math.min(a0.lenM, a1.lenM) * 0.72, Math.max(a0.widthM, a1.widthM) * 0.85)
-                : Math.max(a0.widthM, a1.widthM) * 0.56;
-          }
-          if (fanRadM >= 6.0) {
-            const midAng = a0.angle + dTheta * 0.5;
-            const chordW = Math.min(fanRadM * 1.65, 2 * fanRadM * Math.sin(Math.min(Math.PI * 0.45, dTheta * 0.5)));
-            registerStationBox(
-              x + Math.sin(midAng) * (fanRadM * 0.52),
-              z + Math.cos(midAng) * (fanRadM * 0.52),
-              Math.max(10, chordW),
-              fanRadM,
-              midAng,
-              1.4,
-              id
-            );
-          }
-        }
-      }
-
-      const FLAT_WALLS = [0xeeeff2, 0xe8ecef, 0xf2efe9, 0xebe9e3];
-      const FLAT_ROOFS = [0xd7dee5, 0xd0d7de, 0xdfdCD4, 0xcbd3da];
-      const palIdx = Math.floor(planRoll * FLAT_WALLS.length) % FLAT_WALLS.length;
-
-      let wallColorHex, roofColorHex, crownColorHex;
-      if (isFlatStyle) {
-        wallColorHex = FLAT_WALLS[palIdx];
-        roofColorHex = FLAT_ROOFS[palIdx];
-        crownColorHex = FLAT_ROOFS[(palIdx + 1) % FLAT_ROOFS.length];
-      } else if (stationStyle === 'simple_pitched') {
-        wallColorHex = 0xf2ede4;
-        roofColorHex = isCoastal || styleRoll > 0.88 ? 0xc78369 : 0x6c7782;
-        crownColorHex = roofColorHex;
-      } else {
-        wallColorHex = 0xf3ece0;
-        roofColorHex = 0x626f7c;
-        crownColorHex = 0x31756c;
-      }
-
-      const complex = {
-        kind: 'station_complex',
-        stationId: id,
-        x,
-        z,
-        y,
-        isMain,
-        isTransfer,
-        isMultiCorridor,
-        hasElevated,
-        maxRailRelElevM,
-        stationStyle,
-        crossingPlan,
-        arms: mergedArms,
-        corridors: trackCorridors,
-        wallColorHex,
-        roofColorHex,
-        crownColorHex,
-        isHighRise: false
-      };
       stationStructures.push(complex);
       return complex;
     };
@@ -1361,54 +615,35 @@ export class UrbanWorldGenerator {
         fallbackAngle: angle
       });
 
-      const termW = isHub ? 34 : isMajor ? 28 : 22;
-      const termD = isHub ? 86 : isMajor ? 68 : 52;
-      const hallOff = platWidthM * 0.5 + termW * 0.5 + 12;
-      let hasTerminal = false;
-      let termSide = 1;
-
-      for (const side of [1, -1]) {
-        const hx = st.x + nx * side * hallOff;
-        const hz = st.z + nz * side * hallOff;
-        const hElev = this.terrain.sampleElevationWorld(hx, hz);
-        const termRad = Math.hypot(termW * 0.5, termD * 0.5) * 0.62;
-        if (
-          hElev > 1.4 &&
-          this.terrain.sampleRiverWorld(hx, hz) < 0.25 &&
-          isPointClearOfRails(hx, hz, termRad) &&
-          isPointClearOfStationBoxes(hx, hz, termW * 0.52)
-        ) {
-          hasTerminal = true;
-          termSide = side;
-          stationStructures.push({
-            kind: 'terminal',
-            x: hx,
-            z: hz,
-            y: hElev,
-            w: termW,
-            d: termD,
-            h: Math.min(48, Math.round(Math.min(termW * 1.45, Math.max(20, 16 + ridershipWan * 0.36)))),
-            angle,
-            colorHex: 0xf2ece0,
-            towerColorHex: 0x48525a,
-            isHighRise: ridershipWan >= 32,
-            stationId: st.id
-          });
-          markGlobalSeg(
-            hx - dirX * (termD * 0.5),
-            hz - dirZ * (termD * 0.5),
-            hx + dirX * (termD * 0.5),
-            hz + dirZ * (termD * 0.5),
-            termW * 0.5 + 8,
-            1
-          );
-          registerStationBox(hx, hz, termW, termD, angle, 3.5, st.id);
-          break;
-        }
+      const termPlan = planSideTerminalPlacement({
+        stationId: st.id,
+        x: st.x,
+        z: st.z,
+        dirX,
+        dirZ,
+        nx,
+        nz,
+        angle,
+        isHub,
+        isMajor,
+        platWidthM,
+        platLenM,
+        ridershipWan,
+        sampleElevation: (px, pz) => this.terrain.sampleElevationWorld(px, pz),
+        sampleRiver: (px, pz) => this.terrain.sampleRiverWorld(px, pz),
+        stationBoxIndex,
+        railSegs: allRailSegs,
+        railSegHash,
+        railHashCellM
+      });
+      if (termPlan.placed) {
+        stationStructures.push(termPlan.terminal);
+        const seg = termPlan.globalSegToMark;
+        markGlobalSeg(seg.x0, seg.z0, seg.x1, seg.z1, seg.halfWidthM, seg.val);
+        const box = termPlan.stationBoxToRegister;
+        registerStationBox(box.x, box.z, box.w, box.d, box.angle, box.padM, box.stationId);
       }
-
-      const frontClearOff = hasTerminal && termSide === 1 ? hallOff + termW * 0.5 + 14 : platWidthM * 0.5 + 18;
-      const backClearOff = hasTerminal && termSide === -1 ? hallOff + termW * 0.5 + 14 : platWidthM * 0.5 + 18;
+      const { frontClearOff, backClearOff } = termPlan;
 
       stationTrackDirs.set(st.id, {
         dirX,
@@ -3217,7 +2452,6 @@ export class UrbanWorldGenerator {
 
     // 9-10. Place ONLY Macro Hub Civic & Commercial Landmarks (~55 anchors) + Harbor Piers at startup (< 3 ms!)
     const bldgCellM = 45;
-    const macroBldgHash = new Map();
     const buildings = [];
 
     // Collect macro roadGraph junction & bend keep-out circles so macro landmarks never sit on arterial corners/bends
@@ -3366,65 +2600,31 @@ export class UrbanWorldGenerator {
       return true;
     };
 
-    const canPlaceMacroBuilding = (bx, bz, w, d, padGapM = 2.0, angle = 0) => {
-      const footRad = Math.hypot(w * 0.5, d * 0.5);
-      if (isInsideAnyPlaza(bx, bz, -(6.0 + footRad))) return false;
-      if (!isPointClearOfRails(bx, bz, footRad + 3.5)) return false;
-      if (!isPointClearOfStationBoxes(bx, bz, footRad + 2.0)) return false;
-      if (!isObbClearOfMacroRoads(bx, bz, w, d, angle)) return false;
-      const checkR = footRad + padGapM + 0.5;
-      const c0 = Math.floor((bx - checkR) / bldgCellM);
-      const c1 = Math.floor((bx + checkR) / bldgCellM);
-      const r0 = Math.floor((bz - checkR) / bldgCellM);
-      const r1 = Math.floor((bz + checkR) / bldgCellM);
-      for (let cx = c0; cx <= c1; cx++) {
-        for (let cz = r0; cz <= r1; cz++) {
-          const bkt = macroBldgHash.get(packGridKey(cx, cz));
-          if (!bkt) continue;
-          for (let i = 0; i < bkt.length; i++) {
-            const o = buildings[bkt[i]];
-            const minSep = footRad * 0.85 + o._footRad * 0.85 + padGapM;
-            const dx = bx - o.x;
-            const dz = bz - o.z;
-            if (dx * dx + dz * dz < minSep * minSep) return false;
-          }
-        }
-      }
-      return true;
-    };
-
-    const registerMacroBuilding = (b) => {
-      if (b.category !== 'pier') {
-        const minSide = Math.max(4.5, Math.min(b.w, b.d));
-        const maxRatio = b.isLandmarkPeak ? 3.10 : 2.50;
-        if (b.h > minSide * maxRatio) b.h = +(minSide * maxRatio).toFixed(2);
-        b.isHighRise = b.h >= 26;
-      }
-      const footRad = Math.hypot(b.w * 0.5, b.d * 0.5);
-      b._footRad = footRad;
-      const idx = buildings.length;
-      buildings.push(b);
-      if (b.category === 'pier') return;
-      const c0 = Math.floor((b.x - footRad) / bldgCellM);
-      const c1 = Math.floor((b.x + footRad) / bldgCellM);
-      const r0 = Math.floor((b.z - footRad) / bldgCellM);
-      const r1 = Math.floor((b.z + footRad) / bldgCellM);
-      for (let cx = c0; cx <= c1; cx++) {
-        for (let cz = r0; cz <= r1; cz++) {
-          const k = packGridKey(cx, cz);
-          let bkt = macroBldgHash.get(k);
-          if (!bkt) {
-            bkt = [];
-            macroBldgHash.set(k, bkt);
-          }
-          bkt.push(idx);
-        }
-      }
-    };
+    const macroPlacement = createBuildingPlacementEngine({
+      source: 'macro',
+      mode: 'exact',
+      cellSizeM: bldgCellM,
+      isInsideAnyPlaza,
+      isPointClearOfRails,
+      isPointClearOfStationBoxes,
+      isObbClearOfRoads: isObbClearOfMacroRoads,
+      outputList: buildings
+    });
+    const canPlaceMacroBuilding = macroPlacement.canPlaceBuilding;
+    const registerMacroBuilding = macroPlacement.registerBuilding;
 
     for (const st of stations) {
       const citySegs = queryMacroAvenuesInBox(st.x - 380, st.z - 380, st.x + 380, st.z + 380, 10);
-      this._placeTodCoreFunctionalAnchors(st, citySegs, todPois, canPlaceMacroBuilding, registerMacroBuilding, rng);
+      placeTodCoreFunctionalAnchors({
+        station: st,
+        citySegments: citySegs,
+        todPois,
+        terrain: this.terrain,
+        canPlaceBuilding: canPlaceMacroBuilding,
+        registerBuilding: registerMacroBuilding,
+        rng,
+        sourceKey: 'macro'
+      });
     }
     for (const st of stations) {
       if (st.archetype === 'port' || st.archetype === 'estuary_metro') {
@@ -3484,6 +2684,7 @@ export class UrbanWorldGenerator {
     // Stage 1 (`ensureChunkRoads`): generates local block streets & rural lanes when zooming to medium range.
     // Stage 2 (`ensureChunkBuildingsAndTrees`): populates street-fronting buildings & woodland/boulevard trees when zooming closer!
     const chunkRoadCache = new Map();
+    const chunkRawBldgCache = new Map();
     const chunkBldgCache = new Map();
     const loadedStats = {
       roadChunks: 0,
@@ -3493,8 +2694,9 @@ export class UrbanWorldGenerator {
       trees: 0
     };
 
+    const worldCacheVersion = this.terrain.seed ?? 1;
     const ensureChunkRoads = (chunkCx, chunkCz, chunkSizeM = 5000) => {
-      const chunkKey = packGridKey(chunkCx, chunkCz);
+      const chunkKey = makeChunkCacheKey(worldCacheVersion, chunkSizeM, chunkCx, chunkCz);
       if (chunkRoadCache.has(chunkKey)) return chunkRoadCache.get(chunkKey);
 
       const minX = chunkCx * chunkSizeM;
@@ -3948,14 +3150,14 @@ export class UrbanWorldGenerator {
       return roadRes;
     };
 
-    const ensureChunkBuildingsAndTrees = (chunkCx, chunkCz, chunkSizeM = 5000) => {
-      const chunkKey = packGridKey(chunkCx, chunkCz);
-      if (chunkBldgCache.has(chunkKey)) return chunkBldgCache.get(chunkKey);
+    const ensureChunkRawBuildingsAndTrees = (chunkCx, chunkCz, chunkSizeM = 5000) => {
+      const chunkKey = makeChunkCacheKey(worldCacheVersion, chunkSizeM, chunkCx, chunkCz);
+      if (chunkRawBldgCache.has(chunkKey)) return chunkRawBldgCache.get(chunkKey);
 
       const roadState = ensureChunkRoads(chunkCx, chunkCz, chunkSizeM);
       if (roadState.empty) {
         const emptyBldg = { buildings: [], trees: [] };
-        chunkBldgCache.set(chunkKey, emptyBldg);
+        chunkRawBldgCache.set(chunkKey, emptyBldg);
         return emptyBldg;
       }
 
@@ -4065,78 +3267,29 @@ export class UrbanWorldGenerator {
         return true;
       };
 
-      const cBldgHash = new Map();
-      const cPlacedBldgs = [];
-      const chunkBuildings = [];
-
-      const insertChunkBldgHash = (b) => {
-        const idx = cPlacedBldgs.length;
-        cPlacedBldgs.push(b);
-        const footRad = b._footRad;
-        const bc0 = Math.floor((b.x - footRad) / bldgCellM);
-        const bc1 = Math.floor((b.x + footRad) / bldgCellM);
-        const br0 = Math.floor((b.z - footRad) / bldgCellM);
-        const br1 = Math.floor((b.z + footRad) / bldgCellM);
-        for (let cx = bc0; cx <= bc1; cx++) {
-          for (let cz = br0; cz <= br1; cz++) {
-            const k = packGridKey(cx, cz);
-            let bkt = cBldgHash.get(k);
-            if (!bkt) {
-              bkt = [];
-              cBldgHash.set(k, bkt);
-            }
-            bkt.push(idx);
-          }
-        }
-      };
-
+      const nearbyMacroBuildings = [];
       for (let i = 0; i < buildings.length; i++) {
         const mb = buildings[i];
         if (mb.category === 'pier') continue;
         if (mb.x >= minX - 90 && mb.x <= maxX + 90 && mb.z >= minZ - 90 && mb.z <= maxZ + 90) {
-          insertChunkBldgHash({ ...mb, _footRad: Math.hypot(mb.w * 0.5, mb.d * 0.5) });
+          nearbyMacroBuildings.push(mb);
         }
       }
 
-      const canPlaceChunkBuilding = (bx, bz, w, d, padGapM = 2.0, angle = 0) => {
-        if (bx < minX || bx >= maxX || bz < minZ || bz >= maxZ) return false;
-        const footRad = Math.hypot(w * 0.5, d * 0.5);
-        if (isInsideAnyPlaza(bx, bz, -(5.8 + footRad))) return false;
-        if (!isPointClearOfRails(bx, bz, footRad + 3.5)) return false;
-        if (!isPointClearOfStationBoxes(bx, bz, footRad + 2.0)) return false;
-        if (!isPointClearOfHighways(bx, bz, 11.5 + footRad)) return false;
-        if (!isObbClearOfChunkRoadsAndBellmouths(bx, bz, w, d, angle)) return false;
-
-        const checkR = footRad + padGapM + 0.5;
-        const bc0 = Math.floor((bx - checkR) / bldgCellM);
-        const bc1 = Math.floor((bx + checkR) / bldgCellM);
-        const br0 = Math.floor((bz - checkR) / bldgCellM);
-        const br1 = Math.floor((bz + checkR) / bldgCellM);
-        for (let cx = bc0; cx <= bc1; cx++) {
-          for (let cz = br0; cz <= br1; cz++) {
-            const bkt = cBldgHash.get(packGridKey(cx, cz));
-            if (!bkt) continue;
-            for (let i = 0; i < bkt.length; i++) {
-              const o = cPlacedBldgs[bkt[i]];
-              const minSep = footRad * 0.85 + o._footRad * 0.85 + padGapM;
-              const dx = bx - o.x;
-              const dz = bz - o.z;
-              if (dx * dx + dz * dz < minSep * minSep) return false;
-            }
-          }
-        }
-        return true;
-      };
-
-      const registerChunkBuilding = (b) => {
-        const minSide = Math.max(4.5, Math.min(b.w, b.d));
-        const maxRatio = b.isLandmarkPeak ? 3.10 : 2.50;
-        if (b.h > minSide * maxRatio) b.h = +(minSide * maxRatio).toFixed(2);
-        b.isHighRise = b.h >= 26;
-        b._footRad = Math.hypot(b.w * 0.5, b.d * 0.5);
-        insertChunkBldgHash(b);
-        chunkBuildings.push(b);
-      };
+      const chunkBuildings = [];
+      const chunkPlacement = createBuildingPlacementEngine({
+        source: 'chunk',
+        mode: 'exact',
+        cellSizeM: bldgCellM,
+        bounds: { minX, maxX, minZ, maxZ },
+        isInsideAnyPlaza,
+        isPointClearOfRails,
+        isPointClearOfStationBoxes,
+        isPointClearOfHighways,
+        isObbClearOfRoads: isObbClearOfChunkRoadsAndBellmouths,
+        seedBuildings: nearbyMacroBuildings,
+        outputList: chunkBuildings
+      });
 
       const frontingSegments = [];
       for (let i = 0; i < nearAvenues.length; i++) {
@@ -4151,43 +3304,19 @@ export class UrbanWorldGenerator {
         frontingSegments.push(chunkLocalStreets[i]);
       }
 
-      this._populateStrictTwoTierBuildings(
-        frontingSegments,
+      populateStrictTwoTierBuildings({
+        segments: frontingSegments,
+        terrain: this.terrain,
         evaluateTodAtPoint,
-        canPlaceChunkBuilding,
-        registerChunkBuilding,
-        cRng
-      );
+        canPlaceBuilding: chunkPlacement.canPlaceBuilding,
+        registerBuilding: chunkPlacement.registerBuilding,
+        rng: cRng,
+        sourceKey: `chunk_${chunkCx}_${chunkCz}`
+      });
 
       // 5. Woodland & Lush CityRT Urban Boulevard / Street / Pocket-Park Trees for this chunk
       const chunkTrees = [];
-      const isClearOfChunkBldgs = (px, pz, padM) => {
-        const checkR = padM + 0.5;
-        const bc0 = Math.floor((px - checkR) / bldgCellM);
-        const bc1 = Math.floor((px + checkR) / bldgCellM);
-        const br0 = Math.floor((pz - checkR) / bldgCellM);
-        const br1 = Math.floor((pz + checkR) / bldgCellM);
-        for (let cx = bc0; cx <= bc1; cx++) {
-          for (let cz = br0; cz <= br1; cz++) {
-            const bkt = cBldgHash.get(packGridKey(cx, cz));
-            if (!bkt) continue;
-            for (let i = 0; i < bkt.length; i++) {
-              const o = cPlacedBldgs[bkt[i]];
-              const dx = px - o.x;
-              const dz = pz - o.z;
-              const sep = o._footRad + padM;
-              if (dx * dx + dz * dz >= sep * sep) continue;
-              // Exact oriented bounding box check so sidewalk trees fit cleanly along building frontages!
-              const ca = Math.cos(o.angle || 0);
-              const sa = Math.sin(o.angle || 0);
-              const along = Math.abs(dx * sa + dz * ca);
-              const across = Math.abs(-dx * ca + dz * sa);
-              if (along < (o.w * 0.5 + padM) && across < (o.d * 0.5 + padM)) return false;
-            }
-          }
-        }
-        return true;
-      };
+      const isClearOfChunkBldgs = (px, pz, padM) => chunkPlacement.isPointClearOfBuildings(px, pz, padM);
 
       const isClearOfCarriageways = (px, pz, marginM = 0.2) => {
         const pad = marginM + 7.0;
@@ -4356,16 +3485,68 @@ export class UrbanWorldGenerator {
       }
 
       for (let i = 0; i < chunkBuildings.length; i++) {
+        // The placement grid is no longer consulted. Boundary resolution
+        // derives its own outlines only for the narrow edge strip.
         delete chunkBuildings[i]._footRad;
+        delete chunkBuildings[i]._footprint;
+      }
+
+      const rawRes = {
+        buildings: chunkBuildings,
+        trees: chunkTrees
+      };
+      chunkRawBldgCache.set(chunkKey, rawRes);
+      return rawRes;
+    };
+
+    const ensureChunkBuildingsAndTrees = (chunkCx, chunkCz, chunkSizeM = 5000) => {
+      const chunkKey = makeChunkCacheKey(worldCacheVersion, chunkSizeM, chunkCx, chunkCz);
+      if (chunkBldgCache.has(chunkKey)) return chunkBldgCache.get(chunkKey);
+
+      const ownRaw = ensureChunkRawBuildingsAndTrees(chunkCx, chunkCz, chunkSizeM);
+      const minX = chunkCx * chunkSizeM;
+      const maxX = minX + chunkSizeM;
+      const minZ = chunkCz * chunkSizeM;
+      const maxZ = minZ + chunkSizeM;
+      const borderBandM = 80;
+
+      // Determine which neighbor directions actually have own buildings near that edge/corner
+      let nearNegX = false, nearPosX = false, nearNegZ = false, nearPosZ = false;
+      for (let i = 0; i < ownRaw.buildings.length; i++) {
+        const b = ownRaw.buildings[i];
+        if (b.x - minX <= borderBandM) nearNegX = true;
+        if (maxX - b.x <= borderBandM) nearPosX = true;
+        if (b.z - minZ <= borderBandM) nearNegZ = true;
+        if (maxZ - b.z <= borderBandM) nearPosZ = true;
+      }
+
+      let resolvedBuildings = ownRaw.buildings;
+      if (nearNegX || nearPosX || nearNegZ || nearPosZ) {
+        const resolved = resolveBoundaryCandidatesForChunk({
+          cx: chunkCx,
+          cz: chunkCz,
+          chunkSizeM,
+          borderBandM,
+          defaultPadGapM: 2.0,
+          getRawCandidatesForChunk: (ncx, ncz, sz) => {
+            if (ncx === chunkCx && ncz === chunkCz) return ownRaw.buildings;
+            const dx = ncx - chunkCx;
+            const dz = ncz - chunkCz;
+            if ((dx === -1 && !nearNegX) || (dx === 1 && !nearPosX)) return [];
+            if ((dz === -1 && !nearNegZ) || (dz === 1 && !nearPosZ)) return [];
+            return ensureChunkRawBuildingsAndTrees(ncx, ncz, sz).buildings;
+          }
+        });
+        resolvedBuildings = resolved.buildings;
       }
 
       loadedStats.bldgChunks++;
-      loadedStats.buildings += chunkBuildings.length;
-      loadedStats.trees += chunkTrees.length;
+      loadedStats.buildings += resolvedBuildings.length;
+      loadedStats.trees += ownRaw.trees.length;
 
       const bldgRes = {
-        buildings: chunkBuildings,
-        trees: chunkTrees
+        buildings: resolvedBuildings,
+        trees: ownRaw.trees
       };
       chunkBldgCache.set(chunkKey, bldgRes);
       return bldgRes;
@@ -4405,603 +3586,26 @@ export class UrbanWorldGenerator {
   }
 
   _populateStrictTwoTierBuildings(allSegments, evaluateTodAtPoint, canPlaceBuilding, registerBuilding, rng) {
-    // CityRT Master Architectural Miniature Pigments:
-    // Warm sun-washed paper, cream, oat, manilla, blush plaster, celadon mist & terracotta brick walls
-    const PAL_WALL_HISTORIC = [
-      0xefe6d5, 0xe9d8bc, 0xe3cca8, 0xdfc09a, 0xe0b9a6, 0xd09b77, 0xc48466
-    ];
-    const PAL_WALL_JP_GLASS = [
-      0xf0e9dc, 0xe8dfd0, 0xe2d5c1, 0xdccbb4, 0xd3dfe2, 0xd6dfd2, 0xdad1c3, 0xe7d8c5
-    ];
-    const PAL_WALL_JP_MANSION = [
-      0xede3d2, 0xe6d6be, 0xdfd0ba, 0xd8c3a8, 0xe2c2af, 0xd1c5b5, 0xcabaa5, 0xe5d9c7
-    ];
-    const PAL_WALL_HOUSE = [
-      0xefe7d8, 0xe9dcc6, 0xe2d2b8, 0xdcc7ab,
-      0xe3c8b5, 0xd4decb, 0xd2dce2, 0xd8cbb9
-    ];
-
-    // CityRT Varied Miniature Roof Palette: warm slate (#5F6670), terracotta (#CC785C / #C0573F),
-    // slate-blue (#5E7894), sage-olive (#6F8661), and walnut-brown (#7D5A45)
-    const PAL_ROOF_TERRACOTTA = [0xcc785c, 0xc0573f, 0xb9674e, 0xd18266];
-    const PAL_ROOF_COPPER = [0x6f8661, 0x5e7894, 0x5b746e, 0x7d5a45];
-    const PAL_ROOF_SLATE = [0x5f6670, 0x545c66, 0x676f79, 0x4e555e, 0x59626c];
-    const PAL_CROWN_MODERN = [0xd6cfc3, 0xcec6b9, 0xd9d2c6, 0xc7bfb2];
-
-    const pickEuroRoof = (preferPatina = false) => {
-      const r = rng();
-      if (preferPatina) {
-        return r < 0.48
-          ? PAL_ROOF_COPPER[Math.floor(rng() * PAL_ROOF_COPPER.length)]
-          : r < 0.78
-            ? PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)]
-            : PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)];
-      }
-      if (r < 0.52) return PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)];
-      if (r < 0.80) return PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)];
-      return PAL_ROOF_COPPER[Math.floor(rng() * PAL_ROOF_COPPER.length)];
-    };
-
-    for (let si = 0; si < allSegments.length; si++) {
-      const seg = allSegments[si];
-      const dx = seg.x1 - seg.x0;
-      const dz = seg.z1 - seg.z0;
-      const segLen = Math.hypot(dx, dz);
-      if (segLen < 10) continue;
-
-      const ux = dx / segLen;
-      const uz = dz / segLen;
-      const nx = -uz;
-      const nz = ux;
-      const segAngle = Math.atan2(ux, uz);
-      const streetHalf = seg.isArterial ? 5.6 : 3.4;
-
-      const midEval = evaluateTodAtPoint((seg.x0 + seg.x1) * 0.5, (seg.z0 + seg.z1) * 0.5);
-      const plotStride = !midEval ? 22.0 : midEval.zone === 2 ? 23.5 : 10.4;
-      const steps = Math.max(1, Math.floor(segLen / plotStride));
-
-      for (let s = 0; s < steps; s++) {
-        const t = (s + 0.5) / steps;
-        const px = seg.x0 + dx * t;
-        const pz = seg.z0 + dz * t;
-
-        for (const side of [1, -1]) {
-          const probeX = px + nx * side * (streetHalf + 8.5);
-          const probeZ = pz + nz * side * (streetHalf + 8.5);
-          const tod = evaluateTodAtPoint(probeX, probeZ);
-
-          if (!tod) {
-            // === COUNTRYSIDE & FARMLAND ROADSIDE FARMSTEADS / SMALL HAMLETS ===
-            const hamletField =
-              0.5 + 0.5 * Math.sin(probeX * 0.0055 + 1.1) * Math.cos(probeZ * 0.0058 - 0.8);
-            const farmProb = hamletField > 0.70 ? 0.34 : hamletField > 0.52 ? 0.08 : 0.024;
-            if (rng() > farmProb) continue;
-
-            const sr = rng();
-            const fShape =
-              sr < 0.44 ? 'ikkodate_gable' :
-              sr < 0.74 ? 'ikkodate_hip' :
-              sr < 0.90 ? 'ikkodate_shed' : 'euro_row_gables';
-            const fw = fShape === 'euro_row_gables' ? 10.8 + rng() * 2.5 : 7.0 + rng() * 2.4;
-            const fd = 6.6 + rng() * 2.2;
-            const fh = 5.5 + rng() * 2.4;
-            const fOff = streetHalf + fd * 0.5 + 2.5;
-            const fx = px + nx * side * fOff + (rng() - 0.5) * 1.2;
-            const fz = pz + nz * side * fOff + (rng() - 0.5) * 1.2;
-            const fElev = this.terrain.sampleElevationWorld(fx, fz);
-            if (fElev < 1.8 || fElev > 98 || this.terrain.sampleRiverWorld(fx, fz) > 0.26) continue;
-            const fAngle = fShape === 'euro_row_gables' ? segAngle : segAngle + (rng() < 0.5 ? 0 : Math.PI * 0.5);
-            if (canPlaceBuilding(fx, fz, fw, fd, 2.2, fAngle)) {
-              const rr = rng();
-              registerBuilding({
-                x: fx,
-                z: fz,
-                y: fElev,
-                w: fw,
-                d: fd,
-                h: fh,
-                shape: fShape,
-                angle: fAngle,
-                colorHex: PAL_WALL_HOUSE[Math.floor(rng() * PAL_WALL_HOUSE.length)],
-                roofColorHex:
-                  rr < 0.48
-                    ? PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)]
-                    : rr < 0.80
-                      ? PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)]
-                      : PAL_ROOF_COPPER[Math.floor(rng() * PAL_ROOF_COPPER.length)],
-                category: 'house',
-                isHighRise: false
-              });
-            }
-            continue;
-          }
-
-          if (tod.zone === 2) {
-            // === CITYRT FUTURISTIC + JAPANESE TOD CORE & HERITAGE QUARTERS (24 ARCHETYPES, <= 3:1 PROPORTIONS) ===
-            const nd = tod.node;
-            const maxStationH = nd.maxTowerH || 45;
-            const ridership = nd.ridershipWan || 10;
-
-            const redevWave =
-              0.5 +
-              0.5 * Math.sin(probeX * 0.026 + probeZ * 0.017) * Math.cos(probeX * 0.018 - probeZ * 0.025);
-            const newEraProb = Math.min(0.68, (0.18 + 0.36 * tod.prox + 0.24 * redevWave) * Math.min(1.20, ridership / 19));
-            const historicProb = Math.max(0.14, 0.34 - 0.14 * tod.prox - 0.12 * redevWave);
-            const eraRoll = rng();
-            const era = eraRoll < historicProb ? 0 : eraRoll < 1.0 - newEraProb ? 1 : 2;
-
-            const shapeRoll = rng();
-            let shape = 'euro_mansard';
-            let w, d, h, colorHex, roofColorHex;
-            let isLandmarkPeak = false;
-
-            if (era === 0) {
-              if (shapeRoll < 0.34) {
-                shape = 'euro_row_gables';
-                w = 16.5 + rng() * 6.5;
-                d = 12.0 + rng() * 3.8;
-              } else if (shapeRoll < 0.62) {
-                shape = 'euro_mansard';
-                w = 16.0 + rng() * 7.5;
-                d = 13.5 + rng() * 5.0;
-              } else if (shapeRoll < 0.82) {
-                shape = 'euro_turret_corner';
-                w = 16.5 + rng() * 6.5;
-                d = 15.0 + rng() * 5.5;
-              } else {
-                shape = 'euro_courtyard';
-                w = 20.0 + rng() * 7.5;
-                d = 18.5 + rng() * 6.5;
-              }
-              h = 12.5 + rng() * Math.min(13.5, maxStationH * 0.30);
-              colorHex = PAL_WALL_HISTORIC[Math.floor(rng() * PAL_WALL_HISTORIC.length)];
-              roofColorHex = pickEuroRoof(shape === 'euro_turret_corner');
-            } else if (era === 1) {
-              // Mid-Rise CityRT Urban & Japanese Mansion Belt: Balcony Mansions, Rounded Terraces, Oval Ribbons & Stepped Blocks
-              const distMod = 0.55 + 0.45 * Math.pow(tod.prox, 0.85);
-              if (shapeRoll < 0.22) {
-                shape = 'jp_balcony_mansion';
-                w = 22.0 + rng() * 8.5;
-                d = 16.5 + rng() * 4.5;
-                colorHex = PAL_WALL_JP_MANSION[Math.floor(rng() * PAL_WALL_JP_MANSION.length)];
-                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
-              } else if (shapeRoll < 0.36) {
-                shape = 'fut_oval_ribbon';
-                w = 20.5 + rng() * 7.5;
-                d = 17.5 + rng() * 5.0;
-                colorHex = PAL_WALL_JP_GLASS[Math.floor(rng() * PAL_WALL_JP_GLASS.length)];
-                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
-              } else if (shapeRoll < 0.48) {
-                shape = 'fut_rounded_terrace';
-                w = 22.0 + rng() * 8.0;
-                d = 19.5 + rng() * 6.0;
-                colorHex = PAL_WALL_JP_GLASS[Math.floor(rng() * PAL_WALL_JP_GLASS.length)];
-                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
-              } else if (shapeRoll < 0.60) {
-                shape = 'jp_mansion_slab';
-                w = 21.5 + rng() * 8.5;
-                d = 16.5 + rng() * 4.5;
-                colorHex = PAL_WALL_JP_MANSION[Math.floor(rng() * PAL_WALL_JP_MANSION.length)];
-                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
-              } else if (shapeRoll < 0.72) {
-                shape = 'jp_stepped_ribbon';
-                w = 21.5 + rng() * 8.0;
-                d = 18.0 + rng() * 5.5;
-                colorHex = PAL_WALL_JP_GLASS[Math.floor(rng() * PAL_WALL_JP_GLASS.length)];
-                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
-              } else if (shapeRoll < 0.82) {
-                shape = 'metro_diagrid_glass';
-                w = 20.0 + rng() * 7.5;
-                d = 18.0 + rng() * 5.5;
-                colorHex = PAL_WALL_JP_GLASS[Math.floor(rng() * PAL_WALL_JP_GLASS.length)];
-                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
-              } else if (shapeRoll < 0.91) {
-                shape = 'jp_slot_complex';
-                w = 21.5 + rng() * 7.5;
-                d = 18.0 + rng() * 5.5;
-                colorHex = PAL_WALL_JP_MANSION[Math.floor(rng() * PAL_WALL_JP_MANSION.length)];
-                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
-              } else {
-                shape = 'jp_l_tower';
-                w = 19.5 + rng() * 7.0;
-                d = 18.0 + rng() * 6.0;
-                colorHex = PAL_WALL_JP_GLASS[Math.floor(rng() * PAL_WALL_JP_GLASS.length)];
-                roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
-              }
-              h = 17.5 + maxStationH * (0.24 + 0.28 * rng()) * distMod;
-            } else {
-              // High-Variety CityRT Futuristic & Modern TOD Core (All 16 Modern/Futuristic Typologies!)
-              const distMod = 0.64 + 0.36 * Math.pow(tod.prox, 0.78);
-              let isMansion = false;
-              let ratioScale = 1.0;
-              if (shapeRoll < 0.14) {
-                shape = 'fut_rounded_terrace';
-                w = 24.5 + rng() * 8.5;
-                d = 21.5 + rng() * 7.0;
-                ratioScale = 0.86; // Grounded wedding-cake terrace proportions!
-              } else if (shapeRoll < 0.26) {
-                shape = 'fut_oval_ribbon';
-                w = 22.5 + rng() * 8.0;
-                d = 19.5 + rng() * 6.5;
-                ratioScale = 0.92;
-              } else if (shapeRoll < 0.35) {
-                shape = 'fut_aframe_atrium';
-                w = 23.0 + rng() * 8.0;
-                d = 20.0 + rng() * 6.5;
-              } else if (shapeRoll < 0.43) {
-                shape = 'jp_skybridge_portal';
-                w = 25.0 + rng() * 8.5;
-                d = 20.0 + rng() * 6.5;
-              } else if (shapeRoll < 0.52) {
-                shape = 'metro_diagrid_glass';
-                w = 22.5 + rng() * 8.0;
-                d = 20.0 + rng() * 6.5;
-                ratioScale = 0.90;
-              } else if (shapeRoll < 0.61) {
-                shape = 'jp_balcony_mansion';
-                w = 24.0 + rng() * 8.5;
-                d = 18.0 + rng() * 5.0;
-                isMansion = true;
-                ratioScale = 0.90;
-              } else if (shapeRoll < 0.69) {
-                shape = 'jp_curtain_tower';
-                w = 22.5 + rng() * 8.0;
-                d = 20.0 + rng() * 7.0;
-              } else if (shapeRoll < 0.77) {
-                shape = 'jp_vert_fin_tower';
-                w = 22.0 + rng() * 8.0;
-                d = 20.0 + rng() * 7.0;
-              } else if (shapeRoll < 0.84) {
-                shape = 'jp_stepped_ribbon';
-                w = 23.5 + rng() * 8.5;
-                d = 20.5 + rng() * 7.0;
-                isMansion = true;
-                ratioScale = 0.90;
-              } else if (shapeRoll < 0.90) {
-                shape = 'jp_vert_blade_pair';
-                w = 23.5 + rng() * 8.5;
-                d = 20.0 + rng() * 7.0;
-              } else if (shapeRoll < 0.95) {
-                shape = rng() < 0.5 ? 'jp_twin_fins' : 'jp_slot_complex';
-                w = 23.5 + rng() * 8.0;
-                d = 20.0 + rng() * 6.5;
-              } else {
-                shape = rng() < 0.4 ? 'jp_chamfer_oct' : (rng() < 0.7 ? 'jp_l_tower' : 'jp_tower_mansion');
-                w = 22.5 + rng() * 8.0;
-                d = 20.5 + rng() * 6.5;
-              }
-              isLandmarkPeak = tod.prox > 0.65 && ridership >= 35 && rng() < 0.28;
-              const minFoot = Math.min(w, d);
-              const targetRatio = (isLandmarkPeak ? (2.15 + rng() * 0.62) : (1.55 + rng() * 0.68)) * ratioScale;
-              h = Math.min(maxStationH * (0.60 + 0.38 * rng()) * distMod, minFoot * targetRatio);
-              h = Math.max(20, h);
-              colorHex = isMansion
-                ? PAL_WALL_JP_MANSION[Math.floor(rng() * PAL_WALL_JP_MANSION.length)]
-                : PAL_WALL_JP_GLASS[Math.floor(rng() * PAL_WALL_JP_GLASS.length)];
-              roofColorHex = PAL_CROWN_MODERN[Math.floor(rng() * PAL_CROWN_MODERN.length)];
-            }
-
-            let placedW = w;
-            let placedD = d;
-            let placedH = h;
-            let fx = 0;
-            let fz = 0;
-            let elev = 0;
-            let fits = false;
-            for (const scaleTry of [1.0, 0.78]) {
-              const tw = w * scaleTry;
-              const td = d * scaleTry;
-              const off = streetHalf + td * 0.5 + 2.2;
-              const cxTry = px + nx * side * off;
-              const czTry = pz + nz * side * off;
-              const eTry = this.terrain.sampleElevationWorld(cxTry, czTry);
-              if (eTry < 1.8 || this.terrain.sampleRiverWorld(cxTry, czTry) > 0.28) break;
-              if (canPlaceBuilding(cxTry, czTry, tw, td, 1.3, segAngle)) {
-                placedW = tw;
-                placedD = td;
-                placedH = h * scaleTry;
-                fx = cxTry;
-                fz = czTry;
-                elev = eTry;
-                fits = true;
-                break;
-              }
-            }
-            if (!fits) continue;
-
-            registerBuilding({
-              x: fx,
-              z: fz,
-              y: elev,
-              w: placedW,
-              d: placedD,
-              h: placedH,
-              shape,
-              angle: segAngle,
-              colorHex,
-              roofColorHex,
-              category: era === 2 ? 'tod_tower' : 'commercial',
-              isLandmarkPeak,
-              isHighRise: placedH >= 26
-            });
-          } else {
-            // === DENSE LOW-RISE RESIDENTIAL NEIGHBORHOODS & STATION VILLAGES (Warm CityRT Roofs & Plaster) ===
-            const nd = tod.node;
-            const distToSt = Math.hypot(probeX - nd.x, probeZ - nd.z);
-
-            let keepProb;
-            if (tod.houseProgress <= 0.74) {
-              keepProb = 0.96 - tod.houseProgress * 0.08;
-            } else {
-              const fringeT = (tod.houseProgress - 0.74) / 0.26;
-              const hamletField =
-                0.5 + 0.5 * Math.sin(probeX * 0.021 + 1.3) * Math.cos(probeZ * 0.021 - 0.7);
-              keepProb = Math.max(0.20, (0.88 - fringeT * 0.60) * (0.55 + 0.65 * hamletField));
-            }
-            if (rng() > keepProb) continue;
-
-            const isVillageFront = nd.coreR === 0 && distToSt < 82 && rng() < 0.72;
-
-            let shape = 'ikkodate_gable';
-            let w, d, h, roofHex;
-            if (isVillageFront) {
-              const sr = rng();
-              if (sr < 0.45) {
-                shape = 'euro_row_gables';
-                w = 13.5 + rng() * 4.5;
-                d = 8.8 + rng() * 2.4;
-                roofHex = pickEuroRoof(false);
-              } else if (sr < 0.75) {
-                shape = 'jp_balcony_mansion';
-                w = 14.0 + rng() * 4.5;
-                d = 10.2 + rng() * 2.8;
-                roofHex = PAL_CROWN_MODERN[0];
-              } else {
-                shape = 'euro_turret_corner';
-                w = 11.2 + rng() * 3.2;
-                d = 10.4 + rng() * 2.8;
-                roofHex = pickEuroRoof(true);
-              }
-              h = 10.0 + rng() * 6.8;
-            } else {
-              const sr = rng();
-              if (sr < 0.42) {
-                shape = 'ikkodate_gable';
-                w = 6.8 + rng() * 2.2;
-                d = 6.5 + rng() * 2.0;
-              } else if (sr < 0.72) {
-                shape = 'ikkodate_hip';
-                w = 6.8 + rng() * 2.2;
-                d = 6.6 + rng() * 2.0;
-              } else if (sr < 0.88) {
-                shape = 'ikkodate_shed';
-                w = 6.6 + rng() * 2.1;
-                d = 6.4 + rng() * 1.9;
-              } else {
-                shape = 'euro_row_gables';
-                w = 10.2 + rng() * 2.6;
-                d = 6.6 + rng() * 1.8;
-              }
-              h = 5.6 + (1.0 - tod.houseProgress) * 1.8 + rng() * 2.0;
-              const rr = rng();
-              roofHex =
-                rr < 0.52
-                  ? PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)]
-                  : rr < 0.82
-                    ? PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)]
-                    : PAL_ROOF_COPPER[Math.floor(rng() * PAL_ROOF_COPPER.length)];
-            }
-
-            const off = streetHalf + d * 0.5 + 2.15;
-            const fx = px + nx * side * off + (rng() - 0.5) * 0.35;
-            const fz = pz + nz * side * off + (rng() - 0.5) * 0.35;
-
-            const elev = this.terrain.sampleElevationWorld(fx, fz);
-            if (elev < 1.8 || this.terrain.sampleRiverWorld(fx, fz) > 0.28) continue;
-            const hAngle1 = (shape === 'euro_row_gables' || shape === 'jp_balcony_mansion')
-              ? segAngle
-              : segAngle + (rng() < 0.5 ? 0 : Math.PI * 0.5) + (rng() - 0.5) * 0.05;
-            if (canPlaceBuilding(fx, fz, w, d, 0.9, hAngle1)) {
-              const cHex = PAL_WALL_HOUSE[Math.floor(rng() * PAL_WALL_HOUSE.length)];
-              registerBuilding({
-                x: fx,
-                z: fz,
-                y: elev,
-                w,
-                d,
-                h,
-                shape,
-                angle: hAngle1,
-                colorHex: cHex,
-                roofColorHex: roofHex,
-                category: 'house',
-                isHighRise: false
-              });
-            }
-
-            // Second inner-courtyard row
-            if (!isVillageFront && tod.houseProgress < 0.82 && rng() < keepProb * 0.90) {
-              const w2 = 6.5 + rng() * 2.0;
-              const d2 = 6.3 + rng() * 1.9;
-              const off2 = off + d * 0.5 + d2 * 0.5 + 2.7;
-              const fx2 = px + nx * side * off2 + (rng() - 0.5) * 0.6;
-              const fz2 = pz + nz * side * off2 + (rng() - 0.5) * 0.6;
-              const tod2 = evaluateTodAtPoint(fx2, fz2);
-              if (tod2 && tod2.zone === 1) {
-                const elev2 = this.terrain.sampleElevationWorld(fx2, fz2);
-                const hAngle2 = segAngle + (rng() < 0.5 ? 0 : Math.PI * 0.5) + (rng() - 0.5) * 0.06;
-                if (elev2 >= 1.8 && this.terrain.sampleRiverWorld(fx2, fz2) <= 0.28 && canPlaceBuilding(fx2, fz2, w2, d2, 0.9, hAngle2)) {
-                  const rr2 = rng();
-                  const sr2 = rng();
-                  const shape2 = sr2 < 0.46 ? 'ikkodate_gable' : sr2 < 0.80 ? 'ikkodate_hip' : 'ikkodate_shed';
-                  registerBuilding({
-                    x: fx2,
-                    z: fz2,
-                    y: elev2,
-                    w: w2,
-                    d: d2,
-                    h: 5.4 + rng() * 3.0,
-                    shape: shape2,
-                    angle: hAngle2,
-                    colorHex: PAL_WALL_HOUSE[Math.floor(rng() * PAL_WALL_HOUSE.length)],
-                    roofColorHex:
-                      rr2 < 0.52
-                        ? PAL_ROOF_SLATE[Math.floor(rng() * PAL_ROOF_SLATE.length)]
-                        : rr2 < 0.82
-                          ? PAL_ROOF_TERRACOTTA[Math.floor(rng() * PAL_ROOF_TERRACOTTA.length)]
-                          : PAL_ROOF_COPPER[Math.floor(rng() * PAL_ROOF_COPPER.length)],
-                    category: 'house',
-                    isHighRise: false
-                  });
-                }
-              }
-            }
-          }
-        }
-      }
-    }
+    return populateStrictTwoTierBuildings({
+      segments: allSegments,
+      terrain: this.terrain,
+      evaluateTodAtPoint,
+      canPlaceBuilding,
+      registerBuilding,
+      rng
+    });
   }
 
   _placeTodCoreFunctionalAnchors(st, citySegments, todPois, canPlaceBuilding, registerBuilding, rng) {
-    const slots = [];
-    for (const seg of citySegments) {
-      const dx = seg.x1 - seg.x0;
-      const dz = seg.z1 - seg.z0;
-      const len = Math.hypot(dx, dz) || 1;
-      if (len < 18) continue;
-      const nx = -dz / len;
-      const nz = dx / len;
-      const angle = Math.atan2(dx, dz);
-      const streetHalf = seg.isArterial ? 5.6 : 3.4;
-      const tSamples = len >= 84 ? [0.28, 0.5, 0.72] : [0.5];
-      for (const t of tSamples) {
-        const mx = seg.x0 + dx * t;
-        const mz = seg.z0 + dz * t;
-        const dist = Math.hypot(mx - st.x, mz - st.z);
-        if (dist < 62 || dist > 355) continue;
-        for (const side of [1, -1]) {
-          slots.push({
-            mx,
-            mz,
-            nx: nx * side,
-            nz: nz * side,
-            streetHalf,
-            r: dist,
-            angle,
-            score: rng() + (seg.isArterial ? 0.25 : 0)
-          });
-        }
-      }
-    }
-
-    const innerSlots = [...slots].sort((a, b) => a.r - b.r);
-    const midTodSlots = [...slots].filter(s => s.r >= 120 && s.r <= 340).sort((a, b) => b.score - a.score);
-
-    const placeFacility = (candidateList, spec) => {
-      for (const slot of candidateList) {
-        const offset = slot.streetHalf + spec.d * 0.5 + 2.8;
-        const bx = slot.mx + slot.nx * offset;
-        const bz = slot.mz + slot.nz * offset;
-        const r = Math.hypot(bx - st.x, bz - st.z);
-        if (r < 60 || r > 365) continue;
-        const h = this.terrain.sampleElevationWorld(bx, bz);
-        if (h <= 1.6 || this.terrain.sampleRiverWorld(bx, bz) >= 0.25) continue;
-        if (!canPlaceBuilding(bx, bz, spec.w, spec.d, 2.5, slot.angle)) continue;
-
-        registerBuilding({
-          x: bx,
-          z: bz,
-          y: h,
-          w: spec.w,
-          d: spec.d,
-          h: spec.h,
-          shape: spec.shape || 'euro_chateau',
-          angle: slot.angle,
-          colorHex: spec.colorHex,
-          roofColorHex: spec.roofColorHex,
-          category: spec.funcType,
-          isLandmarkPeak: Boolean(spec.isLandmarkPeak),
-          isHighRise: spec.h >= 26
-        });
-
-        todPois.push({
-          stationId: st.id,
-          funcType: spec.funcType,
-          label: spec.label,
-          shortTag: spec.shortTag,
-          x: bx,
-          z: bz
-        });
-        return true;
-      }
-      return false;
-    };
-
-    const pop = st.populationWan || 30;
-    const scaleH = Math.min(1.18, Math.max(0.55, pop / 68));
-
-    placeFacility(innerSlots, {
-      funcType: 'commercial',
-      label: '站前商业百货大厦',
-      shortTag: '商业',
-      shape: rng() < 0.55 ? 'fut_rounded_terrace' : 'metro_diagrid_glass',
-      w: pop >= 55 ? 35 : 29,
-      d: pop >= 55 ? 31 : 25,
-      h: Math.round(48 * scaleH),
-      colorHex: 0xf3ede0,
-      roofColorHex: 0xd6cfc3
+    return placeTodCoreFunctionalAnchors({
+      station: st,
+      citySegments,
+      todPois,
+      terrain: this.terrain,
+      canPlaceBuilding,
+      registerBuilding,
+      rng
     });
-
-    placeFacility(innerSlots, {
-      funcType: 'office',
-      label: '核心办公双子大厦',
-      shortTag: '办公',
-      shape: rng() < 0.45 ? 'jp_skybridge_portal' : (rng() < 0.75 ? 'fut_aframe_atrium' : 'jp_twin_fins'),
-      w: pop >= 55 ? 36 : 30,
-      d: pop >= 55 ? 30 : 25,
-      h: Math.round(64 * scaleH),
-      isLandmarkPeak: true,
-      colorHex: 0xf0eee6,
-      roofColorHex: 0xd6cfc3
-    });
-
-    placeFacility(midTodSlots.length ? midTodSlots : innerSlots, {
-      funcType: 'hospital',
-      label: '✚ 综合医院',
-      shortTag: '✚医院',
-      shape: rng() < 0.55 ? 'fut_oval_ribbon' : 'euro_courtyard',
-      w: pop >= 55 ? 34 : 28,
-      d: pop >= 55 ? 28 : 23,
-      h: Math.round(28 * scaleH),
-      colorHex: 0xf3ede0,
-      roofColorHex: 0x5e7894
-    });
-
-    placeFacility(midTodSlots.length ? midTodSlots : innerSlots, {
-      funcType: 'fire',
-      label: '消防署',
-      shortTag: '消防',
-      shape: 'euro_turret_corner',
-      w: 23,
-      d: 20,
-      h: 21,
-      colorHex: 0xe8c4b4,
-      roofColorHex: 0xc0573f
-    });
-
-    if (pop >= 32) {
-      placeFacility(midTodSlots.length ? midTodSlots : innerSlots, {
-        funcType: 'civic',
-        label: '市役所',
-        shortTag: '市政',
-        shape: 'euro_chateau',
-        w: 34,
-        d: 28,
-        h: Math.round(35 * scaleH),
-        colorHex: 0xefe3c8,
-        roofColorHex: 0x6f8661
-      });
-    }
   }
 
   _addHarborPiers(st, isPointClearOfRails, registerBuilding) {

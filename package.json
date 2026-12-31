@@ -6,12 +6,16 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "perf": "node scripts/perf.mjs",
+    "perf:lab": "node scripts/perf-lab.mjs",
+    "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
-    "three": "^0.187.0"
+    "three": "^0.188.0"
   },
   "devDependencies": {
+    "playwright-core": "1.58.2",
     "vite": "^6.2.0"
   }
 }

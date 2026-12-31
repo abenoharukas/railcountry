@@ -1713,7 +1713,8 @@ export function buildMultiTrackStationComplexGeometry(
   worldScale,
   bldgHScale,
   elevScale = 0.0128,
-  trackQuery = null
+  trackQuery = null,
+  options = null
 ) {
   const fPos = [];
   const fNorm = [];
@@ -1721,6 +1722,26 @@ export function buildMultiTrackStationComplexGeometry(
 
   const gPos = [];
   const gNorm = [];
+
+  const recordParts = Boolean(options?.recordParts);
+  const partRanges = recordParts ? { frame: [], glass: [] } : null;
+  const recordPart = (meta, emitFn) => {
+    if (!recordParts) {
+      emitFn();
+      return;
+    }
+    const fStartTri = fPos.length / 9;
+    const gStartTri = gPos.length / 9;
+    emitFn();
+    const fEndTri = fPos.length / 9;
+    const gEndTri = gPos.length / 9;
+    if (fEndTri > fStartTri) {
+      partRanges.frame.push({ ...meta, meshLayer: 'frame', startTri: fStartTri, endTri: fEndTri });
+    }
+    if (gEndTri > gStartTri) {
+      partRanges.glass.push({ ...meta, meshLayer: 'glass', startTri: gStartTri, endTri: gEndTri });
+    }
+  };
 
   // Palette: Yurakucho Red-Brick & Tokyo Stone Arched Viaduct + Under-Arch Small Mall + Japanese T-Canopy
   const cBrickMain = new THREE.Color(0xa65341);
@@ -2052,8 +2073,20 @@ export function buildMultiTrackStationComplexGeometry(
       if (!isClearRoadsOnly(cx, cz, Math.hypot(halfL, halfW) + 0.004, baseY, roofTopY)) {
         continue;
       }
-      pushGroundedBox(cx, cz, ux, uz, rx, rz, -halfL, +halfL, -halfW, +halfW, centerTerrY + 0.45 * bldgHScale, cPlinthStone);
-      pushElevatedBoxSafe(cx, cz, ux, uz, rx, rz, -halfL * 1.12, +halfL * 1.12, -halfW * 1.12, +halfW * 1.12, wallTopY, roofTopY, cCanopySteel);
+      recordPart(
+        {
+          stationId: sc.stationId ?? `complex_${si}`,
+          stationIndex: si,
+          corridorIdx: -1,
+          partType: 'subway_entrance',
+          partId: `station:${sc.stationId ?? si}:subway_entrance`,
+          key: `station:${sc.stationId ?? si}:subway_entrance`
+        },
+        () => {
+          pushGroundedBox(cx, cz, ux, uz, rx, rz, -halfL, +halfL, -halfW, +halfW, centerTerrY + 0.45 * bldgHScale, cPlinthStone);
+          pushElevatedBoxSafe(cx, cz, ux, uz, rx, rz, -halfL * 1.12, +halfL * 1.12, -halfW * 1.12, +halfW * 1.12, wallTopY, roofTopY, cCanopySteel);
+        }
+      );
       continue;
     }
 
@@ -2196,6 +2229,9 @@ export function buildMultiTrackStationComplexGeometry(
       const slicePt = (sl, lat, y) => [sl.x + sl.rx * lat, y, sl.z + sl.rz * lat];
 
       // 3a. Evaluate & emit grounded masonry viaduct piers (`拱桥桥墩`) where clear of ground roads & lower tracks
+      const scId = sc.stationId ?? `complex_${si}`;
+      const fStart3a = fPos.length / 9;
+      const gStart3a = gPos.length / 9;
       const pierGrounded = new Uint8Array(bayCount + 1);
       for (let bi = 0; bi <= bayCount; bi++) {
         const sl = slices[bi];
@@ -2467,7 +2503,40 @@ export function buildMultiTrackStationComplexGeometry(
         }
       };
 
+      if (recordParts) {
+        const fEnd3a = fPos.length / 9;
+        const gEnd3a = gPos.length / 9;
+        if (fEnd3a > fStart3a) {
+          partRanges.frame.push({
+            stationId: scId,
+            stationIndex: si,
+            corridorIdx: ci,
+            partType: 'viaduct_pier',
+            partId: `station:${scId}:corridor:${ci}:viaduct_pier`,
+            key: `station:${scId}:corridor:${ci}:viaduct_pier`,
+            meshLayer: 'frame',
+            startTri: fStart3a,
+            endTri: fEnd3a
+          });
+        }
+        if (gEnd3a > gStart3a) {
+          partRanges.glass.push({
+            stationId: scId,
+            stationIndex: si,
+            corridorIdx: ci,
+            partType: 'viaduct_pier',
+            partId: `station:${scId}:corridor:${ci}:viaduct_pier`,
+            key: `station:${scId}:corridor:${ci}:viaduct_pier`,
+            meshLayer: 'glass',
+            startTri: gStart3a,
+            endTri: gEnd3a
+          });
+        }
+      }
+
       // 3b. Emit Arched Bays: Shop Bays on clear dry ground vs. Wide Open Arched Portals over roads & lower tracks!
+      const fStart3b = fPos.length / 9;
+      const gStart3b = gPos.length / 9;
       let bi = 0;
       while (bi < bayCount) {
         if (pierGrounded[bi] && pierGrounded[bi + 1]) {
@@ -2572,7 +2641,40 @@ export function buildMultiTrackStationComplexGeometry(
         }
       }
 
+      if (recordParts) {
+        const fEnd3b = fPos.length / 9;
+        const gEnd3b = gPos.length / 9;
+        if (fEnd3b > fStart3b) {
+          partRanges.frame.push({
+            stationId: scId,
+            stationIndex: si,
+            corridorIdx: ci,
+            partType: 'arched_bay',
+            partId: `station:${scId}:corridor:${ci}:arched_bay`,
+            key: `station:${scId}:corridor:${ci}:arched_bay`,
+            meshLayer: 'frame',
+            startTri: fStart3b,
+            endTri: fEnd3b
+          });
+        }
+        if (gEnd3b > gStart3b) {
+          partRanges.glass.push({
+            stationId: scId,
+            stationIndex: si,
+            corridorIdx: ci,
+            partType: 'arched_bay',
+            partId: `station:${scId}:corridor:${ci}:arched_bay`,
+            key: `station:${scId}:corridor:${ci}:arched_bay`,
+            meshLayer: 'glass',
+            startTri: gStart3b,
+            endTri: gEnd3b
+          });
+        }
+      }
+
       // 3c. Full-Width Solid Bridge Deck Slab (`实心封顶道床桥面板`), Stone Cornice, Parapets & Concrete Platforms
+      const fStart3c = fPos.length / 9;
+      const gStart3c = gPos.length / 9;
       for (let k = 0; k < bayCount; k++) {
         const s0 = slices[k];
         const s1 = slices[k + 1];
@@ -2742,6 +2844,37 @@ export function buildMultiTrackStationComplexGeometry(
         }
       }
 
+      if (recordParts) {
+        const fEnd3c = fPos.length / 9;
+        const gEnd3c = gPos.length / 9;
+        if (fEnd3c > fStart3c) {
+          partRanges.frame.push({
+            stationId: scId,
+            stationIndex: si,
+            corridorIdx: ci,
+            partType: 'deck_and_platform',
+            partId: `station:${scId}:corridor:${ci}:deck_and_platform`,
+            key: `station:${scId}:corridor:${ci}:deck_and_platform`,
+            meshLayer: 'frame',
+            startTri: fStart3c,
+            endTri: fEnd3c
+          });
+        }
+        if (gEnd3c > gStart3c) {
+          partRanges.glass.push({
+            stationId: scId,
+            stationIndex: si,
+            corridorIdx: ci,
+            partType: 'deck_and_platform',
+            partId: `station:${scId}:corridor:${ci}:deck_and_platform`,
+            key: `station:${scId}:corridor:${ci}:deck_and_platform`,
+            meshLayer: 'glass',
+            startTri: gStart3c,
+            endTri: gEnd3c
+          });
+        }
+      }
+
       // 3d. Simple Japanese T-Shaped Platform Canopies (`简单的日式丁字形雨棚`, matching Image 1 & Image 2!)
       //     - Single row of center T-posts down each platform (`latPost = side * latPostAbs`)
       //     - Transverse T-crossarms & slim corrugated silver-grey low-gable roof at `y >= railTopY + 0.058`
@@ -2821,34 +2954,65 @@ export function buildMultiTrackStationComplexGeometry(
             isClearTracksOnly(bxIn, bzIn, 0.0028, sl.railTopY + 0.043, yCrossBot) &&
             isClearTracksOnly(bxOut, bzOut, 0.0028, sl.railTopY + 0.043, yCrossBot)
           ) {
-            // 2-tier segmented center steel T-post (`T字单柱`) + mid collar ring
-            pushElevatedBoxSafe(
-              postX, postZ, sl.ux, sl.uz, sl.rx, sl.rz,
-              -0.0019, +0.0019, -0.0019, +0.0019,
-              yPlat, yCrossBot,
-              cCanopySteel
+            recordPart(
+              {
+                stationId: scId,
+                stationIndex: si,
+                corridorIdx: ci,
+                side,
+                postIndex: bi,
+                partType: 'canopy_post',
+                partId: `station:${scId}:corridor:${ci}:side:${side}:canopy_post:${bi}`,
+                key: `station:${scId}:corridor:${ci}:side:${side}:canopy_post:${bi}`,
+                wx: postX / worldScale,
+                wz: postZ / worldScale
+              },
+              () => {
+                // 2-tier segmented center steel T-post (`T字单柱`) + mid collar ring
+                pushElevatedBoxSafe(
+                  postX, postZ, sl.ux, sl.uz, sl.rx, sl.rz,
+                  -0.0019, +0.0019, -0.0019, +0.0019,
+                  yPlat, yCrossBot,
+                  cCanopySteel
+                );
+                pushElevatedBoxSafe(
+                  postX, postZ, sl.ux, sl.uz, sl.rx, sl.rz,
+                  -0.0025, +0.0025, -0.0025, +0.0025,
+                  sl.railTopY + 0.0305, sl.railTopY + 0.0325,
+                  cCanopySteel
+                );
+                // Twin flared diagonal T-gusset knee-braces (`丁字斜撑牛腿`)
+                const yKneeBot = sl.railTopY + 0.0445;
+                pushBeam3DElevated(postX, yKneeBot, postZ, bxIn, yCrossBot, bzIn, 0.0022, 0.0022, cCanopySteel);
+                pushBeam3DElevated(postX, yKneeBot, postZ, bxOut, yCrossBot, bzOut, 0.0022, 0.0022, cCanopySteel);
+              }
             );
-            pushElevatedBoxSafe(
-              postX, postZ, sl.ux, sl.uz, sl.rx, sl.rz,
-              -0.0025, +0.0025, -0.0025, +0.0025,
-              sl.railTopY + 0.0305, sl.railTopY + 0.0325,
-              cCanopySteel
-            );
-            // Twin flared diagonal T-gusset knee-braces (`丁字斜撑牛腿`)
-            const yKneeBot = sl.railTopY + 0.0445;
-            pushBeam3DElevated(postX, yKneeBot, postZ, bxIn, yCrossBot, bzIn, 0.0022, 0.0022, cCanopySteel);
-            pushBeam3DElevated(postX, yKneeBot, postZ, bxOut, yCrossBot, bzOut, 0.0022, 0.0022, cCanopySteel);
           }
 
           // Transverse T-crossarm rafters (`丁字横梁`, strictly >= railTopY + 0.0576 > railTopY + 0.055!)
-          const pIn = slicePt(sl, latInner, yEave - 0.0012);
-          const pMid = slicePt(sl, latRidge, yRidge - 0.0012);
-          const pOut = slicePt(sl, latOuter, yEave - 0.0012);
-          pushBeam3DElevated(pIn[0], pIn[1], pIn[2], pMid[0], pMid[1], pMid[2], 0.0032, 0.0022, cCanopySteel);
-          pushBeam3DElevated(pMid[0], pMid[1], pMid[2], pOut[0], pOut[1], pOut[2], 0.0032, 0.0022, cCanopySteel);
+          recordPart(
+            {
+              stationId: scId,
+              stationIndex: si,
+              corridorIdx: ci,
+              side,
+              postIndex: bi,
+              partType: 'canopy_roof',
+              partId: `station:${scId}:corridor:${ci}:side:${side}:canopy_rafter:${bi}`,
+              key: `station:${scId}:corridor:${ci}:side:${side}:canopy_rafter:${bi}`
+            },
+            () => {
+              const pIn = slicePt(sl, latInner, yEave - 0.0012);
+              const pMid = slicePt(sl, latRidge, yRidge - 0.0012);
+              const pOut = slicePt(sl, latOuter, yEave - 0.0012);
+              pushBeam3DElevated(pIn[0], pIn[1], pIn[2], pMid[0], pMid[1], pMid[2], 0.0032, 0.0022, cCanopySteel);
+              pushBeam3DElevated(pMid[0], pMid[1], pMid[2], pOut[0], pOut[1], pOut[2], 0.0032, 0.0022, cCanopySteel);
+            }
+          );
         }
 
         // Emit slim corrugated silver-grey Japanese T-canopy roof panels, dark steel fascia & under-canopy warm light strip
+        const fStartRoof = fPos.length / 9;
         for (let k = 0; k < bayCount; k++) {
           if (!bayCanopyActive[k]) continue;
           const s0 = slices[k];
@@ -2906,11 +3070,29 @@ export function buildMultiTrackStationComplexGeometry(
           pushBeam3DElevated(spA[0], spA[1], spA[2], spB[0], spB[1], spB[2], 0.0036, 0.0024, cCanopySteel);
           pushBeam3DElevated(spA[0], spA[1] - 0.0011, spA[2], spB[0], spB[1] - 0.0011, spB[2], 0.0022, 0.0011, cCanopyLight);
         }
+        if (recordParts) {
+          const fEndRoof = fPos.length / 9;
+          if (fEndRoof > fStartRoof) {
+            partRanges.frame.push({
+              stationId: scId,
+              stationIndex: si,
+              corridorIdx: ci,
+              side,
+              partType: 'canopy_roof',
+              partId: `station:${scId}:corridor:${ci}:side:${side}:canopy_roof`,
+              key: `station:${scId}:corridor:${ci}:side:${side}:canopy_roof`,
+              meshLayer: 'frame',
+              startTri: fStartRoof,
+              endTri: fEndRoof
+            });
+          }
+        }
       }
     }
 
     // 3e. Fallback Straddling Portal Arch Piers if an entire short station sits directly over a longitudinal road
     if (stationGroundedCount === 0 && corridors.length > 0) {
+      const fStart3e = fPos.length / 9;
       const cRef = corridors[0];
       const wRef = Math.min(0.142, cRef.halfWU + 0.006);
       for (const frac of [0.15, 0.50, 0.85]) {
@@ -2945,6 +3127,23 @@ export function buildMultiTrackStationComplexGeometry(
           }
         }
       }
+      if (recordParts) {
+        const fEnd3e = fPos.length / 9;
+        if (fEnd3e > fStart3e) {
+          const scIdFallback = sc.stationId ?? `complex_${si}`;
+          partRanges.frame.push({
+            stationId: scIdFallback,
+            stationIndex: si,
+            corridorIdx: 0,
+            partType: 'portal_pier',
+            partId: `station:${scIdFallback}:portal_pier`,
+            key: `station:${scIdFallback}:portal_pier`,
+            meshLayer: 'frame',
+            startTri: fStart3e,
+            endTri: fEnd3e
+          });
+        }
+      }
     }
   }
 
@@ -2957,5 +3156,5 @@ export function buildMultiTrackStationComplexGeometry(
   glassGeo.setAttribute('position', new THREE.Float32BufferAttribute(gPos, 3));
   glassGeo.setAttribute('normal', new THREE.Float32BufferAttribute(gNorm, 3));
 
-  return { frameGeo, glassGeo };
+  return { frameGeo, glassGeo, partRanges };
 }

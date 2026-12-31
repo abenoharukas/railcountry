@@ -98,3 +98,14 @@ export function buildConiferGeometry() {
   g.computeVertexNormals();
   return g;
 }
+
+// Far canopy silhouette for trees occupying only a few screen pixels.
+export function buildDistantTreeGeometry(conifer = false) {
+  const crown = conifer
+    ? new THREE.ConeGeometry(3.8, 11.8, 6).translate(0, 8, 0)
+    : new THREE.IcosahedronGeometry(4.6, 0).translate(0, 7.2, 0);
+  const bark = paintPuff(new THREE.CylinderGeometry(.35, .5, 4, 4, 1, true).translate(0, 2, 0),
+    ...TRUNK_TOP, ...TRUNK_BOT);
+  const leaves = paintPuff(crown, 1.07, 1.1, 1.02, .7, .76, .72);
+  return mergeGeometries([bark, leaves], false).scale(M, M, M);
+}
